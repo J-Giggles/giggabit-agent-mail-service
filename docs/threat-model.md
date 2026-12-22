@@ -31,6 +31,8 @@ attachments are untrusted.
   automatically; attachments fail closed through ClamAV and bubblewrap.
 - Messages are parsed in child processes with size, time, memory, and concurrency
   limits. A message that exceeds them is refused, and other requests continue.
+- A message never decides where a reply goes: the caller must name the recipient.
+  Recipient limits count people, because each entry is exactly one address.
 - A send whose outcome is unknown is reported as uncertain and never retried.
 - Sends and replies require idempotency keys and enforce recipient, rate, loop,
   bounce, and automatic-response controls.

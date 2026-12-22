@@ -1,3 +1,5 @@
+import type { SenderInfo } from "./recipients.js";
+
 export interface MailboxGrantDescriptor {
   grantId: string;
   label: string;
@@ -44,6 +46,8 @@ export interface MailAttachmentSummary {
 }
 
 export interface MailMessageDetail extends Omit<MailMessageSummary, "snippet"> {
+  /** The parsed sender. `from` is only for display, because it can be misleading. */
+  sender?: SenderInfo;
   text: string;
   html?: string;
   cc?: string[];

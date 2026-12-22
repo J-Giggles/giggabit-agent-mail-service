@@ -13,6 +13,7 @@ import type { AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
 import { SendOutcomeUnknownError } from "./provider.js";
 import type { MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
+import { recipientAddress } from "./recipients.js";
 import type { AttachmentQuarantine } from "./quarantine.js";
 
 const DEFAULT_SEARCH_LIMIT = 20;
@@ -99,6 +100,18 @@ function stringArray(input: ToolArguments, field: string, required: boolean): st
   return value as string[];
 }
 
+/**
+ * Each entry must name one person, because recipient limits count entries. Returns the bare addresses, so the message
+ * goes to exactly what was counted and no name is parsed again.
+ */
+function recipients(input: ToolArguments, field: "to" | "cc" | "bcc", required: boolean): string[] {
+  return stringArray(input, field, required).map((entry) => {
+    const address = recipientAddress(entry);
+    if (!address) throw new Error(`each ${field} entry must be exactly one address`);
+    return address;
+  });
+}
+
 function requiredDate(input: ToolArguments, field: string): Date {
   const value = requiredString(input, field);
   const date = new Date(value);
@@ -157,6 +170,7 @@ function serializeDetail(message: MailMessageDetail): Record<string, unknown> {
     folder: message.folder,
     subject: message.subject,
     from: message.from,
+    ...(message.sender ? { sender: message.sender } : {}),
     to: message.to,
     cc: message.cc ?? [],
     received_at: message.receivedAt,
@@ -504,9 +518,9 @@ export class HostMailGateway {
           throw new Error("mailbox provider does not support drafts");
         }
         const result = await provider.createDraft({
-          to: stringArray(input, "to", true),
-          cc: stringArray(input, "cc", false),
-          bcc: stringArray(input, "bcc", false),
+          to: recipients(input, "to", true),
+          cc: recipients(input, "cc", false),
+          bcc: recipients(input, "bcc", false),
           subject: requiredString(input, "subject"),
           text: requiredString(input, "body"),
         });
@@ -522,8 +536,8 @@ export class HostMailGateway {
         throw new Error("unsupported send action");
       }
       const idempotencyKey = requiredString(input, "idempotency_key");
-      const cc = stringArray(input, "cc", false);
-      const bcc = stringArray(input, "bcc", false);
+      const cc = recipients(input, "cc", false);
+      const bcc = recipients(input, "bcc", false);
       const body = requiredString(input, "body");
       const previous = this.#circuitBreaker.previousResult(grantId, idempotencyKey);
       if (previous) return { ...previous, deduplicated: true };
@@ -541,9 +555,21 @@ export class HostMailGateway {
           provider.read({ folder, messageRef }),
         );
         automaticResponse = original.autoSubmitted === true;
-        to = input.to === undefined ? [original.from] : stringArray(input, "to", true);
+        if (input.to === undefined) {
+          // The sender controls the message, so it never decides where a reply goes. The caller names the recipient.
+          await this.#record(principal, grantId, "send.reply.refused.recipient_needed", messageRef);
+          return {
+            action: "reply",
+            grant_id: grantId,
+            success: false,
+            outcome: "recipient_needed",
+            detail: "Nothing was sent. Name the recipient of this reply in `to`.",
+            ...(original.sender ? { sender: original.sender } : {}),
+          };
+        }
+        to = recipients(input, "to", true);
       } else {
-        to = stringArray(input, "to", true);
+        to = recipients(input, "to", true);
       }
       const reservation = this.#circuitBreaker.reserve({
         grantId,

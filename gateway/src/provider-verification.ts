@@ -115,6 +115,7 @@ export class ProviderVerificationHarness {
       idempotency_key: `${tag}-reply`,
       folder: originalDetail.folder,
       message_ref: originalDetail.messageRef,
+      to: [this.#testRecipient],
       body: "Synthetic reply content.",
     });
     if (replied.success !== true) throw new Error("synthetic provider reply was not confirmed");

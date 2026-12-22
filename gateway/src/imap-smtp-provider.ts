@@ -4,6 +4,7 @@ import { createTransport } from "nodemailer";
 import { Limiter } from "./limiter.js";
 import { sharedMessageParser, UnreadableMessageError, type MessageParser } from "./message-parser.js";
 import { SendOutcomeUnknownError } from "./provider.js";
+import { describeSender } from "./recipients.js";
 import type {
   DownloadAttachmentInput,
   DownloadAttachmentResult,
@@ -471,6 +472,7 @@ export class ImapSmtpProvider implements MailboxProvider {
           folder: input.folder,
           subject: parsed.subject,
           from: parsed.from,
+          sender: describeSender(parsed.fromLine, parsed.sender),
           to: parsed.to === undefined ? [] : [parsed.to],
           ...(parsed.cc === undefined ? {} : { cc: [parsed.cc] }),
           receivedAt: parsed.receivedAt,

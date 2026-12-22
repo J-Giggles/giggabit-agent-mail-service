@@ -22,7 +22,12 @@ export interface ParsedAttachment {
 
 export interface ParsedMessage {
   subject: string;
+  /** For display only. Names in it are not escaped, so never read addresses from it. */
   from: string;
+  /** The sender that the mail parser found, when it found exactly one. It can be wrong for unusual messages. */
+  sender?: string;
+  /** The From line as it was sent, on one line. Left out when the headers could hold more than one. */
+  fromLine?: string;
   to?: string;
   cc?: string;
   receivedAt: string;
@@ -55,6 +60,18 @@ function formatAddress(value: AddressObject | AddressObject[]): string {
   return value.text;
 }
 
+function headerText(source: Uint8Array): string {
+  const text = Buffer.from(source.buffer, source.byteOffset, Math.min(source.byteLength, MAX_BODY)).toString("latin1");
+  return text.slice(0, /\r?\n\r?\n/.exec(text)?.index);
+}
+
+/** Uses the parsed structure, because the displayed text can be read in more than one way. */
+function onlySender(value: AddressObject | undefined): string | undefined {
+  const [only, ...others] = value?.value ?? [];
+  if (!only || others.length > 0 || only.group || !only.address || only.address.length > 1_000) return undefined;
+  return only.address;
+}
+
 async function parse({ source, attachmentIndex, summary }: ParseRequest): Promise<ParsedMessage> {
   const parsed = await simpleParser(Buffer.from(source.buffer, source.byteOffset, source.byteLength), {
     skipHtmlToText: attachmentIndex !== undefined,
@@ -63,10 +80,17 @@ async function parse({ source, attachmentIndex, summary }: ParseRequest): Promis
   const wantsBody = attachmentIndex === undefined && !summary;
   const text = parsed.text ?? "";
   const html = typeof parsed.html === "string" ? parsed.html : undefined;
+  const sender = onlySender(parsed.from);
+  const fromLines = parsed.headerLines.filter((header) => header.key === "from");
+  // Counts malformed ones too, which the parser above ignores and another program may not.
+  const fromCount = headerText(source).match(/(?:^|[\r\n])from[\s\0]*:/gi)?.length;
+  const fromLine = fromLines[0] && Buffer.from(fromLines[0].line, "latin1").toString("utf8").replace(/^[^:]*:/, "").replace(/\r?\n(?=[ \t])/g, "");
   const references = parsed.references ? [parsed.references].flat() : undefined;
   return {
     subject: limit(parsed.subject ?? "", 2_000),
     from: parsed.from ? limit(formatAddress(parsed.from), MAX_ADDRESSES) : "",
+    ...(sender === undefined ? {} : { sender }),
+    ...(fromLine === undefined || fromLines.length !== 1 || fromCount !== 1 ? {} : { fromLine: limit(fromLine, 1_000) }),
     ...(parsed.to ? { to: limit(formatAddress(parsed.to), MAX_ADDRESSES) } : {}),
     ...(parsed.cc ? { cc: limit(formatAddress(parsed.cc), MAX_ADDRESSES) } : {}),
     receivedAt: (parsed.date ?? new Date(0)).toISOString(),

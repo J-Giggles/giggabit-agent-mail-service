@@ -11,6 +11,9 @@ notes.
 - parse messages in separate processes with size, time, and memory limits,
   and report messages that a search skipped instead of failing the search;
 - keep running when a mail server drops a connection;
+- **breaking:** replies must name their recipient in `to`, and each recipient
+  entry must be exactly one address. Reading a message now returns `sender`, with
+  a warning when the message is unusual;
 - report a send as uncertain, and never repeat it, when the connection fails
   after the server may have accepted it;
 - harden HTML entity decoding for the disabled-by-default Magic-Link

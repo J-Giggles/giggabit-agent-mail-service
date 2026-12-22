@@ -256,7 +256,13 @@ describe("Sends with an uncertain outcome", () => {
         throw new SendOutcomeUnknownError();
       },
     });
-    const reply = { action: "reply", grant_id: "mailbox-1", message_ref: "message-1", body: "Synthetic" };
+    const reply = {
+      action: "reply",
+      grant_id: "mailbox-1",
+      message_ref: "message-1",
+      to: ["sender@example.invalid"],
+      body: "Synthetic",
+    };
     expect(await send({ ...reply, idempotency_key: "reply-0001" })).toMatchObject({ outcome: "uncertain" });
     await expect(send({ ...reply, idempotency_key: "reply-0002" })).rejects.toThrow("already replied");
     // The stored answer does not depend on the original message still being there.

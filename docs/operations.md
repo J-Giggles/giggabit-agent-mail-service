@@ -69,6 +69,16 @@ Audit records name the action and reason, for example
 `messages.search.skipped.too_large` or `messages.read.refused.unparseable`, with
 a hashed message reference.
 
+## Recipients
+
+Each entry in `to`, `cc`, and `bcc` must be exactly one address. A reply must also
+name its recipient in `to`. Without it, nothing is sent and the result has
+`outcome: "recipient_needed"`.
+
+Reading a message returns `sender` with the parsed `address`. A `warning` there
+means that the message is unusual and the address may not be the real sender.
+Confirm it before replying. `from` is only the displayed text, which can mislead.
+
 ## Sends with an uncertain outcome
 
 A connection can fail after the mail server accepts a message but before the
