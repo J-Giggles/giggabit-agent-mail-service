@@ -6,6 +6,8 @@ notes.
 
 ## Unreleased
 
+- update `cross-spawn`, `domutils`, `hono`, and `vite` to clear published
+  security advisories;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - make verification fail closed when required tools are missing;
