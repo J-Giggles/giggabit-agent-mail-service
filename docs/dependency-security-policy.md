@@ -37,13 +37,16 @@ The following overrides are applied to fix security vulnerabilities in transitiv
 ```json
 {
   "@hono/node-server": ">=1.19.15",  // Fixes GHSA-frvp-7c67-39w9 (path traversal)
+  "cross-spawn": "^7.1.1",            // Fixes command and argument injection on Windows
+  "domutils": "^4.1.0",               // Fixes CPU and stack exhaustion on nested documents
   "fast-uri": ">=3.1.6",              // Fixes multiple SSRF vulnerabilities
-  "hono": ">=4.13.5",                 // Fixes ReDoS, SSR disclosure, DoS issues
+  "hono": "^4.13.26",                 // Fixes ReDoS, SSR disclosure, DoS, path confusion
   "ip-address": ">=10.3.1",           // Fixes SSRF and trust-boundary bypass
   "nanoid": ">=3.3.18",               // Fixes indefinite loop vulnerabilities
   "nodemailer": "9.1.1",              // Fixes DoS and domain validation bypass
   "postcss": ">=8.5.23",              // Fixes path traversal in source maps
-  "qs": ">=6.16.0"                    // Fixes DoS and array-limit bypass
+  "qs": ">=6.16.0",                   // Fixes DoS and array-limit bypass
+  "vite": "~8.3.7"                    // Fixes remote code execution in the development server
 }
 ```
 
@@ -58,6 +61,12 @@ The `mailparser` package pins `nodemailer@9.0.6`, which has known vulnerabilitie
 
 **Why range versions for others?**
 Using `>=` allows patch and minor updates while ensuring we stay above the vulnerable versions. This provides ongoing security fixes without manual intervention.
+
+**Why bounded ranges for cross-spawn, domutils, hono, and vite?**
+A caret or tilde keeps the fix without accepting a new major version, or for
+Vite a new minor version. `domutils` 4 is one major version above the range that
+`htmlparser2` 10 requests, because version 3 has no fixed release. Remove that
+override when `html-to-text` moves to `htmlparser2` 12.
 
 ## Verification Process
 
