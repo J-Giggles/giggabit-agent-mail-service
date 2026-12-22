@@ -394,6 +394,49 @@ describe("Attachment export type checks", () => {
     await expectRefused(asPdf(content), "active_content");
   });
 
+  const LINK = "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (https://example.invalid/) >> >>";
+  const URI = "<< /S /URI /URI (https://example.invalid/) >>";
+  const objects = (...bodies: string[]) => pdf(bodies.join("\nendobj\n5 0 obj\n"));
+
+  it.each<[string, Buffer]>([
+    ["a clickable link", pdf(LINK)],
+    ["a clickable link and a page to open at", objects("<< /Type /Catalog /OpenAction [3 0 R /Fit] >>", LINK)],
+    ["a clickable link and a go-to action on open", objects("<< /OpenAction << /S /GoTo /D [3 0 R /Fit] >> >>", LINK)],
+    ["a clickable link and an indirect go-to action on open", objects("<< /OpenAction 5 0 R >>", "<< /S /GoTo /D [3 0 R /Fit] >>", LINK)],
+    ["a link action in its own object", objects("<< /Subtype /Link /A 5 0 R >>", URI)],
+    ["a clickable bookmark", pdf("<< /Title (x) /Next 5 0 R /A << /S /URI /URI (https://example.invalid/) >> >>")],
+    ["a clickable link in an object stream", pdfObjectStream(`7 0 ${LINK}`)],
+  ])("exports a PDF with %s", async (_name, content) => {
+    const { call } = await setup(asPdf(content));
+    await expect(call("export")).resolves.toMatchObject({ action: "export" });
+  });
+
+  it.each<[string, Buffer]>([
+    ["when the document opens", pdf(`<< /Type /Catalog /OpenAction ${URI} >>`)],
+    ["through an indirect open action", objects("<< /OpenAction 5 0 R >>", URI)],
+    ["through an open action defined later in an object stream", Buffer.concat([
+      pdf("<< /OpenAction 7 0 R >>"),
+      pdfObjectStream(`7 0 ${URI}`),
+    ])],
+    ["through an open action hidden by an escaped name", pdf(`<< /Open#41ction ${URI} >>`)],
+    ["through an open action array", pdf(`<< /OpenAction [${URI}] >>`)],
+    ["after a go-to action", pdf(`<< /OpenAction << /S /GoTo /D [3 0 R /Fit] /Next ${URI} >> >>`)],
+    ["after a go-to action, by reference", objects("<< /OpenAction << /S /GoTo /Next 5 0 R >> >>", URI)],
+    ["after an indirect go-to action", objects("<< /OpenAction 5 0 R >>", "<< /S /GoTo /D [3 0 R /Fit] /Next [6 0 R] >>")],
+    ["when a page opens", pdf(`<< /Type /Page /AA << /O ${URI} >> >>`)],
+    ["when a page opens, by reference", objects("<< /Type /Page /AA 5 0 R >>", "<< /O 6 0 R >>")],
+    ["when a page closes", pdf(`<< /Type /Page /AA << /C ${URI} >> >>`)],
+    ["when an annotation becomes visible", pdf(`<< /Type /Annot /AA << /PV ${URI} >> >>`)],
+    ["when the document closes", pdf(`<< /Type /Catalog /AA << /WC ${URI} >> >>`)],
+    ["when a page opens, from an object stream", pdfObjectStream(`7 0 << /Type /Page /AA << /O ${URI} >> >>`)],
+    ["through a repeated action type", pdf("<< /OpenAction << /S /GoTo /S /URI /URI (https://example.invalid/) >> >>")],
+    ["through an indirect action type", pdf("<< /OpenAction << /S 5 0 R /URI (https://example.invalid/) >> >>")],
+    ["through an unexpected key", pdf(`<< /Type /Page /X ${URI} >>`)],
+    ["to load external data", pdf("<< /Type /XObject /F << /FS /URL /F (https://example.invalid/) >> >>")],
+  ])("refuses a PDF that opens a web address %s", async (_name, content) => {
+    await expectRefused(asPdf(content), "active_content");
+  });
+
   it.each<[string, Buffer | string]>([
     ["empty", ""],
     ["binary", Buffer.from("a,b\n\x00,c\n", "latin1")],

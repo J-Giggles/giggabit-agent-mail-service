@@ -52,7 +52,7 @@ one row. A generic type such as `application/octet-stream` is refused.
 
 | Type | Content check |
 | --- | --- |
-| PDF | Header and end marker. No encryption, JavaScript, launch, embedded-file, remote-go-to, form-submission, rich-media, or XFA names, including inside compressed object streams. |
+| PDF | Header and end marker. No encryption, JavaScript, launch, embedded-file, remote-go-to, form-submission, rich-media, or XFA names, and nothing that can open a web address without a click. This includes compressed object streams. |
 | PNG | Complete chunk sequence with valid checksums and nothing after the end. |
 | JPEG | Complete marker sequence with nothing after the end. |
 | CSV | UTF-8 text without control characters. Comma or semicolon delimiter, at least two columns, and the same number in every row. |
@@ -65,10 +65,15 @@ Examples are:
 - a DOCX whose field codes are split across tracked changes, or whose links
   point to files;
 - a PDF with attachments or malformed syntax that readers would repair; and
+- a PDF with actions tied to opening, closing, or moving between pages or form
+  fields, or with one action chained to another;
+- a PDF whose document-open action is stored separately, if it also stores a
+  link action separately;
 - a PDF whose text or links contain a blocked name after a slash, such as a web
   address ending in `/JavaScript`.
 
-PDF links are not checked. A link can use any address, including a `file:` or
+A PDF may contain links that a reader has to click. Their addresses are not
+checked. A link can use any address, including a `file:` or
 `javascript:` one, so do not follow links in an exported PDF automatically.
 
 CSV data is never altered. `spreadsheet_formula_risk` is `true` when a cell could

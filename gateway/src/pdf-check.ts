@@ -21,12 +21,22 @@ const ACTIVE_NAMES = new Set([
 ]);
 
 /** Keys whose value decides what an object is. An indirect value could be read differently elsewhere. */
-const DIRECT_KEYS = new Set(["/S", "/Subtype", "/Type"]);
+const DIRECT_KEYS = new Set(["/FS", "/S", "/Subtype", "/Type"]);
+/** Keys kept in nested dictionaries too, because they decide whether an action runs without a click. */
+const ACTION_KEYS = new Set(["/FS", "/Next", "/OpenAction", "/S"]);
+const URI_ACTION = "URI action";
+const PAGE_ACTION = "page action";
 /** Bytes that some readers skip as white space and others keep as part of a name or number. */
 const AMBIGUOUS_BYTES = /[\x01-\x08\x0b\x0e-\x1f\x7f\x80\xff]/;
 
 /** Only a top-level dictionary keeps its entries. Nested values are checked and dropped, to bound memory. */
 type PdfValue = string | Map<string, string>;
+
+/** Facts from every object in the file, including those in object streams. */
+interface DocumentActions {
+  hasIndirectOpenAction: boolean;
+  hasStandaloneUriAction: boolean;
+}
 
 function active(): never {
   throw new AttachmentExportRefusal("active_content");
@@ -51,7 +61,10 @@ class PdfParser {
   offset = 0;
   #work: number;
 
-  constructor(readonly text: string) {
+  constructor(
+    readonly text: string,
+    readonly actions: DocumentActions,
+  ) {
     this.#work = text.length * 8 + 4096;
   }
 
@@ -115,16 +128,18 @@ class PdfParser {
         if (key[0] !== "/" || entries.has(key)) active();
         const value = this.value(undefined, depth + 1);
         if (typeof value !== "string" || (DIRECT_KEYS.has(key) && value === "reference")) active();
-        if (depth === 0) entries.set(key, value);
+        // Only /A, which waits for a click, may hold a URI action. /AA runs actions on page and other events.
+        if (key === "/AA" || (value === URI_ACTION && key !== "/A")) active();
+        if (depth === 0 || ACTION_KEYS.has(key)) entries.set(key, value);
       }
-      return depth === 0 ? entries : "dictionary";
+      return this.#checkActions(entries, depth);
     }
     if (token === "[") {
       let only = "";
       let count = 0;
       for (let item = this.token(); item !== "]"; item = this.token()) {
         const value = this.value(item, depth + 1);
-        only = typeof value === "string" ? value : active();
+        only = typeof value === "string" && value !== URI_ACTION ? value : active();
         count += 1;
       }
       return count === 1 ? `[${only}]` : "array";
@@ -136,6 +151,19 @@ class PdfParser {
     this.offset = after;
     return token;
   }
+
+  /** Refuses actions that could open a web address without a click, and describes a nested dictionary. */
+  #checkActions(entries: Map<string, string>, depth: number): PdfValue {
+    const type = entries.get("/S");
+    // A chained action runs after the first one. External data at a URL loads by itself.
+    if ((type !== undefined && entries.has("/Next")) || entries.get("/FS") === "/URL") active();
+    const open = entries.get("/OpenAction");
+    if (open === "dictionary") active();
+    if (open === "reference") this.actions.hasIndirectOpenAction = true;
+    if (depth > 0) return type === "/URI" ? URI_ACTION : type === "/GoTo" || type === "/Named" ? PAGE_ACTION : "dictionary";
+    if (type === "/URI") this.actions.hasStandaloneUriAction = true;
+    return entries;
+  }
 }
 
 function integer(value: string | undefined): number {
@@ -146,7 +174,7 @@ function integer(value: string | undefined): number {
  * Parses every object in an object stream and returns the work done. The compressed data must fill /Length exactly
  * and objects must not overlap, because some readers stop at those boundaries and others read past them.
  */
-function checkObjectStream(data: Buffer, dictionary: Map<string, string>, budget: number): number {
+function checkObjectStream(data: Buffer, dictionary: Map<string, string>, budget: number, actions: DocumentActions): number {
   const count = integer(dictionary.get("/N"));
   const first = integer(dictionary.get("/First"));
   const length = integer(dictionary.get("/Length"));
@@ -167,7 +195,7 @@ function checkObjectStream(data: Buffer, dictionary: Map<string, string>, budget
   if (!/^\r?\n?$/.test(data.toString("latin1", result.engine.bytesWritten, length))) active();
   const text = result.buffer.toString("latin1");
   refuseActiveNames(text);
-  const parser = new PdfParser(text);
+  const parser = new PdfParser(text, actions);
   let header = 0;
   let previousEnd = first;
   for (let index = 0; index < count; index += 1) {
@@ -186,7 +214,8 @@ function checkObjectStream(data: Buffer, dictionary: Map<string, string>, budget
 }
 
 /**
- * Refuses encrypted PDFs and those naming active features, including inside compressed object streams. Readers can
+ * Refuses encrypted PDFs, those naming active features, and those that can open a web address without a click,
+ * including inside compressed object streams. Links that wait for a click are allowed. Readers can
  * find an object at any offset, so every "obj" and "trailer" is followed, even one inside a comment or other data.
  * This is a screen, not a full PDF parser: an accepted PDF is still untrusted.
  */
@@ -197,7 +226,8 @@ export function checkPdf(content: Buffer): void {
   }
   refuseActiveNames(text);
 
-  const parser = new PdfParser(text);
+  const actions = { hasIndirectOpenAction: false, hasStandaloneUriAction: false };
+  const parser = new PdfParser(text, actions);
   let budget = MAX_OBJECT_STREAM_WORK;
   for (const match of text.matchAll(/(?<!end)obj|trailer/g)) {
     // Image data can contain these letters by chance, so a match needs an object header, a line start, or a
@@ -221,7 +251,9 @@ export function checkPdf(content: Buffer): void {
     const lineEnd = /\r?\n/y;
     lineEnd.lastIndex = parser.offset;
     if (!lineEnd.test(text)) active();
-    budget -= checkObjectStream(content.subarray(lineEnd.lastIndex), dictionary, budget);
+    budget -= checkObjectStream(content.subarray(lineEnd.lastIndex), dictionary, budget, actions);
     if (budget <= 0) active();
   }
+  // Readers can disagree about which object a reference names, so any standalone URI action could be the target.
+  if (actions.hasIndirectOpenAction && actions.hasStandaloneUriAction) active();
 }

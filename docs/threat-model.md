@@ -46,7 +46,11 @@ gateway requires all three to agree on PDF, PNG, JPEG, CSV, or DOCX.
 
 - PDFs that are encrypted or name JavaScript, launch actions, embedded files,
   remote go-to actions, form submission, rich media, or XFA are refused, as are
-  object streams the gateway cannot decode. Link addresses are not checked. The
+  object streams the gateway cannot decode. PDFs that can open a web address
+  without a click are refused. This covers document-open actions, every
+  additional action (`/AA`) on a document, page, annotation, or form field,
+  chained actions, and external data at a URL. Links that need a click are
+  allowed, and their addresses are not checked. The
   check is not a full PDF parser and does not look for reader exploits.
 - DOCX relationships and fields must be on an allow list. This refuses macros,
   OLE objects, ActiveX, embedded packages, DDE, and external content. Entry count,
