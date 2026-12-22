@@ -67,9 +67,20 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
       },
       async (input) => {
         try {
-          const result = await gateway.callTool(principal, name, input as Record<string, unknown>);
+          const { content_base64: blob, ...result } = await gateway.callTool(
+            principal,
+            name,
+            input as Record<string, unknown>,
+          );
+          const text = { type: "text" as const, text: JSON.stringify(result) };
+          if (typeof blob !== "string") return { content: [text], structuredContent: result };
+          // Exported bytes appear once, as a binary resource, so the response does not repeat them.
+          const { attachment_ref: ref, content_type: mimeType } = result.attachment as Record<string, string>;
           return {
-            content: [{ type: "text" as const, text: JSON.stringify(result) }],
+            content: [
+              text,
+              { type: "resource" as const, resource: { uri: `attachment-export:${ref}`, mimeType: mimeType!, blob } },
+            ],
             structuredContent: result,
           };
         } catch {
@@ -93,7 +104,11 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
   }
   register(
     "attachments",
-    "Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox.",
+    `Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox.${
+      gateway.attachmentExportEnabled
+        ? " After download, export returns a rescanned PDF, PNG, JPEG, CSV, or DOCX for grants the operator allows."
+        : ""
+    }`,
     true,
   );
   register("send", "Create drafts, send new messages, and reply with circuit-breaker protection.", false);

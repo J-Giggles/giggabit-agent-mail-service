@@ -29,12 +29,38 @@ attachments are untrusted.
   arguments or environment variables.
 - HTML is sanitized; remote content is not loaded; links are not opened
   automatically; attachments fail closed through ClamAV and bubblewrap.
+- Raw attachment export is disabled by default and limited to operator-listed
+  grants. The gateway checks, scans, audits, and returns one in-memory copy.
 - Sends and replies require idempotency keys and enforce recipient, rate, loop,
   bounce, and automatic-response controls.
 - Deletion moves mail to provider trash; permanent deletion is unsupported.
 - Logs and audit records exclude message content and credential material.
 - The Magic-Link Capability is disabled by default and cannot exceed operator
   grant/sender/exact-host policy.
+
+## Attachment export
+
+Export lets untrusted bytes leave quarantine, so an operator must opt in for
+each Mailbox Grant. Senders control the filename, MIME type, and content. The
+gateway requires all three to agree on PDF, PNG, JPEG, CSV, or DOCX.
+
+- PDFs that are encrypted or name JavaScript, launch actions, embedded files,
+  remote go-to actions, form submission, rich media, or XFA are refused, as are
+  object streams the gateway cannot decode. Link addresses are not checked. The
+  check is not a full PDF parser and does not look for reader exploits.
+- DOCX relationships and fields must be on an allow list. This refuses macros,
+  OLE objects, ActiveX, embedded packages, DDE, and external content. Entry count,
+  expanded size, and tag count are bounded. Images inside a DOCX get a signature
+  check only.
+- CSV content is returned unchanged. The gateway flags possible spreadsheet
+  formulas, and the recipient must handle them.
+- One run can have one export in progress, and the gateway runs at most two, to
+  bound scanner memory.
+- A scanner error, timeout, or missing scanner refuses the export. So does a
+  failed audit write.
+
+An exported file has left the gateway's control. Run cleanup and expiry do not
+reach copies that the agent keeps.
 
 ## Explicit non-goals
 

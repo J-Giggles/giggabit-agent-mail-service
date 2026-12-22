@@ -48,4 +48,5 @@ access separately.
 
 Audit and encrypted provider state remain local until the operator removes
 them. Per-run attachments are removed at run end with a 24-hour fallback.
-Fetched bodies and access tokens are not durable.
+Fetched bodies and access tokens are not durable. Files returned by
+[attachment export](attachment-export.md) are outside this cleanup.

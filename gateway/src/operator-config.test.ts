@@ -51,4 +51,33 @@ describe("Operator Configuration file seam", () => {
     await writeFile(path, JSON.stringify({ password: "not-allowed" }));
     await expect(readOperatorConfig(path)).rejects.toThrow("operator configuration is invalid");
   });
+
+  it("enables attachment export only for named grants and a bounded size", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "operator-config-export-"));
+    const path = join(directory, "operator.json");
+    const read = async (attachmentExport: unknown) => {
+      await writeFile(path, JSON.stringify({ attachment_export: attachmentExport }));
+      return readOperatorConfig(path);
+    };
+
+    await expect(read({ enabled: false })).resolves.toEqual({});
+    await expect(read({ enabled: true, grant_ids: ["test-grant"] })).resolves.toEqual({
+      attachmentExportPolicy: { grantIds: ["test-grant"] },
+    });
+    await expect(read({ enabled: true, grant_ids: ["test-grant"], max_bytes: 1024 })).resolves.toEqual({
+      attachmentExportPolicy: { grantIds: ["test-grant"], maxBytes: 1024 },
+    });
+    for (const invalid of [
+      true,
+      {},
+      { enabled: true },
+      { enabled: "true", grant_ids: ["test-grant"] },
+      { enabled: true, grant_ids: [] },
+      { enabled: true, grant_ids: ["test-grant"], max_bytes: 0 },
+      { enabled: true, grant_ids: ["test-grant"], max_bytes: 10 * 1024 * 1024 + 1 },
+      { enabled: true, grant_ids: ["test-grant"], types: ["exe"] },
+    ]) {
+      await expect(read(invalid)).rejects.toThrow("operator configuration is invalid");
+    }
+  });
 });

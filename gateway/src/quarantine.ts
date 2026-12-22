@@ -1,13 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+const ATTACHMENT_REF_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,4095}$/;
 const DEFAULT_LIFETIME_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 export interface AttachmentScanner {
   scan(path: string): Promise<{ clean: boolean; signature?: string }>;
+}
+
+/** Scans the exact in-memory bytes that will be exported, so no file can be swapped after the scan. */
+export interface AttachmentContentScanner {
+  scanContent(content: Buffer): Promise<{ clean: boolean }>;
 }
 
 export interface AttachmentQuarantineOptions {
@@ -20,6 +27,7 @@ export interface AttachmentQuarantineOptions {
 
 interface StoreAttachmentInput {
   runId: string;
+  grantId?: string;
   attachmentRef: string;
   filename: string;
   contentType: string;
@@ -32,12 +40,17 @@ export interface QuarantinedAttachment {
   content_type: string;
   path: string;
   expires_at: string;
+  grant_id?: string;
 }
 
 function assertId(label: string, value: string): void {
   if (!ID_PATTERN.test(value)) {
     throw new Error(`${label} is invalid`);
   }
+}
+
+function assertAttachmentRef(value: string): void {
+  if (!ATTACHMENT_REF_PATTERN.test(value)) throw new Error("attachmentRef is invalid");
 }
 
 function safeFilename(filename: string): string {
@@ -63,7 +76,7 @@ export class AttachmentQuarantine {
 
   async store(input: StoreAttachmentInput): Promise<QuarantinedAttachment> {
     assertId("runId", input.runId);
-    assertId("attachmentRef", input.attachmentRef);
+    assertAttachmentRef(input.attachmentRef);
     if (!input.contentType.trim()) {
       throw new Error("attachment content type is required");
     }
@@ -77,7 +90,7 @@ export class AttachmentQuarantine {
     await mkdir(runDirectory, { recursive: true, mode: 0o700 });
     await chmod(runDirectory, 0o700);
     const filename = safeFilename(input.filename);
-    const path = join(runDirectory, `${input.attachmentRef}-${randomUUID()}-${filename}`);
+    const path = join(runDirectory, randomUUID());
     await writeFile(path, input.content, { flag: "wx", mode: 0o600 });
     await chmod(path, 0o600);
 
@@ -98,6 +111,7 @@ export class AttachmentQuarantine {
       content_type: input.contentType,
       path,
       expires_at: new Date(this.#now().getTime() + this.#lifetimeMs).toISOString(),
+      ...(input.grantId === undefined ? {} : { grant_id: input.grantId }),
     };
     const handles = this.#handles.get(input.runId) ?? new Map<string, QuarantinedAttachment>();
     const previous = handles.get(input.attachmentRef);
@@ -109,10 +123,35 @@ export class AttachmentQuarantine {
 
   resolve(runId: string, attachmentRef: string): QuarantinedAttachment {
     assertId("runId", runId);
-    assertId("attachmentRef", attachmentRef);
+    assertAttachmentRef(attachmentRef);
     const attachment = this.#handles.get(runId)?.get(attachmentRef);
     if (!attachment) throw new Error("quarantined attachment handle was not found for this run");
     return attachment;
+  }
+
+  /** Resolves an unexpired attachment only for the run and mailbox grant that downloaded it. */
+  resolveForGrant(runId: string, grantId: string, attachmentRef: string): QuarantinedAttachment {
+    const attachment = this.resolve(runId, attachmentRef);
+    if (attachment.grant_id !== grantId || new Date(attachment.expires_at).getTime() <= this.#now().getTime()) {
+      throw new Error("quarantined attachment handle was not found for this grant");
+    }
+    return attachment;
+  }
+
+  /** Reads a quarantined file without following links. Returns undefined when it exceeds maxBytes. */
+  async read(attachment: QuarantinedAttachment, maxBytes: number): Promise<Buffer | undefined> {
+    const file = await open(attachment.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const info = await file.stat();
+      if (!info.isFile()) throw new Error("quarantined attachment is not a regular file");
+      if (info.size > maxBytes) return undefined;
+      const content = Buffer.alloc(info.size);
+      const { bytesRead } = await file.read(content, 0, info.size, 0);
+      if (bytesRead !== info.size) throw new Error("quarantined attachment could not be read");
+      return content;
+    } finally {
+      await file.close();
+    }
   }
 
   async cleanupRun(runId: string): Promise<void> {

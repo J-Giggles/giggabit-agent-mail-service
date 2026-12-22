@@ -102,4 +102,27 @@ describe("Attachment quarantine seam", () => {
     ).rejects.toThrow("scanner unavailable");
     await expect(readdir(join(root, "run-failed-scan"))).resolves.toEqual([]);
   });
+
+  it("accepts provider-length references and filenames without using them in the host path", async () => {
+    const root = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-quarantine-"));
+    temporaryDirectories.push(root);
+    const quarantine = new AttachmentQuarantine({ root, scanner: { scan: async () => ({ clean: true }) } });
+    const messageRef = `m1.${Buffer.from(
+      JSON.stringify({ version: 1, folder: "INBOX", uidValidity: "1700000000", uid: 4242 }),
+    ).toString("base64url")}`;
+    const attachmentRef = `a1.${Buffer.from(JSON.stringify({ version: 1, messageRef, index: 0 })).toString("base64url")}`;
+    const filename = `${"long-name-".repeat(25)}.pdf`;
+
+    const result = await quarantine.store({
+      runId: "run-1",
+      attachmentRef,
+      filename,
+      contentType: "application/pdf",
+      content: Buffer.from("synthetic"),
+    });
+
+    expect(result).toMatchObject({ attachment_ref: attachmentRef, filename });
+    expect(result.path).not.toContain("long-name");
+    expect(quarantine.resolve("run-1", attachmentRef)).toBe(result);
+  });
 });

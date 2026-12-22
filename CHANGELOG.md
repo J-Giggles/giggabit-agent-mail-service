@@ -6,6 +6,10 @@ notes.
 
 ## Unreleased
 
+- add operator-controlled export of PDF, PNG, JPEG, CSV, and DOCX attachments,
+  off by default and gated by content checks, ClamAV, a size cap, and audit;
+- accept full-length IMAP attachment references in quarantine, which previously
+  refused references over 128 characters;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - make verification fail closed when required tools are missing;

@@ -46,9 +46,10 @@ async function main(): Promise<void> {
   auditKey.fill(0);
   const circuitStore = new SqliteMailCircuitStateStore(join(stateDirectory, "outbound-state.sqlite"));
   const circuitBreaker = new MailCircuitBreaker({ stateStore: circuitStore });
+  const scanner = new ClamAvScanner();
   const quarantine = new AttachmentQuarantine({
     root: join(runtimeDirectory, "attachments"),
-    scanner: new ClamAvScanner(),
+    scanner,
   });
   await quarantine.cleanupExpired();
 
@@ -72,6 +73,8 @@ async function main(): Promise<void> {
     circuitBreaker,
     quarantine,
     attachmentInspector: new BwrapAttachmentInspector(),
+    exportScanner: scanner,
+    ...(operatorConfig.attachmentExportPolicy ? { attachmentExportPolicy: operatorConfig.attachmentExportPolicy } : {}),
     ...(operatorConfig.magicLinkPolicy ? { magicLinkPolicy: operatorConfig.magicLinkPolicy } : {}),
   });
   const tailnet = new TailscaleCliVerifier();

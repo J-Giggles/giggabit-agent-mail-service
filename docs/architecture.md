@@ -31,7 +31,9 @@ provider credentials, the vault key, host paths, or plaintext magic links.
 - `folders`: list folders.
 - `messages`: search, read, move, and recoverably trash.
 - `send`: draft, send, and reply with idempotency and volume controls.
-- `attachments`: quarantine, scan, and inspect eligible text in a sandbox.
+- `attachments`: quarantine, scan, and inspect eligible text in a sandbox;
+  [export](attachment-export.md) allowed file types only when operator policy
+  enables it.
 - `magic_link`: optional claim, release, and consume operations; absent unless
   operator policy enables it.
 
