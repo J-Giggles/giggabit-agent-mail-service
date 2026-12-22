@@ -83,6 +83,7 @@ export class ProviderVerificationHarness {
       subject,
       body: "Synthetic test content.",
     });
+    if (sent.success !== true) throw new Error("synthetic provider send was not confirmed");
     const providerIdentifiers = [String(sent.message_id)];
     const original = await this.#waitFor("INBOX", tag, 1);
     const originalDetail = await this.#provider.read({ folder: "INBOX", messageRef: original[0]!.messageRef });
@@ -116,6 +117,7 @@ export class ProviderVerificationHarness {
       message_ref: originalDetail.messageRef,
       body: "Synthetic reply content.",
     });
+    if (replied.success !== true) throw new Error("synthetic provider reply was not confirmed");
     providerIdentifiers.push(String(replied.message_id));
     const inboxMessages = await this.#waitFor("INBOX", tag, 2);
     let moved = 0;
@@ -164,7 +166,7 @@ export class ProviderVerificationHarness {
   async #waitFor(folder: string, tag: string, minimum: number) {
     for (let attempt = 0; attempt < this.#attempts; attempt += 1) {
       const messages = await this.#provider.search({ folder, query: `SUBJECT ${tag}`, limit: 100 });
-      const owned = messages.filter((message) => message.subject.includes(tag));
+      const owned = messages.filter((message) => "subject" in message && message.subject.includes(tag));
       if (owned.length >= minimum) return owned;
       if (attempt + 1 < this.#attempts) await new Promise((resolve) => setTimeout(resolve, this.#intervalMs));
     }

@@ -29,6 +29,9 @@ attachments are untrusted.
   arguments or environment variables.
 - HTML is sanitized; remote content is not loaded; links are not opened
   automatically; attachments fail closed through ClamAV and bubblewrap.
+- Messages are parsed in child processes with size, time, memory, and concurrency
+  limits. A message that exceeds them is refused, and other requests continue.
+- A send whose outcome is unknown is reported as uncertain and never retried.
 - Sends and replies require idempotency keys and enforce recipient, rate, loop,
   bounce, and automatic-response controls.
 - Deletion moves mail to provider trash; permanent deletion is unsupported.

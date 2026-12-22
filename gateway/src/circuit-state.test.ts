@@ -64,9 +64,9 @@ describe("persistent outbound safety state", () => {
 
     const secondStore = new SqliteMailCircuitStateStore(path);
     const second = new MailCircuitBreaker({ stateStore: secondStore });
-    expect(() =>
+    expect(
       second.reserve({ grantId: "mailbox-1", idempotencyKey: "run-2-send-0001", recipientCount: 1 }),
-    ).toThrow("already in progress");
+    ).toMatchObject({ status: "duplicate", result: { success: false, outcome: "uncertain" } });
     secondStore.close();
   });
 });

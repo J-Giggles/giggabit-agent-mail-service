@@ -44,6 +44,46 @@ The default preserves encrypted state. Permanent purge requires the explicit
 `--purge-state --confirm-purge` pair and cannot be undone. Revoke provider
 access separately.
 
+## Messages that cannot be read
+
+A message is refused when it is over 50 MiB, cannot be parsed, or takes too long
+to parse: 3 seconds in a search, or 10 seconds in a read or download. One search
+has 30 seconds in total, and reading one message has 60. The gateway parses at
+most two messages and downloads at most six at a time.
+
+Each parse runs in its own process. The service writes no core dumps, so a failed
+parse leaves no message content on disk.
+
+A read returns at most 1 MiB of text, 500 attachments, and 20,000 characters of
+each address list. It adds `truncated: true` when it left something out. A
+magic-link claim refuses such a message.
+
+A search returns the other matches and lists the rest under `skipped`, with
+`message_ref`, `folder`, and one of these reasons: `too_large`, `unparseable`,
+`time_limit`, `busy`, or `unavailable`. The last means that the mail server did
+not return the message, for example because it was just deleted. A search fails
+as a whole when the connection to the mail server is lost. Moving or trashing a skipped message still works. A
+magic-link claim fails when its search skips any message.
+
+Audit records name the action and reason, for example
+`messages.search.skipped.too_large` or `messages.read.refused.unparseable`, with
+a hashed message reference.
+
+## Sends with an uncertain outcome
+
+A connection can fail after the mail server accepts a message but before the
+gateway hears about it, or the gateway can stop during a send. The send then returns `success: false` and
+`outcome: "uncertain"`, and the audit log records `send.new.uncertain` or
+`send.reply.uncertain`. The gateway never retries it. Repeating the same
+idempotency key returns the same answer without sending, including after a
+restart. A reply keeps its lock on the original message.
+
+Check the Sent folder or ask the recipient before sending again with a new key.
+A send still fails as an error, and can be retried with the same key, when the
+server clearly refused it or when connecting and signing in failed. The gateway
+tests both before each send. If a sent message cannot be recorded, the result
+says so in `detail`.
+
 ## Retention
 
 Audit and encrypted provider state remain local until the operator removes

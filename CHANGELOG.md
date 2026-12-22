@@ -8,6 +8,11 @@ notes.
 
 - update `cross-spawn`, `domutils`, `hono`, and `vite` to clear published
   security advisories;
+- parse messages in separate processes with size, time, and memory limits,
+  and report messages that a search skipped instead of failing the search;
+- keep running when a mail server drops a connection;
+- report a send as uncertain, and never repeat it, when the connection fails
+  after the server may have accepted it;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - make verification fail closed when required tools are missing;

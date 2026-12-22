@@ -24,6 +24,16 @@ export interface MailMessageSummary {
   to: string[];
   receivedAt: string;
   snippet: string;
+  /** An address list was cut, so a comparison with it proves nothing. */
+  truncated?: boolean;
+}
+
+/** A search match that was left out of the results. */
+export interface SkippedMessage {
+  messageRef: string;
+  folder: string;
+  /** "unavailable" means that the server did not return the message, for example because it was just deleted. */
+  skipped: "busy" | "time_limit" | "too_large" | "unavailable" | "unparseable";
 }
 
 export interface MailAttachmentSummary {
@@ -42,6 +52,8 @@ export interface MailMessageDetail extends Omit<MailMessageSummary, "snippet"> {
   references?: string[];
   attachments: MailAttachmentSummary[];
   autoSubmitted?: boolean;
+  /** Text, HTML, an address list, or the attachment list was cut to what the gateway returns. */
+  truncated?: boolean;
 }
 
 export interface SearchMailInput {
@@ -65,6 +77,13 @@ export interface SendMailInput {
 
 export interface SendMailResult {
   messageId: string;
+}
+
+/** The connection failed when the mail server may already have accepted the message. Sending again could duplicate it. */
+export class SendOutcomeUnknownError extends Error {
+  constructor(options?: ErrorOptions) {
+    super("the mail server may have accepted the message", options);
+  }
 }
 
 export interface ReplyMailInput extends SendMailInput {
@@ -106,7 +125,7 @@ export interface MailboxProvider {
   grant: MailboxGrantDescriptor;
   listFolders(): Promise<MailFolder[]>;
   ensureFolder?(folder: string): Promise<void>;
-  search(input: SearchMailInput): Promise<MailMessageSummary[]>;
+  search(input: SearchMailInput): Promise<Array<MailMessageSummary | SkippedMessage>>;
   read(input: ReadMailInput): Promise<MailMessageDetail>;
   send?(input: SendMailInput): Promise<SendMailResult>;
   reply?(input: ReplyMailInput): Promise<SendMailResult>;

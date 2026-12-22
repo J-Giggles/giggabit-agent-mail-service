@@ -96,7 +96,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
     "Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox.",
     true,
   );
-  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection.", false);
+  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking.", false);
 }
 
 export class GatewayMcpHandler {
