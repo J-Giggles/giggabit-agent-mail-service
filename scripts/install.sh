@@ -42,7 +42,8 @@ if [[ "$dry_run" == yes ]]; then
   exit 0
 fi
 
-"$repo_root/scripts/check-installation.sh" /opt/giggabit-agent-mail-service
+"$repo_root/scripts/check-installation.sh" /opt/giggabit-agent-mail-service \
+  /etc/systemd/system/giggabit-agent-mail-service.service
 
 for command in bun node jq openssl tailscale systemd-creds pkexec; do
   require_command "$command"

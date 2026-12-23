@@ -37,11 +37,12 @@ touch /var/lib/clamav/main.cvd "/etc/credstore.encrypted/$name-vault-master"
 echo state > "/var/lib/$name/outbound-state.sqlite"
 
 fake() { cat > "$t/fake/$1"; sed -i "s#@T@#$t#g; s#@NODE@#$real_node#g" "$t/fake/$1"; chmod 755 "$t/fake/$1"; }
-fake node <<< $'#!/bin/sh\nexec @NODE@ "$@"'
+fake node <<< $'#!/bin/sh\nif [ -e @T@/state/old-node ] && [ "$1" = -p ]; then echo 24.9.1; else exec @NODE@ "$@"; fi'
 fake runuser <<'FAKE'
 #!/usr/bin/bash
 shift 3
 if [[ "$1" == tar && -e @T@/state/no-space ]]; then echo part; exit 1; fi
+[[ "$1" != du || ! -e @T@/state/no-du ]] || exit 1
 exec "$@"
 FAKE
 for command in openssl systemd-creds tailscale bwrap clamscan; do fake "$command" <<< $'#!/bin/sh\nexit 0'; done
@@ -160,9 +161,9 @@ reset() { # BUILD STATE FORMAT
   [[ "$1" == july ]] || { mkdir "/etc/$name"; echo '{}' > "/etc/$name/operator.json"; }
   echo "$2" > "$t/state/active"; echo "$3" > "$t/state/format"
 }
-run() { # check|upgrade BUILD, or rollback
+run() { # check|upgrade BUILD, rollback, or forward
   local args=("$1")
-  [[ "$1" == rollback ]] || args+=("$t/payload-$2" "${3:-${payload_digests[$2]:-$(tree_digest "$t/payload-$2")}}" 100.64.0.1)
+  [[ "$1" == rollback || "$1" == forward ]] || args+=("$t/payload-$2" "${3:-${payload_digests[$2]:-$(tree_digest "$t/payload-$2")}}" 100.64.0.1)
   out="$(bash -p -- "$t/script" "${args[@]}" 2>&1)" && code=0 || code=$?
   last="${out##*$'\n'}"
 }
@@ -203,7 +204,9 @@ cases() {
         reset $from $state $format; [[ $exchange == yes ]] || touch "$t/state/no-exchange"
         run upgrade next; expect "upgrade from $from, $state, exchange $exchange" PASS next $state $from
         run rollback; expect '  and back' PASS $from $state next
-        run rollback; expect '  and forward again' PASS next $state $from
+        run rollback; expect '  and back once more changes nothing' 'PASS: The earlier build is back already. The service' $from $state next
+        run forward; expect '  and forward again' PASS next $state $from
+        run forward; expect '  and forward once more changes nothing' 'PASS: The newer build is in place already. The service' next $state $from
         run upgrade later; expect '  and on to a later build' PASS later $state next
         run upgrade later; expect '  and the same build again' 'PASS: This build is already installed. Nothing' later $state next
       done
@@ -237,11 +240,11 @@ cases() {
   run upgrade next 0000; expect 'a changed build' 'FAIL: The new build changed while it was copied. Nothing was changed.' july active
   cp -R --no-dereference "$t/payload-next" "$t/payload-link"; ln -s /etc/passwd "$t/payload-link/program/dist/passwd"
   run upgrade link; expect 'a build with a link that leads outside' 'FAIL: The new build has a link' july active
-  run rollback; expect 'rollback without an earlier build' 'FAIL: There is no earlier build' july active
+  run rollback; expect 'rollback without an earlier build' 'FAIL: There is no other build' july active
   echo x >> "$program/dist/vault.js"; sed -i 's/host-mail-vault//' "$program/dist/vault.js"; run upgrade next
   [[ "$last" == 'FAIL: The installed build is unknown'* ]] || bad 'an unknown build' 'it was not refused'
   reset next active july; run upgrade later; echo x >> "$work/previous/program/dist/gateway.js"
-  for _ in 1 2; do run rollback; [[ "$last" == 'FAIL: The earlier build is damaged'* ]] || bad 'a damaged earlier build' 'it was not refused'; done
+  for _ in 1 2; do run rollback; [[ "$last" == 'FAIL: The other build is damaged'* ]] || bad 'a damaged earlier build' 'it was not refused'; done
   whole 'a damaged earlier build' later active
 
   reset july active july
@@ -250,6 +253,7 @@ cases() {
   run upgrade next; expect 'a running admin command' 'FAIL: An admin command is running. Finish it first. Nothing was changed.' july active
   ! grep -qE '^(stop|start)' "$t/state/log" || bad 'a running admin command' 'the service was touched'
   kill %% 2>/dev/null; wait 2>/dev/null || true
+  [[ "$(stat -c %a "/run/$name-upgrade.lock")" == 600 ]] || bad 'the lock' 'other users can hold it'
   (exec 8> "/run/$name-upgrade.lock"; flock 8; run upgrade next; [[ "$last" == 'FAIL: Another upgrade is running'* ]]) || bad 'two upgrades at once' 'the second was not refused'
   whole 'two upgrades at once' july active
   umask 077; run upgrade next; umask 022; expect 'a caller with a strict umask' PASS next active july
@@ -278,7 +282,7 @@ FAKE
 exec unshare --user --map-root-user "$@"
 FAKE
   fake pkexec <<< $'#!/bin/sh\nexit 127'
-  fake tailscale <<< $'#!/bin/sh\necho 100.64.0.1'
+  fake tailscale <<< $'#!/bin/sh\n[ ! -e @T@/state/no-tailscale ] || exit 1\necho 100.64.0.1'
 }
 as_user() {
   out="$(PATH="$t/fake:$PATH" unshare --user --map-user=1000 --map-group=1000 bash "$t/repo/scripts/upgrade.sh" "$@" 2>&1)" && code=0 || code=$?
@@ -314,6 +318,12 @@ review_cases() {
   run rollback; expect 'recovery without a usable Node.js' 'PASS: The old build is back' july active
   /usr/bin/mv "$t/fake/node.away" "$t/fake/node"
 
+  reset july active july; touch "$t/state/old-node"; run upgrade next; expect 'an old Node.js' 'FAIL: The new build needs Node.js 24.18.0' july active
+  run check next; expect '--check with an old Node.js' 'FAIL: The new build needs Node.js 24.18.0' july active; rm "$t/state/old-node"
+  touch "$t/state/no-du"; run upgrade next; expect 'stored data that cannot be measured' 'FAIL: The size of the stored data could not be read. Nothing was changed.' july active; rm "$t/state/no-du"
+  touch "$t/state/bad-state"; run upgrade next; expect 'a damaged login' FAIL july active
+  grep -q 'Add the same mailbox grant again' <<< "$out" || bad 'a damaged login' 'it does not say what to do'
+
   user_part
   for command in upgrade rollback; do
     reset july active july; touch "$t/state/kill-between-renames" "$t/state/no-exchange"; run upgrade next
@@ -325,7 +335,9 @@ review_cases() {
   reset july active july; as_user --check; says 'upgrade.sh --check' 0 'PASS: Ready to upgrade'; whole 'upgrade.sh --check' july active
   as_user; says 'upgrade.sh' 0 'PASS: The new build is installed'
   as_user; says 'upgrade.sh again' 0 'PASS: This build is already installed'
+  as_user --forward; says 'upgrade.sh --forward, already there' 0 'PASS: The newer build is in place already'
   as_user --rollback; says 'upgrade.sh --rollback' 0 'PASS: The earlier build is back'; whole 'upgrade.sh --rollback' july active
+  touch "$t/state/no-tailscale"; as_user; says 'upgrade.sh without Tailscale' 1 'FAIL: An authenticated Tailscale'; rm "$t/state/no-tailscale"
   touch "$t/state/bad-tests"; as_user; says 'upgrade.sh with failing tests' 1 'FAIL: A step failed before the upgrade began. Nothing was changed.'; whole 'upgrade.sh with failing tests' july active
   rm "$t/state/bad-tests"; touch "$t/state/no-sudo"; as_user; says 'upgrade.sh without root access' 3 'ATTENTION: No result came back.'; whole 'upgrade.sh without root access' july active
   rm "$t/state/no-sudo"; sed -i 's/"0.1.0"/"9.0.0"/' "$program/package.json"; as_user
@@ -334,7 +346,7 @@ review_cases() {
 }
 
 # Kills one kind of run after each of its commands, then runs a second command and looks at the end state.
-kill_series() { # CASE FIRST SECOND EXCHANGE, where FIRST is upgrade or rollback and SECOND is same, back, or none
+kill_series() { # CASE FIRST SECOND EXCHANGE, where FIRST is upgrade, rollback, or forward and SECOND is same, back, or none
   local n=0 total end
   while :; do
     n=$((n + 1))
@@ -345,15 +357,15 @@ kill_series() { # CASE FIRST SECOND EXCHANGE, where FIRST is upgrade or rollback
     fi
     prepare "$2" "$4"
     export KILL_AT=$n COUNT_FILE=$t/count
-    if [[ "$2" == upgrade ]]; then run upgrade next; else run rollback; fi
+    if [[ "$2" == upgrade ]]; then run upgrade next; else run "$2"; fi
     unset KILL_AT COUNT_FILE
     [[ "$code" == 137 ]] || break
     committed=no; ! grep -q ' committed ' "$work/record" 2>/dev/null || committed=yes
-    [[ -e "$work/record" ]] || ! cmp -s "$program/build" "$t/builds/next/program/build" || [[ "$2" == rollback ]] || committed=yes
+    [[ -e "$work/record" ]] || ! cmp -s "$program/build" "$t/builds/next/program/build" || [[ "$2" != upgrade ]] || committed=yes
     case "$3" in
-      same) if [[ "$2" == upgrade ]]; then run upgrade next; end=next; else rollback_again; fi ;;
-      back) if [[ "$2" == rollback ]]; then rollback_again; else run rollback; end=july; fi
-        [[ -e "$work/record" || "$last" != 'FAIL: There is no earlier build'* ]] || last=PASS ;;
+      same) case "$2" in upgrade) run upgrade next; end=next ;; rollback) run rollback; end=july ;; forward) run forward; end=next ;; esac ;;
+      back) case "$2" in rollback) run forward; end=next ;; *) run rollback; end=july ;; esac
+        [[ -e "$work/record" || "$last" != 'FAIL: There is no other build'* ]] || last=PASS ;;
       none) run upgrade next 0000
         if [[ "$2" == upgrade ]]; then end=july; [[ $committed == no ]] || end=next; else end="$(cat "$program/build")"; fi
         [[ "$last" != 'FAIL: The new build changed'* ]] || last=PASS ;;
@@ -383,21 +395,15 @@ double_kills() { # FIRST EXCHANGE
     done
   done
 }
-# Without a record, the killed rollback had not begun, or it was complete and only scrap was left. In the second case
-# the same command goes forward again.
-rollback_again() {
-  end=july
-  if [[ ! -e "$work/record" && "$(cat "$program/build")" == july ]]; then end=next; fi
-  run rollback
-}
 prepare() { # FIRST EXCHANGE
   reset july active july
-  if [[ "$1" == rollback ]]; then run upgrade next; [[ "$last" == PASS* ]] || bad prepare 'the upgrade failed'; fi
+  if [[ "$1" != upgrade ]]; then run upgrade next; [[ "$last" == PASS* ]] || bad prepare 'the upgrade failed'; fi
+  if [[ "$1" == forward ]]; then run rollback; [[ "$last" == PASS* ]] || bad prepare 'the rollback failed'; fi
   [[ "$2" == yes ]] || touch "$t/state/no-exchange"
 }
 measure() { # FIRST EXCHANGE
   prepare "$1" "$2"; export COUNT_FILE=$t/count
-  if [[ "$1" == upgrade ]]; then run upgrade next; else run rollback; fi
+  if [[ "$1" == upgrade ]]; then run upgrade next; else run "$1"; fi
   unset COUNT_FILE; cat "$t/count"
 }
 
@@ -405,14 +411,14 @@ case "$2" in
   cases) [[ -n "${ONLY_REVIEW:-}" ]] || cases; review_cases ;;
   kills)
     job=$3 jobs=$4
-    for first in ${FIRST:-upgrade rollback}; do
+    for first in ${FIRST:-upgrade rollback forward}; do
       for second in ${SECOND:-same back none}; do
         for exchange in ${EXCHANGE:-yes no}; do kill_series "$first, then $second, exchange $exchange" "$first" "$second" "$exchange"; done
       done
     done
     [[ "${DOUBLES:-yes}" == yes ]] || EXCHANGE=none
     doubles=0
-    for first in ${FIRST:-upgrade rollback}; do for exchange in ${EXCHANGE:-yes no}; do [[ "$exchange" == none ]] || double_kills "$first" "$exchange"; done; done
+    for first in ${FIRST:-upgrade rollback}; do [[ "$first" != forward ]] || continue; for exchange in ${EXCHANGE:-yes no}; do [[ "$exchange" == none ]] || double_kills "$first" "$exchange"; done; done
     echo "done: killed the recovery too, in $doubles ways (part $((job + 1)) of $jobs)"
     ;;
 esac

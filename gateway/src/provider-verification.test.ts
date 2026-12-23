@@ -78,10 +78,20 @@ describe("provider-safe verification harness", () => {
   });
 
   it.each([
-    ["unsupportedNamespace", "Unsupported IMAP personal namespace."],
-    ["unconfirmedPath", "A selectable mailbox has a different spelling."],
-  ] as const)("says why the test folder could not be created: %s", async (reason, message) => {
-    const provider = { ...oauthProvider(), ensureFolder: async () => { throw new FolderCreateRefusal(reason); } };
+    ["unsupportedNamespace", 0, "Unsupported IMAP personal namespace. Create one selectable folder with this name in the mailbox, then rerun admin verify."],
+    ["unsupportedNamespace", 2, "Unsupported IMAP personal namespace. Keep only one selectable folder with this name in the mailbox, then rerun admin verify."],
+    ["unconfirmedPath", 0, "A selectable mailbox has a different spelling."],
+    ["namespaceUnavailable", 1, "The server did not answer which namespace it has. Try again."],
+    ["creationUnconfirmed", 1, "The server did not confirm folder creation."],
+  ] as const)("says why the test folder could not be created: %s with %i folders", async (reason, existing, message) => {
+    const provider = {
+      ...oauthProvider(),
+      listFolders: async () => [
+        ...gmailFolders,
+        ...Array.from({ length: existing }, (_, index) => ({ path: `${index}/Agent Gateway Test`, name: "Agent Gateway Test" })),
+      ],
+      ensureFolder: async () => { throw new FolderCreateRefusal(reason); },
+    };
     const run = new ProviderVerificationHarness({ provider, testRecipient: "test@example.invalid", pollAttempts: 1 }).run();
     await expect(run).rejects.toBeInstanceOf(VerificationTestFolderError);
     await expect(run).rejects.toThrow(message);

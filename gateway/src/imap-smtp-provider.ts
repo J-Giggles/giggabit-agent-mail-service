@@ -320,7 +320,7 @@ async function folderCreateNamespace(client: ImapFlow) {
   try {
     replies = await rawImapReplies(client, "NAMESPACE", false);
   } catch {
-    throw new FolderCreateRefusal("unsupportedNamespace");
+    throw new FolderCreateRefusal("namespaceUnavailable");
   }
   if (replies.length !== 1) throw new FolderCreateRefusal("unsupportedNamespace");
 

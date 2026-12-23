@@ -29,6 +29,7 @@ function imapProvider(
   namespace: Namespace,
   personal: WireNamespace[] = [namespace],
   extensions: {
+    namespaceFails?: boolean;
     mode?: "namespace" | "rev2" | "rev1";
     other?: WireNamespace[];
     shared?: WireNamespace[];
@@ -65,6 +66,7 @@ function imapProvider(
           }
         } else {
           expect(command).toBe("NAMESPACE");
+          if (extensions.namespaceFails) throw new Error("connection lost");
           await options.untagged.NAMESPACE?.({
             attributes: [
               wireNamespace(personal, extensions.delimiterType),
@@ -199,6 +201,12 @@ describe("IMAP folder creation", () => {
 
     await expect(provider.ensureFolder("Archive")).resolves.toBe("Archive");
     expect(create).toHaveBeenCalledWith("Archive");
+  });
+
+  it("does not take a failed NAMESPACE command for an unsupported server", async () => {
+    const { provider, create } = imapProvider({ prefix: "", delimiter: "/" }, [], { namespaceFails: true });
+    await expect(provider.ensureFolder("Archive")).rejects.toThrow("The server did not answer which namespace it has");
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("requires NAMESPACE and does not fall back to a root LIST", async () => {

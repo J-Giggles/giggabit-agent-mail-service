@@ -9,9 +9,10 @@ import { findFolder, FolderCreateRefusal, type MailMessageDetail, type MailboxPr
 const TEST_FOLDER = "Agent Gateway Test";
 
 export class VerificationTestFolderError extends Error {
-  constructor(specialUse?: "Drafts" | "Trash" | FolderCreateRefusal) {
+  constructor(specialUse?: "Drafts" | "Trash" | FolderCreateRefusal, duplicate = false) {
     super(specialUse instanceof FolderCreateRefusal
-      ? `The folder "${TEST_FOLDER}" could not be created. ${specialUse.message}`
+      ? `The folder "${TEST_FOLDER}" could not be created. ${specialUse.message}${specialUse.reason !== "unsupportedNamespace" ? "" :
+        ` ${duplicate ? "Keep only" : "Create"} one selectable folder with this name in the mailbox, then rerun admin verify.`}`
       : specialUse
       ? `Set up a selectable ${specialUse} folder with its IMAP special-use role, then rerun admin verify.`
       : `Create or fix the folder "${TEST_FOLDER}" in this mailbox, then rerun admin verify. It must be selectable.`);
@@ -192,7 +193,7 @@ export class ProviderVerificationHarness {
       if (!(error instanceof FolderCreateRefusal)) throw error;
       // Everything else can still be verified in a folder that exists already.
       const [folder, duplicate] = folders.filter(({ name }) => name === TEST_FOLDER);
-      if (error.reason !== "unsupportedNamespace" || !folder || duplicate) throw new VerificationTestFolderError(error);
+      if (error.reason !== "unsupportedNamespace" || !folder || duplicate) throw new VerificationTestFolderError(error, duplicate !== undefined);
       return { testFolder: folder.path, folderCreation: "unsupported (unpinned namespace)" };
     }
   }
