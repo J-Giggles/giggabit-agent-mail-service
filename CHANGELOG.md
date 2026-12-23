@@ -30,6 +30,7 @@ notes.
   that the provider still has to end its access;
 - report a send as uncertain, and never repeat it, when the connection fails
   after the server may have accepted it;
+- add idempotent creation of nested mailbox folders;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - make verification fail closed when required tools are missing;

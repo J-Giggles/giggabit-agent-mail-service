@@ -18,7 +18,7 @@ import { mailboxCliOptions, type MailboxCliOptions } from "./mailbox-cli-options
 import { microsoftOAuthBase, microsoftTenant } from "./microsoft-tenant.js";
 import { VaultMailboxConnectionSource } from "./oauth-connection-source.js";
 import { defaultOutboundLimits, readOutboundLimits } from "./outbound-limits.js";
-import { ProviderVerificationHarness } from "./provider-verification.js";
+import { ProviderVerificationHarness, VerificationTestFolderError } from "./provider-verification.js";
 import { checkState } from "./state-check.js";
 import { lockState, StateInUseError } from "./state-lock.js";
 import { CredentialVault, UnreadableLoginError, type MailboxSecret } from "./vault.js";
@@ -427,6 +427,11 @@ async function run(stateDirectory: string): Promise<void> {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   void main()
     .catch((error: unknown) => {
+      if (error instanceof VerificationTestFolderError) {
+        process.stderr.write(`${error.message}\n`);
+        process.exitCode = 2;
+        return;
+      }
       if (error instanceof StateInUseError) {
         process.stderr.write(`${error.message}\n`);
         process.exitCode = 3;

@@ -178,6 +178,7 @@ describe("Sends with an uncertain outcome", () => {
     let saves = 0;
     const stateStore = {
       load: () => undefined,
+      reserveFolderCreation: () => true,
       save: () => {
         saves += 1;
         if (part === "state" && saves > 1) throw new Error("disk full");
@@ -202,6 +203,7 @@ describe("Sends with an uncertain outcome", () => {
     let failing = true;
     const stateStore = {
       load: () => undefined,
+      reserveFolderCreation: () => true,
       save: () => {
         if (failing) throw new Error("disk full");
       },
