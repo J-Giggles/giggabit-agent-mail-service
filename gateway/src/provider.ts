@@ -7,10 +7,12 @@ const folderCreateRefusals = {
   delimiterInSegment: "A folder segment cannot contain the server hierarchy delimiter. Use slash to separate segments.",
   unconfirmedPath: "A selectable mailbox has a different spelling. Use the exact path from folders.list.",
   creationUnconfirmed: "The server did not confirm folder creation. Check folders.list before retrying.",
+  rateLimited: "The folder creation rate limit reached its maximum of 10 per minute for this mailbox. Wait a minute, then try again.",
 };
 
+/** Its messages are fixed and hold nothing private, so agents and operators may read them. */
 export class FolderCreateRefusal extends Error {
-  constructor(reason: keyof typeof folderCreateRefusals) {
+  constructor(readonly reason: keyof typeof folderCreateRefusals) {
     super(folderCreateRefusals[reason]);
   }
 }

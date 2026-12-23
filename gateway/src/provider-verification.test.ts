@@ -7,8 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MailCircuitBreaker, SqliteMailCircuitStateStore } from "./circuit-breaker.js";
 import { HostMailGateway } from "./gateway.js";
 import { ImapSmtpProvider } from "./imap-smtp-provider.js";
-import { ProviderVerificationHarness } from "./provider-verification.js";
-import type { MailFolder, MailboxProvider, SendMailInput } from "./provider.js";
+import { ProviderVerificationHarness, VerificationTestFolderError } from "./provider-verification.js";
+import { FolderCreateRefusal, type MailFolder, type MailboxProvider, type SendMailInput } from "./provider.js";
 
 const gmailFolders = [
   { path: "[Gmail]/Drafts", name: "Drafts", role: "drafts" },
@@ -75,6 +75,44 @@ describe("provider-safe verification harness", () => {
     }).run()).resolves.toMatchObject({ folderCreation: "verified", drafted: 1, moved: 2, trashed: 3 });
     expect(list).toHaveBeenCalledExactlyOnceWith({ listOnly: true });
     expect(provider.ensureFolder).toHaveBeenCalledExactlyOnceWith("Agent Gateway Test");
+  });
+
+  it.each([
+    ["unsupportedNamespace", "Unsupported IMAP personal namespace."],
+    ["unconfirmedPath", "A selectable mailbox has a different spelling."],
+  ] as const)("says why the test folder could not be created: %s", async (reason, message) => {
+    const provider = { ...oauthProvider(), ensureFolder: async () => { throw new FolderCreateRefusal(reason); } };
+    const run = new ProviderVerificationHarness({ provider, testRecipient: "test@example.invalid", pollAttempts: 1 }).run();
+    await expect(run).rejects.toBeInstanceOf(VerificationTestFolderError);
+    await expect(run).rejects.toThrow(message);
+    expect(provider.send).not.toHaveBeenCalled();
+  });
+
+  it("uses an existing test folder when the server does not match the pinned namespace", async () => {
+    let subject = "";
+    const message = (folder: string, messageRef: string) => ({
+      folder, messageRef, subject, from: "test@example.invalid", to: ["test@example.invalid"],
+      receivedAt: "2026-07-11T10:00:00.000Z", snippet: "Synthetic", text: "Synthetic", attachments: [],
+    });
+    const provider = {
+      ...oauthProvider(),
+      listFolders: async () => [...gmailFolders, { path: "Folders.Agent Gateway Test", name: "Agent Gateway Test" }],
+      ensureFolder: async () => { throw new FolderCreateRefusal("unsupportedNamespace"); },
+      send: async (input: SendMailInput) => {
+        subject = input.subject;
+        return { messageId: "sent-1" };
+      },
+      search: async ({ folder }) => [message(folder, "message-1"), message(folder, "message-2")],
+      read: async ({ folder, messageRef }) => message(folder, messageRef),
+      createDraft: async () => ({ folder: "[Gmail]/Drafts", draftRef: "draft-1" }),
+      reply: async () => ({ messageId: "reply-1" }),
+      move: vi.fn(async ({ toFolder, messageRef }) => ({ folder: toFolder, messageRef })),
+      trash: async ({ messageRef }) => ({ folder: "[Gmail]/Trash", messageRef }),
+    } satisfies MailboxProvider;
+    await expect(new ProviderVerificationHarness({
+      provider, testRecipient: "test@example.invalid", pollAttempts: 1,
+    }).run()).resolves.toMatchObject({ folderCreation: "unsupported (unpinned namespace)", moved: 2 });
+    expect(provider.move).toHaveBeenCalledWith(expect.objectContaining({ toFolder: "Folders.Agent Gateway Test" }));
   });
 
   it("names the missing selectable Drafts role before OAuth verification writes anything", async () => {

@@ -34,6 +34,9 @@ notes.
 - report a send as uncertain, and never repeat it, when the connection fails
   after the server may have accepted it;
 - add idempotent creation of nested mailbox folders;
+- tell agents when they reach the folder creation limit, and say in `admin verify`
+  why the test folder could not be created. For a server that does not match the
+  pinned namespace, it uses an existing test folder and checks everything else;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - make verification fail closed when required tools are missing;
