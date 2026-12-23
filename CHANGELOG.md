@@ -24,8 +24,8 @@ notes.
   format and audit hashes;
 - make upgrades safe to interrupt: read every stored login with the new version
   first, put the old version back if anything fails, and add
-  `upgrade.sh --check` and `upgrade.sh --rollback`. `install.sh` is now for new
-  hosts only;
+  `upgrade.sh --check`, `upgrade.sh --rollback`, and `upgrade.sh --forward`.
+  `install.sh` is now for new hosts only;
 - refuse to create a new master key when a login vault exists;
 - let only one process at a time use the stored state, and add
   `admin check-state`;

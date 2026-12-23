@@ -22,7 +22,7 @@ CREDENTIAL=/etc/credstore.encrypted/$SERVICE_NAME-vault-master
 CONFIG_DIR=/etc/$SERVICE_NAME
 OPERATOR_CONFIG=$CONFIG_DIR/operator.json
 
-"$SOURCE_DIR/../scripts/check-installation.sh" "$INSTALL_DIR" "$STATE_DIR" "$CREDENTIAL"
+"$SOURCE_DIR/../scripts/check-installation.sh" "$INSTALL_DIR" "/etc/systemd/system/$SERVICE_NAME.service" "$STATE_DIR" "$CREDENTIAL"
 
 systemd_version=$(systemd-creds --version | awk 'NR == 1 { print $2 }')
 case "$systemd_version" in

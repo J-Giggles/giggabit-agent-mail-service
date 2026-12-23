@@ -1,16 +1,17 @@
 #!/bin/sh
-# usage: check-installation.sh INSTALL_DIR [STATE_DIR CREDENTIAL]
+# usage: check-installation.sh INSTALL_DIR UNIT_FILE [STATE_DIR CREDENTIAL]
 #
-# Refuses a new installation where one exists already. It changes nothing.
+# Refuses a new installation where a complete one exists already. It changes nothing.
 set -eu
 
 work="${1%/*}/.${1##*/}-upgrade"
-if [ -e "$1" ] || [ -e "$work/record" ]; then
+# An installation that failed part way has no unit yet, and can run again.
+if { [ -e "$1" ] && [ -e "$2" ]; } || [ -e "$work/record" ]; then
   echo 'The service is installed already, or an upgrade was cut off. Use ./scripts/upgrade.sh. Nothing was changed.' >&2
   exit 1
 fi
 
-if [ "$#" -ge 3 ] && [ -e "$2/vault.sqlite" ] && [ ! -e "$3" ]; then
+if [ "$#" -ge 4 ] && [ -e "$3/vault.sqlite" ] && [ ! -e "$4" ]; then
   echo 'A login vault exists, but its master key is missing. A new key could not read it. Nothing was changed.' >&2
   echo 'Restore the encrypted credential. To delete all stored logins and state instead, run:' >&2
   echo '  ./scripts/uninstall.sh --purge-state --confirm-purge' >&2

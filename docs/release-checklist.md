@@ -7,6 +7,7 @@
 - [ ] `./scripts/verify.sh` passes.
 - [ ] `./scripts/verify-public-release.sh` passes.
 - [ ] `./scripts/verify-integration.sh` passes with zero skips and retries.
+- [ ] `./scripts/upgrade.test.sh all` passes. It kills an upgrade after every command, and no other check runs it.
 - [ ] Dependency vulnerability and licence checks pass.
 - [ ] Gitleaks scans the candidate tree and the complete proposed public history.
 - [ ] `VERSION="$(jq -r '.version' gateway/package.json)"; ./scripts/verify-release-history.sh "v${VERSION}"` proves clean ancestry

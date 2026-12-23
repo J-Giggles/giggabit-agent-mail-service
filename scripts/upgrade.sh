@@ -22,8 +22,9 @@ main() {
     case "$argument" in
       --check | --dry-run) mode=check ;;
       --rollback) mode=rollback ;;
+      --forward) mode=forward ;;
       -h | --help)
-        echo 'usage: ./scripts/upgrade.sh [--check | --rollback]'
+        echo 'usage: ./scripts/upgrade.sh [--check | --rollback | --forward]'
         exit 0
         ;;
       *) printf 'unknown upgrade option: %s\n' "$argument" >&2; exit 2 ;;
@@ -36,8 +37,8 @@ main() {
   # After a power cut the program directory can be missing. The root part puts it back.
   [[ -r "$installed" || -e "/opt/.$name-upgrade/record" ]] || fail 'The service is not installed. Use ./scripts/install.sh. Nothing was changed.'
 
-  if [[ "$mode" == rollback ]]; then
-    as_root rollback
+  if [[ "$mode" == rollback || "$mode" == forward ]]; then
+    as_root "$mode"
   fi
   for argument in bun node jq tailscale; do
     command -v "$argument" >/dev/null 2>&1 || fail "A required command is missing: $argument. Nothing was changed."
@@ -45,7 +46,7 @@ main() {
   node "$repo_root/scripts/version-policy.mjs" at-least "$(node -p 'process.versions.node')" 24.18.0
   node "$repo_root/scripts/version-policy.mjs" at-least "$(bun --version)" 1.3.0
   [[ ! -r "$installed" ]] || node "$repo_root/scripts/version-policy.mjs" upgrade "$(jq -r .version "$installed")" "$(jq -r .version "$gateway/package.json")"
-  address="$(tailscale ip -4 2>/dev/null | head -n 1)"
+  address="$(tailscale ip -4 2>/dev/null | head -n 1)" || address=''
   [[ -n "$address" ]] || fail 'An authenticated Tailscale IPv4 address is required. Nothing was changed.'
 
   echo 'Building and testing the new build. The service keeps running.'

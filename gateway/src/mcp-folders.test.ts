@@ -51,9 +51,10 @@ function setup(ensureFolder: NonNullable<MailboxProvider["ensureFolder"]>) {
 
 describe("Folders through MCP", () => {
   it("passes the folder on and returns its path", async () => {
-    const ensureFolder = vi.fn(async (folder: string) => folder);
+    const ensureFolder = vi.fn(async () => "INBOX.Finance.Receipts");
     const result = await setup(ensureFolder)({ action: "create", folder: "Finance/Receipts" });
     expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ action: "create", folder: "INBOX.Finance.Receipts" });
     expect(ensureFolder).toHaveBeenCalledExactlyOnceWith("Finance/Receipts");
   });
 

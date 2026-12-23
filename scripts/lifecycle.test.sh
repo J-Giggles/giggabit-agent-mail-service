@@ -52,7 +52,7 @@ sandbox="$(mktemp -d)"
 trap 'rm -rf -- "${sandbox:?}"' EXIT
 mkdir "$sandbox/state"
 check_installation() {
-  "$repo_root/scripts/check-installation.sh" "$sandbox/service" "$@" 2>&1
+  "$repo_root/scripts/check-installation.sh" "$sandbox/service" "$sandbox/unit" "$@" 2>&1
 }
 expect_refusal() {
   local message
@@ -65,8 +65,12 @@ expect_refusal() {
 }
 check_installation
 mkdir "$sandbox/service"
+# An installation that failed before it wrote its unit can run again.
+check_installation
+touch "$sandbox/unit"
 expect_refusal 'scripts/upgrade.sh'
 rmdir "$sandbox/service"
+check_installation
 mkdir "$sandbox/.service-upgrade"
 check_installation
 touch "$sandbox/.service-upgrade/record"
@@ -94,8 +98,14 @@ done
 
 # Only root can see the credential, so the root installer has to pass it.
 # shellcheck disable=SC2016
-grep -qF 'check-installation.sh" "$INSTALL_DIR" "$STATE_DIR" "$CREDENTIAL"' "$repo_root/gateway/scripts/install-system-service.sh"
+grep -qF 'check-installation.sh" "$INSTALL_DIR" "/etc/systemd/system/$SERVICE_NAME.service" "$STATE_DIR" "$CREDENTIAL"' "$repo_root/gateway/scripts/install-system-service.sh"
 # shellcheck disable=SC2016
 grep -qF -- '--operator-config /etc/giggabit-agent-mail-service/operator.json' "$repo_root/gateway/bin/giggabit-agent-mail-service-admin-root.in"
+
+minimum="$(sed -n 's/^readonly minimum_node=//p' "$repo_root/gateway/scripts/upgrade-root.sh")"
+[[ ">=$minimum" == "$(jq -r .engines.node "$repo_root/gateway/package.json")" ]] || {
+  echo 'upgrade-root.sh and package.json disagree about the oldest Node.js version' >&2
+  exit 1
+}
 
 echo 'Lifecycle command behavior passed.'

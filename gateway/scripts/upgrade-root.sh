@@ -2,7 +2,7 @@
 # The part of an upgrade that runs as root. Start it with scripts/upgrade.sh.
 #
 # usage: upgrade-root.sh check|upgrade PAYLOAD DIGEST TAILSCALE_IP
-#        upgrade-root.sh rollback
+#        upgrade-root.sh rollback|forward
 #
 # It ends with one line that starts with PASS, FAIL, or ATTENTION. The service is stopped for about a minute. If
 # anything fails, the old build is put back. If this script is killed, the next run finishes or undoes what it started.
@@ -13,6 +13,8 @@ export PATH=/usr/sbin:/usr/bin LC_ALL=C
 
 readonly name=giggabit-agent-mail-service
 readonly unit=$name.service
+# As in package.json.
+readonly minimum_node=24.18.0
 readonly check_unit=$name-upgrade-check.service
 readonly program=/opt/$name
 readonly state_dir=/var/lib/$name
@@ -23,7 +25,8 @@ readonly launcher=/usr/local/bin/$name-agent
 readonly admin_root=/usr/local/libexec/$name-admin-root
 
 # A slot is one complete build: program/, files/ with its launchers and unit, and the digests of both. After the swap,
-# new/ holds the old program. Without a record, new/ and old/ are rubbish.
+# new/ holds the old program. Without a record, new/ and old/ are rubbish. role says whether a saved build is older or
+# newer than the one that replaced it, so that a repeated command never turns around.
 readonly work=/opt/.$name-upgrade
 readonly record=$work/record
 readonly old=$work/old new=$work/new previous=$work/previous
@@ -72,7 +75,8 @@ service_state() {
     echo stopped
   fi
 }
-admin_is_running() { pgrep -f "($admin_root|$program/dist/admin-main\\.js)( |\$)" >/dev/null; }
+# Other users cannot hold up an upgrade with a process that only looks like it.
+admin_is_running() { pgrep -u "root,$user" -f "($admin_root|$program/dist/admin-main\\.js)( |\$)" >/dev/null; }
 
 # Writes standard input to a file in one step.
 put() {
@@ -111,7 +115,7 @@ write_record() { printf '%s\n' "$kind $record_phase $service $old_digest $new_di
 read_record() {
   local line
   line="$(< "$record")" || return 1
-  [[ "$line" =~ ^(upgrade|rollback)\ (started|committed)\ (running|failing|stopped)\ ([0-9a-f]{64})\ ([0-9a-f]{64})$ ]] || return 1
+  [[ "$line" =~ ^(upgrade|rollback|forward)\ (started|committed)\ (running|failing|stopped)\ ([0-9a-f]{64})\ ([0-9a-f]{64})$ ]] || return 1
   kind=${BASH_REMATCH[1]} record_phase=${BASH_REMATCH[2]} service=${BASH_REMATCH[3]}
   old_digest=${BASH_REMATCH[4]} new_digest=${BASH_REMATCH[5]}
 }
@@ -225,7 +229,7 @@ undo() {
   fi
   # The owner may need the admin command to repair a login, so it opens again whatever the check found.
   open_admin "$old" || return 1
-  if [[ "$kind" == rollback && -d "$new" && ! -e "$previous" ]]; then mv -T -- "$new" "$previous" || return 1; fi
+  if [[ "$kind" != upgrade && -d "$new" && ! -e "$previous" ]]; then mv -T -- "$new" "$previous" || return 1; fi
   sync -f "$work" && rm -f -- "$record" && sync -f "$work" && rm -rf -- "$new" "$old" "$work/state.new" || return 1
   [[ "$checked" == yes || "$service" == failing ]] || return 2
 }
@@ -278,14 +282,13 @@ recover() {
   read_record || attention "The record of an earlier run is damaged. Nothing was changed. See $record."
   if [[ "$record_phase" == committed ]]; then
     finish || attention 'An earlier upgrade passed, but cleaning up did not finish.'
-    # The same command again must not go back a second time.
-    [[ "$action$kind" != rollbackrollback ]] || pass "The earlier build is back. The service is $(state_word)."
     unchanged='The cleanup of an earlier upgrade was finished, and nothing else was changed.'
     return 0
   fi
   undo || code=$?
   ((code == 0)) || undo_failed 'An earlier run did not finish.' "$code"
   unchanged='The old build was put back after an earlier run, and nothing else was changed.'
+  # Another step back would be one too many.
   [[ "$action$kind" != rollbackupgrade ]] || pass "The old build is back. The service is $(state_word)."
 }
 
@@ -299,7 +302,11 @@ find_node() {
   command -v node >/dev/null || fail "Node.js is not installed. $unchanged"
   node="$(readlink -f -- "$(command -v node)")"
   safe_node "$node" || fail "The Node.js executable must belong to root, and nobody else may write to it. $unchanged"
+  # An older build may accept an older Node.js, and is tried by loading it.
+  [[ "$action" == rollback ]] || new_enough "$("$node" -p process.versions.node)" ||
+    fail "The new build needs Node.js $minimum_node or newer in /usr/bin. $unchanged"
 }
+new_enough() { [[ "$(printf '%s\n' "$minimum_node" "$1" | sort -V | sed -n 1p)" == "$minimum_node" ]]; }
 safe_node() { [[ -x "$1" && "$(stat -Lc %u "$1")" == 0 && -z "$(find -L "$1" -maxdepth 0 -perm /022)" ]]; }
 
 check_requirements() {
@@ -348,12 +355,14 @@ stage() {
   digest "$slot/files" > "$slot/program/files.digest"
   digests "$slot" "$slot/program" > "$slot/digests"
 }
+role_of() { cat "$1/role" 2>/dev/null || echo older; }
 # The digests of a slot whose program is in $2.
 digests() { printf '%s\n%s\n' "$(digest "$2")" "$(digest "$1/files")"; }
 
 # The stored data is copied while the service is stopped, so its space is checked before.
 check_state_space() {
   local needed available
+  problem='The size of the stored data could not be read.'
   needed="$(runuser -u "$user" -- du -sk --apparent-size "$state_dir" | cut -f1)"
   available="$(df -Pk "${work%/*}" | awk 'NR == 2 { print $4 }')"
   ((available > needed * 2 + 20480)) || fail "There is not enough free space for a copy of the stored data. $unchanged"
@@ -380,6 +389,9 @@ check_state() {
     -p ProtectSystem=strict -p ProtectHome=yes -p "ReadWritePaths=$state_dir" -p LimitCORE=0 -p RuntimeMaxSec=120 \
     "$node" "$checker/dist/admin-main.js" check-state "$@" --state-dir "$state_dir" --operator-config "$policy" </dev/null)" || {
     [[ -z "$report" ]] || say "Stored data: $report"
+    if jq -e '.logins.unreadable > 0' <<< "${report:-null}" >/dev/null 2>&1; then
+      say 'A stored login is damaged. Add the same mailbox grant again with the installed admin command, then upgrade.'
+    fi
     return 1
   }
   say "Stored data: $report"
@@ -414,10 +426,13 @@ main() {
       payload=$2 expected=$3 address=$4
       [[ "$address" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || fail "An authenticated Tailscale IPv4 address is required. $unchanged"
       ;;
-    rollback) (($# == 1)) || fail "This command is internal. $unchanged" ;;
+    rollback | forward) (($# == 1)) || fail "This command is internal. $unchanged" ;;
     *) fail "This command is internal. $unchanged" ;;
   esac
+  # Nobody else may open the lock, or they could hold it.
+  umask 077
   exec 9> "/run/$name-upgrade.lock"
+  umask 022
   # After a kill, the last command of the earlier run can hold the lock for a moment longer.
   flock -w 5 9 || fail "Another upgrade is running. $unchanged"
 
@@ -435,11 +450,16 @@ main() {
   from="$(labels_of "$program")"
   [[ "$from" != unknown ]] || fail "The installed build is unknown. $unchanged"
 
-  if [[ "$action" == rollback ]]; then
-    [[ -d "$previous/program" ]] || fail "There is no earlier build to go back to. $unchanged"
+  if [[ "$action" == rollback || "$action" == forward ]]; then
+    [[ -d "$previous/program" ]] || fail "There is no other build to go to. $unchanged"
+    if [[ "$action$(role_of "$previous")" == rollbacknewer ]]; then
+      pass "The earlier build is back already. The service is $(state_word). To go forward again: ./scripts/upgrade.sh --forward"
+    elif [[ "$action$(role_of "$previous")" == forwardolder ]]; then
+      pass "The newer build is in place already. The service is $(state_word). To go back: ./scripts/upgrade.sh --rollback"
+    fi
     [[ "$(< "$previous/digests")" == "$(digests "$previous" "$previous/program")" ]] ||
-      fail "The earlier build is damaged. $unchanged"
-    check_loads "$previous" || fail "The earlier build does not run with the installed Node.js. $unchanged"
+      fail "The other build is damaged. $unchanged"
+    check_loads "$previous" || fail "The other build does not run with the installed Node.js. $unchanged"
     to="$(labels_of "$previous/program")"
     new_digest="$(head -n 1 "$previous/digests")"
   else
@@ -480,6 +500,7 @@ main() {
   mkdir "$old" "$old/files"
   save_files "$old/files"
   digests "$old" "$program" > "$old/digests"
+  if [[ "$kind" == rollback ]]; then echo newer; else echo older; fi > "$old/role"
   sync -f "$work"
   temporary=''
   write_record
@@ -492,7 +513,7 @@ main() {
     if ! open_admin "$old" || ! rm -f -- "$record"; then
       attention 'The admin command could not be opened again. Run the same command again.'
     fi
-    [[ "$kind" == rollback ]] || rm -rf -- "$new"
+    [[ "$kind" != upgrade ]] || rm -rf -- "$new"
     rm -rf -- "$old"
     phase=before
     fail "An admin command is running. Finish it first. $unchanged"
@@ -534,7 +555,7 @@ main() {
   write_record || { record_phase=started; false; }
   finish
   if [[ "$kind" == rollback ]]; then
-    pass "The earlier build is back. The service is $(state_word). The same command goes forward again."
+    pass "The earlier build is back. The service is $(state_word). To go forward again: ./scripts/upgrade.sh --forward"
   fi
   pass "The new build is installed and checked. The service is $(state_word). To go back: ./scripts/upgrade.sh --rollback"
 }

@@ -2,6 +2,7 @@ import type { SenderInfo } from "./recipients.js";
 
 const folderCreateRefusals = {
   unsupportedNamespace: "Unsupported IMAP personal namespace.",
+  namespaceUnavailable: "The server did not answer which namespace it has. Try again.",
   outsidePersonalNamespace: "The requested path is outside the personal namespace.",
   invalidPath: "Use slash only as a folder separator and supply valid namespace-relative segments.",
   delimiterInSegment: "A folder segment cannot contain the server hierarchy delimiter. Use slash to separate segments.",

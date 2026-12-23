@@ -31,8 +31,9 @@ The upgrade keeps the earlier version. To go back to it, at any later time:
 ./scripts/upgrade.sh --rollback
 ```
 
-The same command goes forward again. It refuses an earlier version that could not
-read every stored login. Stored data is never put back from a copy, because an old
+`./scripts/upgrade.sh --forward` returns to the newer version. Both commands can be
+repeated: neither turns around. They refuse a version that could not read every
+stored login. Stored data is never put back from a copy, because an old
 copy has forgotten which messages were sent since, and may hold tokens that a
 provider no longer accepts.
 
@@ -41,14 +42,35 @@ the operator policy, and creates one with magic links turned off if there is non
 Installations made from builds older than 0.1.0 can be upgraded and rolled back in
 the same way.
 
+If the check finds a damaged login, the upgrade stops, because no version can read
+it. Add the same mailbox grant again with the installed admin command, then
+upgrade.
+
 ### If the stored data is damaged
 
-Each upgrade and each rollback saves one copy of the stored data in
+Each upgrade, rollback, and return saves one copy of the stored data in
 `/opt/.giggabit-agent-mail-service-upgrade/state.tar`, which only root can read. It
-replaces the earlier copy only after `check-state` passed.
-Use it only when `check-state` reports damage that `revoke` cannot repair. The
-gateway then forgets every message that it sent since the copy, so a repeated
-request could send one again, and logins may have to be added again.
+replaces the earlier copy only after `check-state` passed. Uninstalling deletes it.
+
+Use it only when `check-state` reports damage that you cannot repair by revoking
+and adding logins. The gateway then forgets every message that it sent since the
+copy, so a repeated request could send one again, and tokens that a provider
+renewed since no longer work. As root:
+
+```bash
+systemctl stop giggabit-agent-mail-service.service
+mv /var/lib/giggabit-agent-mail-service /var/lib/giggabit-agent-mail-service.damaged
+install -d -m 700 -o USER -g GROUP /var/lib/giggabit-agent-mail-service
+runuser -u USER -- tar -x -C /var/lib/giggabit-agent-mail-service \
+  < /opt/.giggabit-agent-mail-service-upgrade/state.tar
+systemctl start giggabit-agent-mail-service.service
+```
+
+`USER` and `GROUP` are those in the service unit. Run `check-state` afterwards.
+
+The copy also holds logins that you revoke later. They are encrypted, but the
+service's master key can still read them. Revoke access at the provider too, or
+delete the copy.
 
 ## Stored state
 
