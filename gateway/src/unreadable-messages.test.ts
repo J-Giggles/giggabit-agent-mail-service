@@ -473,6 +473,34 @@ describe("Messages that cannot be read", () => {
     ]);
   });
 
+  it.each<[string, string, boolean]>([
+    ["a mailing list", "List-Id: Synthetic <list.example.invalid>", true],
+    ["a mailing list with a folded header", "LIST-ID:\r\n Synthetic\r\n <list.example.invalid>", true],
+    ["a message with no return address", "Return-Path: <>", true],
+    ["a message with an ordinary return address", "Return-Path: <sender@example.invalid>", false],
+    ["an automatic reply", "Auto-Submitted: auto-replied; owner-email=x@example.invalid", true],
+    ["an automatic reply with the header twice", "Auto-Submitted: no\r\nAuto-Submitted: auto-generated", true],
+    ["a message marked as not automatic", "Auto-Submitted: no", false],
+    ["a message marked as not automatic, with a comment", "Auto-Submitted: No (sent by a person)", false],
+    ["bulk mail with the header twice", "Precedence: normal\r\nPrecedence: Bulk", true],
+    ["an out-of-office reply", "X-Autoreply: yes", true],
+    ["an automatic answer", "X-Autorespond: yes", true],
+    ["a bounce", "Subject: Undelivered\r\nFrom: Mail <MAILER-DAEMON@example.invalid>", true],
+    ["an ordinary message", "Subject: Hello", false],
+  ])("decides from the real headers whether a reply may go to %s", async (_name, headers, automatic) => {
+    const from = headers.includes("From:") ? "" : "From: sender@example.invalid\r\n";
+    mailbox.messages.set(5, { source: `${from}${headers}\r\nTo: owner@example.invalid\r\n\r\nx` });
+    const { gateway, messages, provider } = setup();
+    const { messages: found } = (await messages("search")) as unknown as SearchResult;
+    const reply = vi.spyOn(provider, "reply").mockResolvedValue({ messageId: "reply-1" });
+    const answer = gateway.callTool(principal, "send", {
+      action: "reply", grant_id: "mailbox-1", idempotency_key: "reply-0001", body: "x", message_ref: found[0]!.message_ref, to: ["sender@example.invalid"],
+    });
+    if (automatic) await expect(answer).rejects.toThrow("refused an automatic response target");
+    else await expect(answer).resolves.toMatchObject({ success: true });
+    expect(reply).toHaveBeenCalledTimes(automatic ? 0 : 1);
+  });
+
   it("still reads details and downloads attachments through the parser process", async () => {
     mailbox.messages.set(5, {
       source:

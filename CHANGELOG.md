@@ -16,6 +16,8 @@ notes.
   a warning when the message is unusual;
 - match magic links by parsed sender and by the mail server's arrival time, and
   say so when an operator has not turned them on for a mailbox;
+- refuse replies to mailing lists and to messages without a return address, which
+  were not recognised before;
 - report a send as uncertain, and never repeat it, when the connection fails
   after the server may have accepted it;
 - harden HTML entity decoding for the disabled-by-default Magic-Link

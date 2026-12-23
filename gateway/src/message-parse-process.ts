@@ -39,7 +39,8 @@ export interface ParsedMessage {
   inReplyTo?: string;
   references?: string[];
   attachments: ParsedAttachment[];
-  headers: Record<string, unknown>;
+  /** The text of each header that can mark automatic mail, once for each time it appears. */
+  headers: Record<string, string[]>;
 }
 
 const HEADERS = ["auto-submitted", "precedence", "list-id", "return-path", "x-autoreply", "x-autorespond"];
@@ -49,6 +50,7 @@ const MAX_BODY = 1024 * 1024;
 const MAX_ADDRESSES = 20_000;
 const MAX_ATTACHMENTS = 500;
 const MAX_REFERENCES = 100;
+const MAX_REPEATED_HEADERS = 20;
 const PREVIEW = 200;
 
 function limit(value: string, length: number): string {
@@ -109,10 +111,16 @@ async function parse({ source, attachmentIndex, summary }: ParseRequest): Promis
       size: attachment.size,
       ...(index === attachmentIndex ? { content: attachment.content } : {}),
     })),
-    headers: Object.fromEntries(HEADERS.map((name) => {
-        const value = parsed.headers.get(name);
-        return [name, typeof value === "string" ? limit(value, 2_000) : value === undefined ? undefined : true];
-      })),
+    // Read from the header lines, because the parser stores some of these under other names or as objects.
+    headers: Object.fromEntries(
+      HEADERS.map((name) => [
+        name,
+        parsed.headerLines
+          .filter((header) => header.key === name)
+          .slice(0, MAX_REPEATED_HEADERS)
+          .map((header) => limit(header.line.replace(/^[^:]*:/, "").replace(/\s+/g, " ").trim(), 2_000)),
+      ]),
+    ),
   };
 }
 

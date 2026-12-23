@@ -2,19 +2,20 @@ import { describe, expect, it } from "vitest";
 
 import { isAutomaticResponse } from "./imap-smtp-provider.js";
 
+// unreadable-messages.test.ts checks whole messages, from the parser to a refused reply.
 describe("automatic response detection", () => {
-  it.each([
-    { autoSubmitted: "auto-replied" },
-    { precedence: "bulk" },
-    { listId: "list.example.invalid" },
-    { returnPath: "<>" },
-    { xAutoReply: "yes" },
-    { from: "MAILER-DAEMON@example.invalid" },
-  ])("rejects automatic or robot mail: %o", (headers) => {
-    expect(isAutomaticResponse(headers)).toBe(true);
+  it.each<[Record<string, string[]>, string?]>([
+    [{ "auto-submitted": ["auto-replied"] }],
+    [{ precedence: ["bulk"] }],
+    [{ "list-id": ["list.example.invalid"] }],
+    [{ "return-path": ["<>"] }],
+    [{ "x-autoreply": ["yes"] }],
+    [{}, "MAILER-DAEMON@example.invalid"],
+  ])("rejects automatic or robot mail: %o", (headers, from) => {
+    expect(isAutomaticResponse(headers, from)).toBe(true);
   });
 
   it("allows a normal human-authored message", () => {
-    expect(isAutomaticResponse({ autoSubmitted: "no", from: "person@example.invalid" })).toBe(false);
+    expect(isAutomaticResponse({ "auto-submitted": ["no"] }, "person@example.invalid")).toBe(false);
   });
 });
