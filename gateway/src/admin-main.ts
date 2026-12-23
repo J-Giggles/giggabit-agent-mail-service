@@ -19,7 +19,9 @@ import { microsoftOAuthBase, microsoftTenant } from "./microsoft-tenant.js";
 import { VaultMailboxConnectionSource } from "./oauth-connection-source.js";
 import { defaultOutboundLimits, readOutboundLimits } from "./outbound-limits.js";
 import { ProviderVerificationHarness } from "./provider-verification.js";
-import { CredentialVault, type MailboxSecret } from "./vault.js";
+import { checkState } from "./state-check.js";
+import { lockState, StateInUseError } from "./state-lock.js";
+import { CredentialVault, UnreadableLoginError, type MailboxSecret } from "./vault.js";
 
 const input = process.stdin;
 const output = process.stdout;
@@ -257,11 +259,47 @@ function store(vault: CredentialVault, details: Awaited<ReturnType<typeof mailbo
   });
 }
 
+const REVOCATION_MESSAGES = {
+  revoked: "Mailbox grant revoked.\n",
+  not_found: "Mailbox grant was not found.\n",
+  unreadable: "Mailbox grant deleted here. Its stored login could not be read, so remove its access in the provider account too.\n",
+};
+
 async function main(): Promise<void> {
-  const command = process.argv[2];
-  const mailboxOverrides = mailboxCliOptions(process.argv);
   const stateDirectory = commandOption(process.argv, "--state-dir");
   if (!stateDirectory) throw new Error("--state-dir is required");
+  const release = lockState(stateDirectory);
+  try {
+    await run(stateDirectory);
+  } finally {
+    release();
+  }
+}
+
+/** An error whose message helps the operator and holds nothing private. */
+class OperatorError extends Error {}
+
+function requireReadableLogins(vault: CredentialVault): void {
+  try {
+    vault.stateFormat();
+  } catch (error) {
+    if (!(error instanceof UnreadableLoginError)) throw error;
+    throw new OperatorError("No stored login can be read with the current master key. Revoke those logins first, then add them again.");
+  }
+}
+
+/** A mistyped option must not turn a check into a weaker one. */
+function checkStateOptions(argv: string[]): void {
+  for (let index = 3; index < argv.length; index += 1) {
+    if (argv[index] === "--state-dir" || argv[index] === "--operator-config") index += 1;
+    else if (argv[index] !== "--adopt-july") throw new OperatorError(`check-state does not know the option ${argv[index]}.`);
+  }
+}
+
+async function run(stateDirectory: string): Promise<void> {
+  const command = process.argv[2];
+  if (command === "check-state") checkStateOptions(process.argv);
+  const mailboxOverrides = mailboxCliOptions(process.argv);
   if (command === "reset-circuit") {
     const grantId = await ask("Grant ID to unfreeze");
     const stateStore = new SqliteMailCircuitStateStore(join(stateDirectory, "outbound-state.sqlite"));
@@ -272,21 +310,26 @@ async function main(): Promise<void> {
   }
 
   const masterKey = readSystemdCredential("mail-vault-master");
-  const auditKey = deriveAuditKey(masterKey);
   const vault = new CredentialVault({ databasePath: join(stateDirectory, "vault.sqlite"), masterKey });
-  masterKey.fill(0);
   try {
+    if (command === "check-state") {
+      const report = await checkState(vault, stateDirectory, {
+        adoptJuly: process.argv.includes("--adopt-july"),
+        operatorConfig: commandOption(process.argv, "--operator-config"),
+      });
+      output.write(`${JSON.stringify(report)}\n`);
+      if (!report.ok) process.exitCode = 1;
+      return;
+    }
+    // Without one readable login the service cannot start, so a new one would not help. Ask before the provider does.
+    if (command?.startsWith("add-")) requireReadableLogins(vault);
     if (command === "list") {
       for (const grant of vault.list()) output.write(`${grant.grantId}\t${grant.provider}\t${grant.label}\n`);
       return;
     }
     if (command === "revoke") {
       const grantId = await ask("Grant ID to revoke");
-      output.write(
-        (await revokeMailboxGrant(vault, grantId))
-          ? "Mailbox grant revoked.\n"
-          : "Mailbox grant was not found.\n",
-      );
+      output.write(REVOCATION_MESSAGES[await revokeMailboxGrant(vault, grantId)]);
       return;
     }
     if (command === "verify") {
@@ -306,6 +349,7 @@ async function main(): Promise<void> {
         connections,
       });
       const circuitStore = new SqliteMailCircuitStateStore(join(stateDirectory, "outbound-state.sqlite"));
+      const auditKey = deriveAuditKey(masterKey, vault.stateFormat());
       const audit = new SqliteGatewayAudit({ path: join(stateDirectory, "audit.sqlite"), hashKey: auditKey });
       let result;
       try {
@@ -316,6 +360,7 @@ async function main(): Promise<void> {
           audit: (event) => audit.record(event),
         }).run();
       } finally {
+        auditKey.fill(0);
         circuitStore.close();
         audit.close();
       }
@@ -372,16 +417,26 @@ async function main(): Promise<void> {
       output.write("Google mailbox grant stored in the encrypted vault. Restart the gateway to activate it.\n");
       return;
     }
-    throw new Error("command must be list, revoke, verify, add-password, add-microsoft, add-google, or reset-circuit");
+    throw new Error("command must be list, check-state, revoke, verify, add-password, add-microsoft, add-google, or reset-circuit");
   } finally {
-    auditKey.fill(0);
+    masterKey.fill(0);
     vault.close();
   }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   void main()
-    .catch(() => {
+    .catch((error: unknown) => {
+      if (error instanceof StateInUseError) {
+        process.stderr.write(`${error.message}\n`);
+        process.exitCode = 3;
+        return;
+      }
+      if (error instanceof OperatorError) {
+        process.stderr.write(`${error.message}\n`);
+        process.exitCode = 1;
+        return;
+      }
       process.stderr.write("giggabit-agent-mail-service-admin could not complete the requested operation.\n");
       process.exitCode = 1;
     })

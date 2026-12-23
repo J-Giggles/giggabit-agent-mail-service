@@ -8,6 +8,8 @@ if [[ ! -r "$installed_manifest" ]]; then
   exit 1
 fi
 
+"$repo_root/scripts/check-installation.sh" /opt/giggabit-agent-mail-service
+
 current="$(jq -r '.version' "$installed_manifest")"
 target="$(jq -r '.version' "$repo_root/gateway/package.json")"
 node "$repo_root/scripts/version-policy.mjs" upgrade "$current" "$target"

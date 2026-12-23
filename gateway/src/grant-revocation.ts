@@ -1,4 +1,4 @@
-import type { CredentialVault, JsonValue } from "./vault.js";
+import { UnreadableLoginError, type CredentialVault, type JsonValue, type MailboxSecret } from "./vault.js";
 
 type RevocationVault = Pick<CredentialVault, "get" | "list" | "revoke">;
 
@@ -13,12 +13,19 @@ export async function revokeMailboxGrant(
   vault: RevocationVault,
   grantId: string,
   request: typeof fetch = fetch,
-): Promise<boolean> {
+): Promise<"revoked" | "not_found" | "unreadable"> {
   const summary = vault.list().find((grant) => grant.grantId === grantId);
-  if (!summary) return false;
+  if (!summary) return "not_found";
+  let secret: MailboxSecret | null;
+  try {
+    secret = vault.get(grantId);
+  } catch (error) {
+    if (!(error instanceof UnreadableLoginError)) throw error;
+    // Its token is lost, so only the operator can end the access at the provider.
+    return vault.revoke(grantId) ? "unreadable" : "not_found";
+  }
+  if (!secret) return "not_found";
   if (summary.provider === "google-oauth") {
-    const secret = vault.get(grantId);
-    if (!secret) return false;
     const response = await request("https://oauth2.googleapis.com/revoke", {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -27,5 +34,5 @@ export async function revokeMailboxGrant(
     });
     if (!response.ok) throw new Error("mailbox provider revocation failed");
   }
-  return vault.revoke(grantId);
+  return vault.revoke(grantId) ? "revoked" : "not_found";
 }

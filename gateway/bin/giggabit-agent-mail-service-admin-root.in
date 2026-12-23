@@ -15,7 +15,8 @@ systemd-run --system --quiet --pty --wait --collect \
   -p "User=@RUNTIME_USER@" -p "Group=@RUNTIME_GROUP@" \
   -p "LoadCredentialEncrypted=mail-vault-master:/etc/credstore.encrypted/giggabit-agent-mail-service-vault-master" \
   @NODE_BIN@ /opt/giggabit-agent-mail-service/dist/admin-main.js "$@" \
-  --state-dir /var/lib/giggabit-agent-mail-service
+  --state-dir /var/lib/giggabit-agent-mail-service \
+  --operator-config /etc/giggabit-agent-mail-service/operator.json
 status=$?
 trap - EXIT
 restart_service
