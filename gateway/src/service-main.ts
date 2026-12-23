@@ -69,6 +69,7 @@ async function main(): Promise<void> {
   const gateway = new HostMailGateway({
     providers,
     audit: (event) => audit.record(event),
+    auditAll: (events) => audit.recordAll(events),
     circuitBreaker,
     quarantine,
     attachmentInspector: new BwrapAttachmentInspector(),

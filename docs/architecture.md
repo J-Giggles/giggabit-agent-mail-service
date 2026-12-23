@@ -40,7 +40,8 @@ provider credentials, the vault key, host paths, or plaintext magic links.
   The server must match the namespace pin below. If an exact create cannot be
   confirmed and LIST shows different casing, use the listed path for subsequent
   mailbox operations.
-- `messages`: search, read, move, and recoverably trash.
+- `messages`: search, read, move, and recoverably trash. A search lists messages
+  it could not process under `skipped`, with a reason.
 - `send`: draft, send, and reply with idempotency and volume controls.
 - `attachments`: quarantine, scan, and inspect eligible text in a sandbox.
 - `magic_link`: optional claim, release, and consume operations; absent unless

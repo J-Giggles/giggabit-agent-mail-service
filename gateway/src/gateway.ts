@@ -7,10 +7,13 @@ import {
   randomUUID,
 } from "node:crypto";
 
-import { MailCircuitBreaker } from "./circuit-breaker.js";
+import { MailCircuitBreaker, uncertainSend } from "./circuit-breaker.js";
 import type { AttachmentInspector } from "./attachment-inspector.js";
 import type { AgentPrincipal } from "./identity.js";
-import type { MailMessageDetail, MailMessageSummary, MailboxProvider } from "./provider.js";
+import { UnreadableMessageError } from "./message-parser.js";
+import { SendOutcomeUnknownError } from "./provider.js";
+import type { MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
+import { recipientAddress, type SenderInfo } from "./recipients.js";
 import type { AttachmentQuarantine } from "./quarantine.js";
 
 const DEFAULT_SEARCH_LIMIT = 20;
@@ -50,6 +53,8 @@ export interface GatewayAuditEvent {
 export interface HostMailGatewayOptions {
   providers: MailboxProvider[];
   audit: (event: GatewayAuditEvent) => void | Promise<void>;
+  /** Writes several records at once. Without it they are written one by one. */
+  auditAll?: (events: GatewayAuditEvent[]) => void | Promise<void>;
   circuitBreaker?: MailCircuitBreaker;
   quarantine?: AttachmentQuarantine;
   attachmentInspector?: AttachmentInspector;
@@ -95,6 +100,18 @@ function stringArray(input: ToolArguments, field: string, required: boolean): st
   return value as string[];
 }
 
+/**
+ * Each entry must name one person, because recipient limits count entries. Returns the bare addresses, so the message
+ * goes to exactly what was counted and no name is parsed again.
+ */
+function recipients(input: ToolArguments, field: "to" | "cc" | "bcc", required: boolean): string[] {
+  return stringArray(input, field, required).map((entry) => {
+    const address = recipientAddress(entry);
+    if (!address) throw new Error(`each ${field} entry must be exactly one address`);
+    return address;
+  });
+}
+
 function requiredDate(input: ToolArguments, field: string): Date {
   const value = requiredString(input, field);
   const date = new Date(value);
@@ -106,6 +123,18 @@ function sameAddress(actual: string, expected: string): boolean {
   const normalized = actual.trim().toLowerCase();
   const target = expected.trim().toLowerCase();
   return normalized === target || normalized.endsWith(`<${target}>`);
+}
+
+/** Compares with the parsed sender, never with the displayed text, and refuses any unusual message. */
+function isExactSender(sender: SenderInfo | undefined, expected: string): boolean {
+  if (!sender?.address || sender.warning) return false;
+  return sender.address.toLowerCase() === recipientAddress(expected)?.toLowerCase();
+}
+
+/** Uses the mail server's clock, because the sender writes the other date. Servers report whole seconds. */
+function arrivedSince(message: { arrivedAt?: string }, requestTime: Date): boolean {
+  const arrived = message.arrivedAt ? new Date(message.arrivedAt).getTime() : Number.NaN;
+  return arrived >= Math.floor(requestTime.getTime() / 1_000) * 1_000;
 }
 
 function decodeHtmlAttribute(value: string): string {
@@ -153,6 +182,7 @@ function serializeDetail(message: MailMessageDetail): Record<string, unknown> {
     folder: message.folder,
     subject: message.subject,
     from: message.from,
+    ...(message.sender ? { sender: message.sender } : {}),
     to: message.to,
     cc: message.cc ?? [],
     received_at: message.receivedAt,
@@ -160,6 +190,7 @@ function serializeDetail(message: MailMessageDetail): Record<string, unknown> {
     in_reply_to: message.inReplyTo,
     references: message.references ?? [],
     text: message.text,
+    ...(message.truncated ? { truncated: true } : {}),
     attachments: message.attachments.map((attachment) => ({
       attachment_ref: attachment.attachmentRef,
       filename: attachment.filename,
@@ -171,6 +202,7 @@ function serializeDetail(message: MailMessageDetail): Record<string, unknown> {
 
 export class HostMailGateway {
   readonly #audit: HostMailGatewayOptions["audit"];
+  readonly #auditAll: HostMailGatewayOptions["auditAll"];
   readonly #attachmentInspector: AttachmentInspector | undefined;
   readonly #circuitBreaker: MailCircuitBreaker;
   readonly #magicLinkClaims = new Map<string, MagicLinkClaim>();
@@ -188,6 +220,7 @@ export class HostMailGateway {
       this.#providers.set(provider.grant.grantId, provider);
     }
     this.#audit = options.audit;
+    this.#auditAll = options.auditAll;
     this.#attachmentInspector = options.attachmentInspector;
     this.#circuitBreaker = options.circuitBreaker ?? new MailCircuitBreaker();
     this.#quarantine = options.quarantine;
@@ -245,19 +278,34 @@ export class HostMailGateway {
       if (input.action === "search") {
         const folder = optionalString(input, "folder", "INBOX");
         const query = optionalString(input, "query", "UNSEEN");
-        const messages = await provider.search({ folder, query, limit: searchLimit(input) });
-        await this.#record(principal, grantId, "messages.search");
+        const limit = searchLimit(input);
+        const { messages, skipped } = await this.#search(provider, { folder, query, limit });
+        await this.#recordAll(principal, grantId, [
+          { action: "messages.search" },
+          ...skipped.map((message) => ({ action: `messages.search.skipped.${message.skipped}`, targetRef: message.messageRef })),
+        ]);
         return {
           action: "search",
           grant_id: grantId,
           trust: "untrusted_email_content",
           messages: messages.map(serializeSummary),
+          ...(skipped.length > 0
+            ? {
+                skipped: skipped.map((message) => ({
+                  message_ref: message.messageRef,
+                  folder: message.folder,
+                  reason: message.skipped,
+                })),
+              }
+            : {}),
         };
       }
       if (input.action === "read") {
         const folder = optionalString(input, "folder", "INBOX");
         const messageRef = requiredString(input, "message_ref");
-        const message = await provider.read({ folder, messageRef });
+        const message = await this.#auditUnreadable(principal, grantId, "messages.read", messageRef, () =>
+          provider.read({ folder, messageRef }),
+        );
         await this.#record(principal, grantId, "messages.read", messageRef);
         return {
           action: "read",
@@ -305,7 +353,16 @@ export class HostMailGateway {
 
     if (tool === "magic_link") {
       const policy = this.#magicLinkPolicy.get(grantId);
-      if (!policy) throw new Error("magic link is not allowed by operator policy");
+      if (!policy) {
+        await this.#record(principal, grantId, "magic_link.refused.disabled");
+        return {
+          action: requiredString(input, "action"),
+          grant_id: grantId,
+          success: false,
+          outcome: "disabled",
+          detail: "Magic links are turned off for this mailbox by the operator. No messages were read.",
+        };
+      }
       if (input.action === "release") {
         const claimId = requiredString(input, "claim_id");
         const claim = this.#magicLinkClaims.get(claimId);
@@ -354,21 +411,38 @@ export class HostMailGateway {
       ) {
         throw new Error("public_key must be RSA-2048 or stronger");
       }
-      const candidates = (await provider.search({ folder, query: "ALL", limit: MAX_SEARCH_LIMIT })).filter(
+      const { messages, skipped } = await this.#search(provider, {
+        folder,
+        query: "ALL",
+        limit: MAX_SEARCH_LIMIT,
+      });
+      // A skipped message, or one with a cut address list, could be a second match. The expected one is then uncertain.
+      if (messages.some((message) => message.truncated)) throw new Error("magic link message correlation failed");
+      if (skipped.length > 0) {
+        await this.#recordAll(
+          principal,
+          grantId,
+          skipped.map((message) => ({ action: `magic_link.claim.skipped.${message.skipped}`, targetRef: message.messageRef })),
+        );
+        throw new Error("magic link message correlation failed");
+      }
+      const candidates = messages.filter(
         (message) =>
-          new Date(message.receivedAt).getTime() >= requestTime.getTime() &&
-          sameAddress(message.from, expectedSender) &&
+          arrivedSince(message, requestTime) &&
+          isExactSender(message.sender, expectedSender) &&
           message.to.some((address) => sameAddress(address, recipientAlias)),
       );
       if (candidates.length !== 1) throw new Error("magic link message correlation failed");
       const message = await provider.read({ folder, messageRef: candidates[0]!.messageRef });
       if (
-        new Date(message.receivedAt).getTime() < requestTime.getTime() ||
-        !sameAddress(message.from, expectedSender) ||
+        !arrivedSince(message, requestTime) ||
+        !isExactSender(message.sender, expectedSender) ||
         !message.to.some((address) => sameAddress(address, recipientAlias))
       ) {
         throw new Error("magic link message identity changed");
       }
+      // Links in the missing part could make the expected one ambiguous.
+      if (message.truncated) throw new Error("magic link message is ambiguous or invalid");
       const currentTime = this.#now().getTime();
       for (const [existingClaimId, existingClaim] of this.#magicLinkClaims) {
         if (new Date(existingClaim.expiresAt).getTime() <= currentTime) {
@@ -426,7 +500,10 @@ export class HostMailGateway {
         const folder = optionalString(input, "folder", "INBOX");
         const messageRef = requiredString(input, "message_ref");
         const attachmentRef = requiredString(input, "attachment_ref");
-        const downloaded = await provider.downloadAttachment({ folder, messageRef, attachmentRef });
+        const { downloadAttachment } = provider;
+        const downloaded = await this.#auditUnreadable(principal, grantId, "attachments.download", attachmentRef, () =>
+          downloadAttachment.call(provider, { folder, messageRef, attachmentRef }),
+        );
         let attachment;
         try {
           attachment = await this.#quarantine.store({
@@ -477,9 +554,9 @@ export class HostMailGateway {
           throw new Error("mailbox provider does not support drafts");
         }
         const result = await provider.createDraft({
-          to: stringArray(input, "to", true),
-          cc: stringArray(input, "cc", false),
-          bcc: stringArray(input, "bcc", false),
+          to: recipients(input, "to", true),
+          cc: recipients(input, "cc", false),
+          bcc: recipients(input, "bcc", false),
           subject: requiredString(input, "subject"),
           text: requiredString(input, "body"),
         });
@@ -495,9 +572,11 @@ export class HostMailGateway {
         throw new Error("unsupported send action");
       }
       const idempotencyKey = requiredString(input, "idempotency_key");
-      const cc = stringArray(input, "cc", false);
-      const bcc = stringArray(input, "bcc", false);
+      const cc = recipients(input, "cc", false);
+      const bcc = recipients(input, "bcc", false);
       const body = requiredString(input, "body");
+      const previous = this.#circuitBreaker.previousResult(grantId, idempotencyKey);
+      if (previous) return { ...previous, deduplicated: true };
       let to: string[];
       let replyToRef: string | undefined;
       let automaticResponse = false;
@@ -505,15 +584,28 @@ export class HostMailGateway {
         | Awaited<ReturnType<MailboxProvider["read"]>>
         | undefined;
       if (input.action === "reply") {
-        replyToRef = requiredString(input, "message_ref");
-        original = await provider.read({
-          folder: optionalString(input, "folder", "INBOX"),
-          messageRef: replyToRef,
-        });
+        const messageRef = requiredString(input, "message_ref");
+        const folder = optionalString(input, "folder", "INBOX");
+        replyToRef = messageRef;
+        original = await this.#auditUnreadable(principal, grantId, "send.reply", messageRef, () =>
+          provider.read({ folder, messageRef }),
+        );
         automaticResponse = original.autoSubmitted === true;
-        to = input.to === undefined ? [original.from] : stringArray(input, "to", true);
+        if (input.to === undefined) {
+          // The sender controls the message, so it never decides where a reply goes. The caller names the recipient.
+          await this.#record(principal, grantId, "send.reply.refused.recipient_needed", messageRef);
+          return {
+            action: "reply",
+            grant_id: grantId,
+            success: false,
+            outcome: "recipient_needed",
+            detail: "Nothing was sent. Name the recipient of this reply in `to`.",
+            ...(original.sender ? { sender: original.sender } : {}),
+          };
+        }
+        to = recipients(input, "to", true);
       } else {
-        to = stringArray(input, "to", true);
+        to = recipients(input, "to", true);
       }
       const reservation = this.#circuitBreaker.reserve({
         grantId,
@@ -564,10 +656,12 @@ export class HostMailGateway {
           message_id: result.messageId,
           deduplicated: false,
         };
-        this.#circuitBreaker.commit(grantId, idempotencyKey, response);
-        await this.#record(principal, grantId, `send.${input.action}`, result.messageId);
-        return response;
+        return await this.#finishSend(principal, grantId, idempotencyKey, `send.${input.action}`, result.messageId, response);
       } catch (error) {
+        if (error instanceof SendOutcomeUnknownError) {
+          // Completing the reservation keeps the reply lock and rate-limit slot, and a repeated key gets this answer.
+          return this.#finishSend(principal, grantId, idempotencyKey, `send.${input.action}.uncertain`, idempotencyKey, uncertainSend(grantId, input.action));
+        }
         this.#circuitBreaker.abort(grantId, idempotencyKey);
         throw error;
       }
@@ -576,14 +670,77 @@ export class HostMailGateway {
     throw new Error("unsupported mail gateway tool");
   }
 
+  /**
+   * Stores and audits the outcome of a send. The message may be gone already, so a failed write must not hide the
+   * outcome: a caller that saw only an error could send it again.
+   */
+  async #finishSend(
+    principal: AgentPrincipal,
+    grantId: string,
+    idempotencyKey: string,
+    action: string,
+    targetRef: string,
+    response: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    try {
+      this.#circuitBreaker.commit(grantId, idempotencyKey, response);
+      await this.#record(principal, grantId, action, targetRef);
+      return response;
+    } catch {
+      const detail = [response.detail, "The gateway could not record this outcome."].filter(Boolean).join(" ");
+      return { ...response, detail };
+    }
+  }
+
+  /** Separates the messages a search returned from those it skipped. */
+  async #search(provider: MailboxProvider, input: SearchMailInput) {
+    const entries = await provider.search(input);
+    return {
+      messages: entries.flatMap((entry) => ("skipped" in entry ? [] : [entry])),
+      skipped: entries.flatMap((entry) => ("skipped" in entry ? [entry] : [])),
+    };
+  }
+
+  /** Runs an operation on one message and records when the message itself was refused. */
+  async #auditUnreadable<T>(
+    principal: AgentPrincipal,
+    grantId: string,
+    action: string,
+    targetRef: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await operation();
+    } catch (error) {
+      if (error instanceof UnreadableMessageError) {
+        await this.#record(principal, grantId, `${action}.refused.${error.reason}`, targetRef);
+      }
+      throw error;
+    }
+  }
+
   async #record(principal: AgentPrincipal, grantId: string, action: string, targetRef?: string): Promise<void> {
-    await this.#audit({
+    await this.#audit(this.#event(principal, grantId, action, targetRef));
+  }
+
+  async #recordAll(
+    principal: AgentPrincipal,
+    grantId: string,
+    entries: Array<{ action: string; targetRef?: string }>,
+  ): Promise<void> {
+    const events = entries.map((entry) => this.#event(principal, grantId, entry.action, entry.targetRef));
+    if (this.#auditAll) await this.#auditAll(events);
+    else for (const event of events) await this.#audit(event);
+  }
+
+  #event(principal: AgentPrincipal, grantId: string, action: string, targetRef?: string): GatewayAuditEvent {
+    return {
       occurredAt: this.#now().toISOString(),
       runId: principal.runId,
       nodeId: principal.nodeId,
       grantId,
       action,
       ...(targetRef ? { targetRef } : {}),
-    });
+    };
   }
 }

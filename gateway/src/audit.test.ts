@@ -30,4 +30,20 @@ describe("metadata-only gateway audit", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it("records a group of events together, or not at all", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "mail-audit-"));
+    try {
+      const audit = new SqliteGatewayAudit({ path: join(directory, "audit.sqlite"), hashKey: Buffer.alloc(32, 7) });
+      const event = { occurredAt: "2026-07-11T10:00:00.000Z", runId: "run-1", nodeId: "node-1", grantId: "mailbox-1" };
+      audit.recordAll([{ ...event, action: "one" }, { ...event, action: "two" }]);
+      expect(audit.recent().map((stored) => stored.action)).toEqual(["two", "one"]);
+      expect(() => audit.recordAll([{ ...event, action: "three" }, { ...event, action: null as never }])).toThrow();
+      audit.record({ ...event, action: "four" });
+      expect(audit.recent().map((stored) => stored.action)).toEqual(["four", "two", "one"]);
+      audit.close();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });

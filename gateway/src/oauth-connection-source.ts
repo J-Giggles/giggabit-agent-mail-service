@@ -31,6 +31,9 @@ interface CachedAccessToken {
   expiresAt: number;
 }
 
+/** A sign-in server that does not answer must not hold up mail operations. */
+const TOKEN_TIMEOUT_MS = 15_000;
+
 export interface VaultMailboxConnectionSourceOptions {
   vault: CredentialVault;
   fetch?: typeof globalThis.fetch;
@@ -141,6 +144,7 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form,
       redirect: "error",
+      signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
     });
     if (!response.ok) throw new Error("mailbox OAuth token refresh failed");
     const token: unknown = await response.json();

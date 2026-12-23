@@ -6,6 +6,18 @@ notes.
 
 ## Unreleased
 
+- update `cross-spawn`, `domutils`, `hono`, and `vite` to clear published
+  security advisories;
+- parse messages in separate processes with size, time, and memory limits,
+  and report messages that a search skipped instead of failing the search;
+- keep running when a mail server drops a connection;
+- **breaking:** replies must name their recipient in `to`, and each recipient
+  entry must be exactly one address. Reading a message now returns `sender`, with
+  a warning when the message is unusual;
+- match magic links by parsed sender and by the mail server's arrival time, and
+  say so when an operator has not turned them on for a mailbox;
+- report a send as uncertain, and never repeat it, when the connection fails
+  after the server may have accepted it;
 - add idempotent creation of nested mailbox folders;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;

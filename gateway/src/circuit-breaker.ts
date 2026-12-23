@@ -151,6 +151,18 @@ interface ReserveInput {
 
 export type Reservation = { status: "reserved" } | { status: "duplicate"; result: Record<string, unknown> };
 
+/** Answer for a send that may or may not have happened. Repeating its key returns this and never sends. */
+export function uncertainSend(grantId: string, action: "new" | "reply"): Record<string, unknown> {
+  return {
+    action,
+    grant_id: grantId,
+    success: false,
+    outcome: "uncertain",
+    detail: "The mail server may have accepted this message. Check the Sent folder or recipient before sending it again.",
+    deduplicated: false,
+  };
+}
+
 const DEFAULT_LIMITS: MailCircuitLimits = {
   perMinute: 10,
   perHour: 50,
@@ -198,18 +210,20 @@ export class MailCircuitBreaker {
     this.#folderCreateTimes.set(grantId, [...recent, now]);
   }
 
+  /** Returns the stored answer for a key that was already used. A send that is still running is uncertain. */
+  previousResult(grantId: string, idempotencyKey: string): Record<string, unknown> | undefined {
+    const existing = this.#idempotency.get(`${grantId}:${idempotencyKey}`);
+    if (!existing) return undefined;
+    return existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
+  }
+
   reserve(input: ReserveInput): Reservation {
     if (!IDEMPOTENCY_KEY_PATTERN.test(input.idempotencyKey)) {
       throw new Error("idempotency key is invalid");
     }
     const entryKey = `${input.grantId}:${input.idempotencyKey}`;
-    const existing = this.#idempotency.get(entryKey);
-    if (existing?.status === "complete" && existing.result) {
-      return { status: "duplicate", result: existing.result };
-    }
-    if (existing) {
-      throw new Error("outbound operation with this idempotency key is already in progress");
-    }
+    const previous = this.previousResult(input.grantId, input.idempotencyKey);
+    if (previous) return { status: "duplicate", result: previous };
     if (this.#frozenGrants.has(input.grantId)) {
       throw new Error("mail circuit breaker is open for this mailbox grant");
     }
@@ -253,7 +267,13 @@ export class MailCircuitBreaker {
       repliedMessages.add(input.replyToRef);
       this.#repliedMessages.set(input.grantId, repliedMessages);
     }
-    this.#persist();
+    try {
+      this.#persist();
+    } catch (error) {
+      // Nothing was sent, so the same key must stay usable.
+      this.#release(input.grantId, input.idempotencyKey);
+      throw error;
+    }
     return { status: "reserved" };
   }
 
@@ -272,11 +292,14 @@ export class MailCircuitBreaker {
   }
 
   abort(grantId: string, idempotencyKey: string): void {
+    if (this.#release(grantId, idempotencyKey)) this.#persist();
+  }
+
+  /** Forgets a reservation that led to no send. */
+  #release(grantId: string, idempotencyKey: string): boolean {
     const entryKey = `${grantId}:${idempotencyKey}`;
     const entry = this.#idempotency.get(entryKey);
-    if (entry?.status !== "pending") {
-      return;
-    }
+    if (entry?.status !== "pending") return false;
     this.#idempotency.delete(entryKey);
     if (entry.replyToRef) {
       this.#repliedMessages.get(grantId)?.delete(entry.replyToRef);
@@ -286,7 +309,7 @@ export class MailCircuitBreaker {
       grantId,
       events.filter((event) => event.idempotencyKey !== idempotencyKey),
     );
-    this.#persist();
+    return true;
   }
 
   reset(grantId: string): void {

@@ -93,7 +93,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
   if (gateway.magicLinkEnabled) {
     register(
       "magic_link",
-      "Claim, release, and consume an expected magic-link message without exposing its bearer URL as plaintext.",
+      "Claim, release, and consume an expected magic-link message, for a sender and site that the operator allows, without exposing its bearer URL as plaintext.",
       false,
     );
   }
@@ -102,7 +102,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
     "Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox.",
     true,
   );
-  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection.", false);
+  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it.", false);
 }
 
 export class GatewayMcpHandler {
