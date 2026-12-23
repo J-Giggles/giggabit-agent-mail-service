@@ -35,6 +35,8 @@ required_files=(
   scripts/synthetic-fixture.sh
   scripts/doctor.sh
   scripts/upgrade.sh
+  scripts/upgrade.test.sh
+  gateway/scripts/upgrade-root.sh
   scripts/uninstall.sh
   scripts/synthetic-environment.sh
   scripts/check-markdown-links.mjs

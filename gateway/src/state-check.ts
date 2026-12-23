@@ -1,11 +1,12 @@
 import { join } from "node:path";
 
-import { SqliteMailCircuitStateStore } from "./circuit-breaker.js";
+import { SqliteGatewayAudit } from "./audit.js";
+import { MailCircuitBreaker, SqliteMailCircuitStateStore } from "./circuit-breaker.js";
 import { readOperatorConfig } from "./operator-config.js";
 import { readOutboundLimits } from "./outbound-limits.js";
 import type { CredentialVault, StateFormat } from "./vault.js";
 
-export type StateProblem = "adopt_july" | "logins" | "operator_policy" | "send_limits" | "send_state";
+export type StateProblem = "adopt_july" | "audit" | "logins" | "operator_policy" | "send_limits" | "send_state";
 
 export interface StateReport {
   ok: boolean;
@@ -31,10 +32,15 @@ export async function checkState(
   await check("send_state", () => {
     const store = new SqliteMailCircuitStateStore(join(stateDirectory, "outbound-state.sqlite"));
     try {
-      store.load();
+      // Restores the whole state as the service does. Nothing is saved.
+      new MailCircuitBreaker({ stateStore: store });
     } finally {
       store.close();
     }
+  });
+  await check("audit", () => {
+    // The key is never used, because nothing is recorded.
+    new SqliteGatewayAudit({ path: join(stateDirectory, "audit.sqlite"), hashKey: Buffer.alloc(32) }).close();
   });
   await check("operator_policy", () => readOperatorConfig(options.operatorConfig));
   await check("send_limits", () => {

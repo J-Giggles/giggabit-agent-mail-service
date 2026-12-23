@@ -1,0 +1,545 @@
+#!/usr/bin/bash
+# The part of an upgrade that runs as root. Start it with scripts/upgrade.sh.
+#
+# usage: upgrade-root.sh check|upgrade PAYLOAD DIGEST TAILSCALE_IP
+#        upgrade-root.sh rollback
+#
+# It ends with one line that starts with PASS, FAIL, or ATTENTION. The service is stopped for about a minute. If
+# anything fails, the old build is put back. If this script is killed, the next run finishes or undoes what it started.
+# Stored data is never put back: an old copy has forgotten which messages were already sent.
+set -euo pipefail
+umask 022
+export PATH=/usr/sbin:/usr/bin LC_ALL=C
+
+readonly name=giggabit-agent-mail-service
+readonly unit=$name.service
+readonly check_unit=$name-upgrade-check.service
+readonly program=/opt/$name
+readonly state_dir=/var/lib/$name
+readonly config_dir=/etc/$name
+readonly policy=$config_dir/operator.json
+readonly credential=/etc/credstore.encrypted/$name-vault-master
+readonly launcher=/usr/local/bin/$name-agent
+readonly admin_root=/usr/local/libexec/$name-admin-root
+
+# A slot is one complete build: program/, files/ with its launchers and unit, and the digests of both. After the swap,
+# new/ holds the old program. Without a record, new/ and old/ are rubbish.
+readonly work=/opt/.$name-upgrade
+readonly record=$work/record
+readonly old=$work/old new=$work/new previous=$work/previous
+
+# Where each file of a slot belongs. The admin launcher comes last, because it stays closed until the end.
+readonly file_names=(agent admin unit admin-root)
+declare -rA destinations=(
+  [agent]=$launcher
+  [admin]=/usr/local/bin/$name-admin
+  [unit]=/etc/systemd/system/$unit
+  [admin-root]=$admin_root
+)
+declare -rA modes=([agent]=755 [admin]=755 [unit]=644 [admin-root]=755)
+
+# before: nothing to undo. changing: the exit handler must undo it. done: the result was printed.
+phase=before
+problem='A step failed.'
+unchanged='Nothing was changed.'
+kind='' record_phase='' service='' old_digest='' new_digest=''
+user='' group='' node='' temporary=''
+
+# A closed terminal must not stop the run, so failing to print is not an error.
+say() { printf '%s\n' "$*" 2>/dev/null || true; }
+# These codes tell the caller a result from a sudo or shell failure.
+result() {
+  phase='done'
+  [[ -z "$temporary" ]] || rm -rf -- "$temporary" || true
+  say "$1: $2"
+  case "$1" in PASS) exit 10 ;; FAIL) exit 11 ;; *) exit 13 ;; esac
+}
+pass() { result PASS "$*"; }
+fail() { result FAIL "$*"; }
+attention() { result ATTENTION "$*"; }
+
+property() { systemctl show "$unit" -p "$1" --value; }
+is_running() { [[ "$(property ActiveState)" =~ ^(active|activating|reloading|deactivating)$ ]]; }
+state_word() { if is_running; then echo running; else echo stopped; fi; }
+service_state() {
+  local active sub
+  active="$(property ActiveState)" sub="$(property SubState)"
+  if [[ "$active" == failed || "$sub" == auto-restart ]]; then
+    echo failing
+  elif is_running; then
+    echo running
+  else
+    echo stopped
+  fi
+}
+admin_is_running() { pgrep -f "($admin_root|$program/dist/admin-main\\.js)( |\$)" >/dev/null; }
+
+# Writes standard input to a file in one step.
+put() {
+  local mode=$1 owner=$2 destination=$3 draft
+  draft="$(mktemp "${destination%/*}/.${destination##*/}.XXXXXX")" || return 1
+  if ! { cat > "$draft" && chmod "$mode" "$draft" && chown "$owner" "$draft" && sync "$draft" && mv -T -- "$draft" "$destination"; }; then
+    # On a full disk, what is left has to make room for putting the old build back.
+    rm -f -- "$draft"
+    return 1
+  fi
+  sync "${destination%/*}"
+}
+
+# One digest for the names, contents, executable bits, and symlink targets of a directory.
+digest() {
+  [[ -d "$1" && ! -L "$1" ]] || { echo none; return 0; }
+  (
+    cd "$1"
+    {
+      find . \( -type d -printf 'd %p\n' \) -o \( -type l -printf 'l %p %l\n' \) -o \( -type f -perm /111 -printf 'x %p\n' \) | sort
+      find . -type f -print0 | sort -z | xargs -0r sha256sum
+    } | sha256sum | cut -d' ' -f1
+  )
+}
+
+# Removes drafts that a killed run left behind.
+remove_drafts() {
+  local file
+  for file in "${destinations[@]}" "$policy" "$record" "$work/state.new"; do
+    rm -f -- "${file%/*}/.${file##*/}".?????? || return 1
+  done
+  rm -rf -- "/opt/.$name-check."*
+}
+
+write_record() { printf '%s\n' "$kind $record_phase $service $old_digest $new_digest" | put 600 root:root "$record"; }
+read_record() {
+  local line
+  line="$(< "$record")" || return 1
+  [[ "$line" =~ ^(upgrade|rollback)\ (started|committed)\ (running|failing|stopped)\ ([0-9a-f]{64})\ ([0-9a-f]{64})$ ]] || return 1
+  kind=${BASH_REMATCH[1]} record_phase=${BASH_REMATCH[2]} service=${BASH_REMATCH[3]}
+  old_digest=${BASH_REMATCH[4]} new_digest=${BASH_REMATCH[5]}
+}
+
+# Which logins a build can read: those of builds older than 0.1.0 (july), those of 0.1.0 (public), or both.
+labels_of() {
+  local vault=$1/dist/vault.js july=no public=no
+  [[ -r "$vault" ]] || { echo unknown; return 0; }
+  ! grep -q '\bhost-mail-vault\b' "$vault" || july=yes
+  ! grep -q '\bgiggabit-agent-mail-service-vault\b' "$vault" || public=yes
+  case "$july $public" in 'yes no') echo july ;; 'no yes') echo public ;; 'yes yes') echo both ;; *) echo unknown ;; esac
+}
+can_check_state() { grep -q 'check-state' "$1/dist/admin-main.js" 2>/dev/null; }
+
+save_files() {
+  local file
+  for file in "${file_names[@]}"; do cp -P -- "${destinations[$file]}" "$1/$file" || return 1; done
+}
+# Puts every file of a slot in place, except the admin launcher.
+place_files() {
+  local file
+  for file in "${file_names[@]}"; do
+    [[ "$file" == admin-root ]] || put "${modes[$file]}" root:root "${destinations[$file]}" < "$1/files/$file" || return 1
+  done
+  systemctl daemon-reload
+}
+open_admin() { put "${modes[admin-root]}" root:root "$admin_root" < "$1/files/admin-root"; }
+close_admin() {
+  put 755 root:root "$admin_root" <<'EOF'
+#!/bin/sh
+echo 'The mail service is being upgraded. Try again in a few minutes. If no upgrade is running, run it again.' >&2
+exit 1
+EOF
+}
+
+# Tries it, because the file system has to support it too. Everything here is on one file system.
+can_exchange() {
+  local probe=${work%/*}/.$name-check.probe supported=no
+  rm -rf -- "$probe" && mkdir -p "$probe/a" "$probe/b/moved" || return 1
+  if mv -T --exchange -- "$probe/a" "$probe/b" 2>/dev/null && [[ -d "$probe/a/moved" ]]; then supported=yes; fi
+  rm -rf -- "$probe"
+  [[ "$supported" == yes ]]
+}
+# Moves the new program into place and keeps the old one in a slot.
+swap_in() {
+  if can_exchange; then
+    mv -T --exchange -- "$new/program" "$program"
+  else
+    mv -T -- "$program" "$old/program" && mv -T -- "$new/program" "$program"
+  fi
+}
+# Finds the old program by its digest, puts it back, and leaves the other one in new/program.
+swap_back() {
+  if [[ "$(digest "$program")" != "$old_digest" ]]; then
+    if [[ "$(digest "$old/program")" != "$old_digest" ]]; then
+      [[ "$(digest "$new/program")" == "$old_digest" ]] || return 1
+      mv -T -- "$new/program" "$old/program" || return 1
+    fi
+    if [[ -d "$program" ]] && can_exchange; then
+      mv -T --exchange -- "$old/program" "$program" || return 1
+    else
+      [[ ! -d "$program" ]] || mv -T -- "$program" "$new/program" || return 1
+      mv -T -- "$old/program" "$program" || return 1
+    fi
+  fi
+  if [[ -d "$old/program" && ! -e "$new/program" && -d "$new" ]]; then
+    mv -T -- "$old/program" "$new/program" || return 1
+  fi
+}
+
+# Asks the running service for its tools, as an agent does.
+check_service() {
+  local tries=15
+  while ((tries-- > 0)); do
+    if is_running && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
+      timeout 10 runuser -u "$user" -- "$launcher" 2>/dev/null |
+      jq -es '.[0].result.tools | length > 0' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+stop_service() { systemctl stop "$unit" && ! is_running; }
+
+# Completes an upgrade that was committed. Every line can run again.
+finish() {
+  if [[ "$(digest "$new/program")" == "$old_digest" ]]; then mv -T -- "$new/program" "$old/program" || return 1; fi
+  open_admin "$new" || return 1
+  if [[ -d "$old" ]]; then
+    rm -rf -- "$previous" && mv -T -- "$old" "$previous" || return 1
+  fi
+  sync -f "$work" && rm -f -- "$record" && sync -f "$work" && rm -rf -- "$new"
+}
+
+# Puts the old build back. Returns 1 if that failed, and 2 if only its service check failed.
+undo() {
+  local checked=yes
+  # A check that outlived a killed run looks like an admin command.
+  systemctl stop "$check_unit" 2>/dev/null || true
+  ! admin_is_running || return 1
+  # A commit that failed half way must not count as one if this is cut off too.
+  record_phase=started
+  if [[ "$service" == stopped ]] && is_running; then service=running; fi
+  write_record || return 1
+  stop_service || return 1
+  swap_back || return 1
+  place_files "$old" || return 1
+  if [[ "$service" != stopped ]]; then
+    systemctl start "$unit" && check_service || checked=no
+  fi
+  # The owner may need the admin command to repair a login, so it opens again whatever the check found.
+  open_admin "$old" || return 1
+  if [[ "$kind" == rollback && -d "$new" && ! -e "$previous" ]]; then mv -T -- "$new" "$previous" || return 1; fi
+  sync -f "$work" && rm -f -- "$record" && sync -f "$work" && rm -rf -- "$new" "$old" "$work/state.new" || return 1
+  [[ "$checked" == yes || "$service" == failing ]] || return 2
+}
+
+place_of() {
+  local slot
+  for slot in "$program" "$old/program" "$new/program"; do
+    [[ "$(digest "$slot")" != "$1" ]] || { echo "in $slot"; return 0; }
+  done
+  echo 'not found'
+}
+undo_failed() {
+  case "$2" in
+    2) attention "$1 The old build is back, but the service did not pass its check. It is $(state_word)." ;;
+    *) attention "$1 Putting the old build back did not finish. The service is $(state_word). The old build is $(place_of "$old_digest"). Do not change anything by hand. Run the same command again." ;;
+  esac
+}
+
+# shellcheck disable=SC2317,SC2329 # Set as the exit handler.
+on_exit() {
+  local reason=$problem code=0
+  trap - EXIT
+  set +e
+  case "$phase" in
+    before) fail "$reason $unchanged" ;;
+    changing)
+      if [[ "$record_phase" == committed ]]; then
+        attention "The new build is in place, but cleaning up did not finish. The service is $(state_word). Run the same command again."
+      fi
+      say "$reason Putting the old build back."
+      undo || code=$?
+      ((code == 0)) || undo_failed "$reason" "$code"
+      if [[ "$service" == failing && "$(service_state)" != running ]]; then
+        fail "$reason The old build is back. Its service was already failing before."
+      fi
+      fail "$reason The old build is back, and the service is $(state_word), as before."
+      ;;
+  esac
+}
+
+# ---- Before anything stops ----
+recover() {
+  local code=0
+  if [[ ! -e "$record" ]]; then
+    # Whatever a killed run left here was never in use, or not any more.
+    [[ "$action" == check ]] || rm -rf -- "$new" "$old" "$work/state.new"
+    return 0
+  fi
+  say 'An earlier run did not finish.'
+  read_record || attention "The record of an earlier run is damaged. Nothing was changed. See $record."
+  if [[ "$record_phase" == committed ]]; then
+    finish || attention 'An earlier upgrade passed, but cleaning up did not finish.'
+    # The same command again must not go back a second time.
+    [[ "$action$kind" != rollbackrollback ]] || pass "The earlier build is back. The service is $(state_word)."
+    unchanged='The cleanup of an earlier upgrade was finished, and nothing else was changed.'
+    return 0
+  fi
+  undo || code=$?
+  ((code == 0)) || undo_failed 'An earlier run did not finish.' "$code"
+  unchanged='The old build was put back after an earlier run, and nothing else was changed.'
+  [[ "$action$kind" != rollbackupgrade ]] || pass "The old build is back. The service is $(state_word)."
+}
+
+find_user() {
+  user="$(property User)"
+  if [[ -z "$user" || "$user" == root ]] || ! group="$(id -gn "$user" 2>/dev/null)"; then
+    fail "The service user is unknown. $unchanged"
+  fi
+}
+find_node() {
+  command -v node >/dev/null || fail "Node.js is not installed. $unchanged"
+  node="$(readlink -f -- "$(command -v node)")"
+  safe_node "$node" || fail "The Node.js executable must belong to root, and nobody else may write to it. $unchanged"
+}
+safe_node() { [[ -x "$1" && "$(stat -Lc %u "$1")" == 0 && -z "$(find -L "$1" -maxdepth 0 -perm /022)" ]]; }
+
+check_requirements() {
+  local command missing=()
+  for command in "$node" openssl systemd-creds systemd-run runuser tailscale bwrap clamscan file jq pgrep flock; do
+    command -v "$command" >/dev/null || missing+=("$command")
+  done
+  if ((${#missing[@]} > 0)); then
+    say 'Arch: pacman -S --needed bubblewrap clamav file jq openssl'
+    say 'Debian and Ubuntu: apt-get install bubblewrap clamav file jq openssl'
+    fail "Missing commands: ${missing[*]}. $unchanged"
+  fi
+  [[ -n "$(find /var/lib/clamav -maxdepth 1 \( -name '*.cvd' -o -name '*.cld' \) -print -quit 2>/dev/null)" ]] ||
+    fail "ClamAV has no signatures. Run freshclam, then run this again. $unchanged"
+  [[ -e "$credential" ]] || fail "The master key of the stored logins is missing. $unchanged"
+}
+
+render() { sed -e "s#@TAILSCALE_IP@#$address#g" -e "s#@RUNTIME_USER@#$user#g" -e "s#@RUNTIME_GROUP@#$group#g" -e "s#@NODE_BIN@#$node#g" "$1"; }
+# Copies the build into a slot that only root can write, checks it, and fills in the values of this host.
+stage() {
+  local payload=$1 expected=$2 slot=$3 needed available link inside
+  needed="$(du -sk --apparent-size "$payload" | cut -f1)"
+  available="$(df -Pk "${slot%/*}" | awk 'NR == 2 { print $4 }')"
+  ((available > needed * 2 + 102400)) || fail "There is not enough free space in ${slot%/*}. $unchanged"
+  problem='The new build could not be copied.'
+  mkdir "$slot"
+  cp -R --no-dereference --no-preserve=all -- "$payload/program" "$payload/templates" "$slot/"
+  # The copy has fixed modes. Only the executable bit of the source counts.
+  (cd "$payload" && find . -type f -perm /111 -print0) | (cd "$slot" && xargs -0r chmod 755)
+  [[ -z "$(find "$slot" ! -type f ! -type d ! -type l -print -quit)" ]] || fail "The new build has an unexpected kind of file. $unchanged"
+  inside="$(readlink -f -- "$slot")/program/"
+  while IFS= read -r -d '' link; do
+    [[ "$(readlink -m -- "$link")" == "$inside"* ]] || fail "The new build has a link that leads outside it. $unchanged"
+  done < <(find "$slot" -type l -print0)
+  [[ "$(digest "$slot")" == "$expected" ]] || fail "The new build changed while it was copied. $unchanged"
+  mkdir "$slot/files" "$slot/program/bin"
+  render "$slot/templates/$name.in" > "$slot/program/bin/$name"
+  chmod 755 "$slot/program/bin/$name"
+  render "$slot/templates/$name-agent.in" > "$slot/files/agent"
+  render "$slot/templates/$name-admin.in" > "$slot/files/admin"
+  render "$slot/templates/$name-admin-root.in" > "$slot/files/admin-root"
+  render "$slot/templates/$unit.in" > "$slot/files/unit"
+  ! grep -rqE '@[A-Z_]+@' "$slot/files" "$slot/program/bin" || fail "A launcher of the new build is incomplete. $unchanged"
+  rm -rf -- "$slot/templates"
+  # Makes a build with other launchers or another address another program, so that it is not taken for the installed one.
+  digest "$slot/files" > "$slot/program/files.digest"
+  digests "$slot" "$slot/program" > "$slot/digests"
+}
+# The digests of a slot whose program is in $2.
+digests() { printf '%s\n%s\n' "$(digest "$2")" "$(digest "$1/files")"; }
+
+# The stored data is copied while the service is stopped, so its space is checked before.
+check_state_space() {
+  local needed available
+  needed="$(runuser -u "$user" -- du -sk --apparent-size "$state_dir" | cut -f1)"
+  available="$(df -Pk "${work%/*}" | awk 'NR == 2 { print $4 }')"
+  ((available > needed * 2 + 20480)) || fail "There is not enough free space for a copy of the stored data. $unchanged"
+}
+
+# Loads the program once as the service user, without starting anything, because an old build may not fit this Node.js.
+check_loads() {
+  local slot=$1 path
+  path="$(sed -n 's/^exec \([^ ]*\) .*/\1/p' "$slot/program/bin/$name")"
+  [[ "$path" == /* ]] && safe_node "$path" || return 1
+  # shellcheck disable=SC2016 # Node.js expands this, not the shell.
+  timeout 60 runuser -u "$user" -- "$path" --input-type=module -e '
+    for (const file of ["vault", "gateway", "mcp-handler", "imap-smtp-provider", "http-server"]) await import(`${process.argv[1]}/dist/${file}.js`);
+  ' "$slot/program" </dev/null >/dev/null 2>&1
+}
+
+# ---- While the service is stopped ----
+# Runs check-state of one build on the stored data, and requires that the target build can read every login.
+check_state() {
+  local checker=$1 target_labels=$2 report allowed
+  shift 2
+  report="$(systemd-run --quiet --wait --collect --pipe --unit="$check_unit" -p "User=$user" -p "Group=$group" \
+    -p "LoadCredentialEncrypted=mail-vault-master:$credential" -p PrivateNetwork=yes -p NoNewPrivileges=yes -p PrivateTmp=yes \
+    -p ProtectSystem=strict -p ProtectHome=yes -p "ReadWritePaths=$state_dir" -p LimitCORE=0 -p RuntimeMaxSec=120 \
+    "$node" "$checker/dist/admin-main.js" check-state "$@" --state-dir "$state_dir" --operator-config "$policy" </dev/null)" || {
+    [[ -z "$report" ]] || say "Stored data: $report"
+    return 1
+  }
+  say "Stored data: $report"
+  case "$target_labels" in
+    july) allowed='.logins.public == 0' ;;
+    public) allowed='.logins.july == 0' ;;
+    *) allowed=true ;;
+  esac
+  jq -e ".ok == true and .logins.unreadable == 0 and ($allowed)" <<< "$report" >/dev/null
+}
+
+copy_state() {
+  runuser -u "$user" -- tar -C "$state_dir" -cf - . | put 600 root:root "$work/state.new"
+}
+create_policy() {
+  [[ ! -e "$policy" ]] || return 0
+  say "Creating $policy with magic links turned off."
+  install -d -m 750 -o root -g "$group" "$config_dir"
+  printf '%s\n' '{"magic_link":{"enabled":false}}' | put 640 "root:$group" "$policy"
+}
+
+main() {
+  action=${1:-}
+  local payload='' expected='' address='' from to checker options=()
+  # Ignored signals stay ignored in every command below, so nothing is cut off half way.
+  trap '' INT TERM HUP QUIT TSTP PIPE
+  trap on_exit EXIT
+  ((EUID == 0)) || fail "Run scripts/upgrade.sh instead. $unchanged"
+  case "$action" in
+    check | upgrade)
+      (($# == 4)) || fail "This command is internal. $unchanged"
+      payload=$2 expected=$3 address=$4
+      [[ "$address" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || fail "An authenticated Tailscale IPv4 address is required. $unchanged"
+      ;;
+    rollback) (($# == 1)) || fail "This command is internal. $unchanged" ;;
+    *) fail "This command is internal. $unchanged" ;;
+  esac
+  exec 9> "/run/$name-upgrade.lock"
+  # After a kill, the last command of the earlier run can hold the lock for a moment longer.
+  flock -w 5 9 || fail "Another upgrade is running. $unchanged"
+
+  if [[ "$action" == check && -e "$record" ]]; then
+    attention "An earlier run did not finish. The next run finishes or undoes it first. $unchanged"
+  fi
+  find_user
+  [[ "$action" == check ]] || remove_drafts
+  # Putting an old build back needs nothing else from this host.
+  recover
+  find_node
+  [[ -d "$program" && ! -L "$program" ]] || fail "The service is not installed. $unchanged"
+  [[ "$(stat -c %d "$program")" == "$(stat -c %d "${work%/*}")" ]] || fail "$program must not be a file system of its own. $unchanged"
+  [[ "$(property FragmentPath)" == "${destinations[unit]}" ]] || fail "The service unit is not in its usual place. $unchanged"
+  from="$(labels_of "$program")"
+  [[ "$from" != unknown ]] || fail "The installed build is unknown. $unchanged"
+
+  if [[ "$action" == rollback ]]; then
+    [[ -d "$previous/program" ]] || fail "There is no earlier build to go back to. $unchanged"
+    [[ "$(< "$previous/digests")" == "$(digests "$previous" "$previous/program")" ]] ||
+      fail "The earlier build is damaged. $unchanged"
+    check_loads "$previous" || fail "The earlier build does not run with the installed Node.js. $unchanged"
+    to="$(labels_of "$previous/program")"
+    new_digest="$(head -n 1 "$previous/digests")"
+  else
+    check_requirements
+    if [[ "$action" == check ]]; then
+      temporary="$(mktemp -d "/opt/.$name-check.XXXXXX")"
+      chmod 711 "$temporary"
+      stage "$payload" "$expected" "$temporary/new"
+      check_loads "$temporary/new" || fail "The new build does not run with the installed Node.js. $unchanged"
+      [[ "$(digest "$program")" != "$(head -n 1 "$temporary/new/digests")" ]] || pass "This build is already installed. $unchanged"
+      can_exchange || say 'This system cannot exchange directories in one step. If the power fails at the wrong moment, the service stays stopped until you run the upgrade again.'
+      check_state_space
+      [[ -e "$policy" ]] || say "The upgrade creates $policy with magic links turned off."
+      pass "Ready to upgrade. The stored logins are checked during the upgrade, once the service has stopped. $unchanged"
+    fi
+    install -d -m 711 "$work"
+    rm -rf -- "$new"
+    # Deleted again if anything fails before the service stops.
+    temporary=$new
+    stage "$payload" "$expected" "$new"
+    problem='The new build does not run with the installed Node.js.'
+    check_loads "$new"
+    to=both
+    new_digest="$(head -n 1 "$new/digests")"
+  fi
+  check_state_space
+  problem='The installed build could not be read.'
+  old_digest="$(digest "$program")"
+  if [[ "$old_digest" == "$new_digest" ]]; then
+    rm -rf -- "$new"
+    pass "This build is already installed. $unchanged"
+  fi
+
+  problem='The installed build could not be saved.'
+  kind=$action record_phase=started service="$(service_state)"
+  rm -rf -- "$old"
+  [[ "$kind" == upgrade ]] || rm -rf -- "$new"
+  mkdir "$old" "$old/files"
+  save_files "$old/files"
+  digests "$old" "$program" > "$old/digests"
+  sync -f "$work"
+  temporary=''
+  write_record
+  phase=changing
+
+  problem='The admin command could not be closed.'
+  close_admin
+  if admin_is_running; then
+    # Nothing else was changed, and that command may have stopped the service itself. Leave the service alone.
+    if ! open_admin "$old" || ! rm -f -- "$record"; then
+      attention 'The admin command could not be opened again. Run the same command again.'
+    fi
+    [[ "$kind" == rollback ]] || rm -rf -- "$new"
+    rm -rf -- "$old"
+    phase=before
+    fail "An admin command is running. Finish it first. $unchanged"
+  fi
+  [[ "$kind" == upgrade ]] || mv -T -- "$previous" "$new"
+  service="$(service_state)"
+  write_record
+
+  problem='The service did not stop.'
+  stop_service
+  problem='The stored data could not be copied.'
+  copy_state
+  problem='The operator policy could not be created.'
+  create_policy
+  problem='The new build cannot read everything that is stored.'
+  checker=''
+  if can_check_state "$new/program"; then checker=$new/program; elif can_check_state "$program"; then checker=$program; fi
+  [[ "$to$from" != bothjuly ]] || options=(--adopt-july)
+  [[ -z "$checker" ]] || check_state "$checker" "$to" "${options[@]}"
+  # Only data that passed the check replaces the last good copy.
+  mv -T -- "$work/state.new" "$work/state.tar"
+
+  problem='The new build could not be put in place.'
+  if is_running; then false; fi
+  sync -f "$work"
+  swap_in
+  [[ "$(digest "$program")" == "$new_digest" ]]
+  place_files "$new"
+  sync -f /opt
+  if [[ "$service" != stopped ]]; then
+    problem='The service did not start.'
+    systemctl start "$unit"
+    problem='The service did not pass its check.'
+    check_service
+  fi
+
+  problem='The upgrade could not be recorded.'
+  record_phase=committed
+  write_record || { record_phase=started; false; }
+  finish
+  if [[ "$kind" == rollback ]]; then
+    pass "The earlier build is back. The service is $(state_word). The same command goes forward again."
+  fi
+  pass "The new build is installed and checked. The service is $(state_word). To go back: ./scripts/upgrade.sh --rollback"
+}
+
+# Bash reads all of this before it runs any of it, so later edits to the file have no effect on a run.
+main "$@"
+# shellcheck disable=SC2317 # A safeguard: nothing after this may run.
+exit

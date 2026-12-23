@@ -23,6 +23,8 @@ required_files=(
   "scripts/install.sh"
   "scripts/doctor.sh"
   "scripts/upgrade.sh"
+  "scripts/upgrade.test.sh"
+  "gateway/scripts/upgrade-root.sh"
   "scripts/uninstall.sh"
   "scripts/lifecycle.test.sh"
   "scripts/quickstart.sh"
@@ -109,6 +111,7 @@ grep -q '^name: complete-magic-link-auth$' \
   "$repo_root/plugin/skills/complete-magic-link-auth/SKILL.md"
 
 "$repo_root/scripts/lifecycle.test.sh"
+"$repo_root/scripts/upgrade.test.sh"
 "$repo_root/scripts/quickstart.test.sh"
 node "$repo_root/scripts/release-metadata.test.mjs"
 "$repo_root/scripts/release-verification.test.sh"
