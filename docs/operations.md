@@ -19,6 +19,26 @@ then run:
 
 Upgrade reuses the idempotent installer and preserves protected state.
 
+An installation made from a build older than 0.1.0 cannot be upgraded yet. The
+scripts refuse it before they change anything. Both builds report version 0.1.0,
+so do not rely on the version number.
+
+## Stored state
+
+The service and the admin command never use the stored state at the same time. The
+admin command stops the service while it runs. A second one ends with an error
+and changes nothing.
+
+`giggabit-agent-mail-service-admin check-state` checks what is stored: logins, send
+limits, send state, and the operator policy. It prints `"ok":true`, or the parts
+with a problem. It shows only counts and the storage format: `public`, or `july` for
+an installation that began with an older build. An installation keeps its format.
+`null` means that the service has not started with this version yet.
+
+When a stored login can no longer be read, `revoke` deletes it. Remove its access
+in the provider account too, because the gateway no longer has the token to do so.
+When no stored login can be read, revoke them all before you add one again.
+
 ## Revocation and recovery
 
 Use `giggabit-agent-mail-service-admin revoke` to remove a Mailbox Grant and

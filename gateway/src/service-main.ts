@@ -22,6 +22,7 @@ import { readOutboundLimits } from "./outbound-limits.js";
 import { readOperatorConfig } from "./operator-config.js";
 import { AttachmentQuarantine } from "./quarantine.js";
 import { AgentRunEndHandler } from "./run-end-handler.js";
+import { lockState, StateInUseError } from "./state-lock.js";
 import { TailscaleCliVerifier } from "./tailnet.js";
 import { CredentialVault } from "./vault.js";
 
@@ -38,9 +39,10 @@ async function main(): Promise<void> {
   const port = Number.parseInt(commandOption(process.argv, "--port") ?? "45873", 10);
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65_535) throw new Error("--port is invalid");
 
+  const releaseState = lockState(stateDirectory);
   const masterKey = readSystemdCredential("mail-vault-master");
-  const auditKey = deriveAuditKey(masterKey);
   const vault = new CredentialVault({ databasePath: join(stateDirectory, "vault.sqlite"), masterKey });
+  const auditKey = deriveAuditKey(masterKey, vault.stateFormat());
   masterKey.fill(0);
   const audit = new SqliteGatewayAudit({ path: join(stateDirectory, "audit.sqlite"), hashKey: auditKey });
   auditKey.fill(0);
@@ -108,9 +110,11 @@ async function main(): Promise<void> {
   circuitStore.close();
   audit.close();
   vault.close();
+  releaseState();
 }
 
-void main().catch(() => {
+void main().catch((error: unknown) => {
+  if (error instanceof StateInUseError) process.stderr.write(`${error.message}\n`);
   process.stderr.write("giggabit-agent-mail-service failed to start safely.\n");
   process.exitCode = 1;
 });
