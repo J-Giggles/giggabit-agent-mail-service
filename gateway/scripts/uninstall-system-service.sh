@@ -23,7 +23,7 @@ rm -f "/etc/systemd/system/$SERVICE_NAME.service"
 rm -f /usr/local/bin/giggabit-agent-mail-service-agent
 rm -f /usr/local/bin/giggabit-agent-mail-service-admin
 rm -f /usr/local/libexec/giggabit-agent-mail-service-admin-root
-rm -rf "$INSTALL_DIR"
+rm -rf "$INSTALL_DIR" "/opt/.$SERVICE_NAME-upgrade" "/opt/.$SERVICE_NAME-check."*
 systemctl daemon-reload
 systemctl reset-failed "$SERVICE_NAME.service" >/dev/null 2>&1 || true
 

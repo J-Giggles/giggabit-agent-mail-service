@@ -12,16 +12,43 @@ Review `CHANGELOG.md` and migration notes, check out the desired signed tag,
 then run:
 
 ```bash
-./scripts/upgrade.sh --dry-run
+./scripts/upgrade.sh --check
 ./scripts/upgrade.sh
 ./scripts/doctor.sh
 ```
 
-Upgrade reuses the idempotent installer and preserves protected state.
+The script asks for root access with `sudo`, or with `pkexec` if you may not use
+`sudo`. The last line starts with `PASS`, `FAIL`, or `ATTENTION`. `--check` builds and
+checks the new version, and changes nothing. The upgrade stops the service for
+about a minute. It asks the new version to read every stored login before it puts
+it in place. If anything fails, the old version is put back. After a crash or a
+power cut, run the same command again: it first finishes or undoes what was cut
+off.
 
-An installation made from a build older than 0.1.0 cannot be upgraded yet. The
-scripts refuse it before they change anything. Both builds report version 0.1.0,
-so do not rely on the version number.
+The upgrade keeps the earlier version. To go back to it, at any later time:
+
+```bash
+./scripts/upgrade.sh --rollback
+```
+
+The same command goes forward again. It refuses an earlier version that could not
+read every stored login. Stored data is never put back from a copy, because an old
+copy has forgotten which messages were sent since, and may hold tokens that a
+provider no longer accepts.
+
+An upgrade installs no system packages. It names missing ones and stops. It keeps
+the operator policy, and creates one with magic links turned off if there is none.
+Installations made from builds older than 0.1.0 can be upgraded and rolled back in
+the same way.
+
+### If the stored data is damaged
+
+Each upgrade and each rollback saves one copy of the stored data in
+`/opt/.giggabit-agent-mail-service-upgrade/state.tar`, which only root can read. It
+replaces the earlier copy only after `check-state` passed.
+Use it only when `check-state` reports damage that `revoke` cannot repair. The
+gateway then forgets every message that it sent since the copy, so a repeated
+request could send one again, and logins may have to be added again.
 
 ## Stored state
 
@@ -30,7 +57,7 @@ admin command stops the service while it runs. A second one ends with an error
 and changes nothing.
 
 `giggabit-agent-mail-service-admin check-state` checks what is stored: logins, send
-limits, send state, and the operator policy. It prints `"ok":true`, or the parts
+limits, send state, the audit log, and the operator policy. It prints `"ok":true`, or the parts
 with a problem. It shows only counts and the storage format: `public`, or `july` for
 an installation that began with an older build. An installation keeps its format.
 `null` means that the service has not started with this version yet.

@@ -21,7 +21,7 @@ import { defaultOutboundLimits, readOutboundLimits } from "./outbound-limits.js"
 import { ProviderVerificationHarness, VerificationTestFolderError } from "./provider-verification.js";
 import { checkState } from "./state-check.js";
 import { lockState, StateInUseError } from "./state-lock.js";
-import { CredentialVault, UnreadableLoginError, type MailboxSecret } from "./vault.js";
+import { CredentialVault, type MailboxSecret } from "./vault.js";
 
 const input = process.stdin;
 const output = process.stdout;
@@ -280,12 +280,9 @@ async function main(): Promise<void> {
 class OperatorError extends Error {}
 
 function requireReadableLogins(vault: CredentialVault): void {
-  try {
-    vault.stateFormat();
-  } catch (error) {
-    if (!(error instanceof UnreadableLoginError)) throw error;
-    throw new OperatorError("No stored login can be read with the current master key. Revoke those logins first, then add them again.");
-  }
+  const labels = Object.values(vault.checkLogins().labels);
+  if (labels.length === 0 || labels.some((label) => label !== "unreadable")) return;
+  throw new OperatorError("No stored login can be read with the current master key. Revoke those logins first, then add them again.");
 }
 
 /** A mistyped option must not turn a check into a weaker one. */

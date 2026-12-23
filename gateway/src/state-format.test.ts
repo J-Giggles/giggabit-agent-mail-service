@@ -242,6 +242,16 @@ describe("Built admin command", () => {
       database.exec("CREATE TABLE circuit_state (singleton INTEGER PRIMARY KEY, state_json TEXT NOT NULL); INSERT INTO circuit_state VALUES (1, '{}')");
       database.close();
     }],
+    ["send state that only the service would trip over", "send_state", async ({ directory }) => {
+      const database = new DatabaseSync(join(directory, "outbound-state.sqlite"));
+      database.exec("CREATE TABLE circuit_state (singleton INTEGER PRIMARY KEY, state_json TEXT NOT NULL)");
+      const state = { events: [null], frozenGrantIds: [], idempotency: [], repliedMessages: [] };
+      database.prepare("INSERT INTO circuit_state VALUES (1, ?)").run(JSON.stringify(state));
+      database.close();
+    }],
+    ["a damaged audit log", "audit", async ({ directory }) => {
+      await writeFile(join(directory, "audit.sqlite"), "not a database ".repeat(100));
+    }],
     ["a broken operator policy", "operator_policy", async ({ directory }) => {
       await writeFile(join(directory, "operator.json"), "{");
       return ["--operator-config", join(directory, "operator.json")];
@@ -270,10 +280,16 @@ describe("Built admin command", () => {
     expect(stderr).toContain("check-state does not know the option --adopt-jul.");
   });
 
-  it("asks to revoke unreadable logins before it asks for a new one", async () => {
-    const { damage, directory, store } = await setup();
+  it.each([false, true])("asks to revoke unreadable logins before it asks for a new one (format recorded: %s)", async (recorded) => {
+    const { damage, directory, open, record, store } = await setup();
     store("a", "july");
+    if (recorded) {
+      const vault = open();
+      vault.stateFormat();
+      vault.close();
+    }
     damage("a");
+    expect(record()).toEqual(recorded ? ["july"] : []);
     for (const command of ["add-password", "add-microsoft", "add-google"]) {
       const { status, stderr, stdout } = await admin(directory, command);
       expect([status, stdout]).toEqual([1, ""]);

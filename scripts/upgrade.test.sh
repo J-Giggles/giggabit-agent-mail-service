@@ -1,0 +1,419 @@
+#!/usr/bin/bash
+# Tests upgrade-root.sh with small made-up builds, in private namespaces with a stand-in for systemd. It cannot reach
+# an installed service. `upgrade.test.sh all` also kills the script after every single command.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" != inside ]]; then
+  private=(unshare --user --map-root-user --mount --pid --fork --mount-proc)
+  if ! "${private[@]}" true 2>/dev/null; then
+    [[ -z "${CI:-}" ]] || { echo 'The upgrade tests need user namespaces, which this host refuses.' >&2; exit 1; }
+    echo 'Upgrade tests skipped: this host has no user namespaces.'
+    exit 0
+  fi
+  [[ "${1:-}" == all ]] || exec "${private[@]}" bash "${BASH_SOURCE[0]}" inside cases
+  jobs=${JOBS:-4} status=0 pids=()
+  for ((job = 0; job < jobs; job++)); do
+    "${private[@]}" bash "${BASH_SOURCE[0]}" inside kills "$job" "$jobs" & pids+=($!)
+  done
+  for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+  exit "$status"
+fi
+
+name=giggabit-agent-mail-service unit=$name.service
+program=/opt/$name work=/opt/.$name-upgrade
+t="$(mktemp -d)"
+trap 'umount "$t/node" 2>/dev/null || true; rm -rf --one-file-system -- "${t:?}"' EXIT
+mkdir "$t"/{fake,state,builds}
+# Node.js may be below a directory that is about to be covered.
+touch "$t/node"
+mount --bind "$(node -p process.execPath)" "$t/node"
+real_node=$t/node
+for directory in /opt /run /etc /var/lib /usr/local; do mount -t tmpfs tmpfs "$directory"; done
+mkdir -p /etc/systemd/system /etc/credstore.encrypted /usr/local/{bin,libexec} /var/lib/clamav "/var/lib/$name"
+echo 'root:x:0:0::/:/bin/sh
+tester:x:0:0::/:/bin/sh' > /etc/passwd
+echo 'root:x:0:' > /etc/group
+touch /var/lib/clamav/main.cvd "/etc/credstore.encrypted/$name-vault-master"
+echo state > "/var/lib/$name/outbound-state.sqlite"
+
+fake() { cat > "$t/fake/$1"; sed -i "s#@T@#$t#g; s#@NODE@#$real_node#g" "$t/fake/$1"; chmod 755 "$t/fake/$1"; }
+fake node <<< $'#!/bin/sh\nexec @NODE@ "$@"'
+fake runuser <<'FAKE'
+#!/usr/bin/bash
+shift 3
+if [[ "$1" == tar && -e @T@/state/no-space ]]; then echo part; exit 1; fi
+exec "$@"
+FAKE
+for command in openssl systemd-creds tailscale bwrap clamscan; do fake "$command" <<< $'#!/bin/sh\nexit 0'; done
+fake mv <<'FAKE'
+#!/usr/bin/bash
+# Debian 12 knows neither of these options.
+[[ ! ( -e @T@/state/no-exchange && "$*" =~ --(exchange|no-copy) ) ]] || { echo "mv: unrecognized option" >&2; exit 1; }
+/usr/bin/mv "$@" || exit
+if [[ -e @T@/state/kill-between-renames && "$*" == *-upgrade/old/program ]]; then
+  rm @T@/state/kill-between-renames; kill -KILL $PPID
+fi
+FAKE
+# Starts only a complete build whose unit, launchers, and program belong together closely enough to run.
+fake systemctl <<'FAKE'
+#!/usr/bin/bash
+s=@T@/state name=giggabit-agent-mail-service
+echo "$*" >> $s/log
+case "$1" in
+  show) case "$4" in
+      User) echo tester ;; ActiveState) cat $s/active ;; SubState) cat $s/sub 2>/dev/null || echo x ;;
+      FragmentPath) echo /etc/systemd/system/$name.service ;;
+    esac ;;
+  stop) if [[ "$2" != $name.service ]]; then kill -KILL "$(cat $s/check-pid 2>/dev/null)" 2>/dev/null; sleep 0.1; exit 0; fi
+    [[ ! -e $s/no-stop ]] || exit 1
+    rm -f $s/sub; echo inactive > $s/active ;;
+  start)
+    build="$(sed -n "s/.*build = '\(.*\)'.*/\1/p" /opt/$name/dist/gateway.js 2>/dev/null)"
+    [[ -n "$build" ]] || exit 1
+    [[ ! -e $s/no-start-$build ]] || exit 1
+    ! grep -q operator-config /etc/systemd/system/$name.service || [[ -e /etc/$name/operator.json ]] || exit 1
+    echo active > $s/active ;;
+esac
+FAKE
+fake systemd-run <<'FAKE'
+#!/usr/bin/bash
+s=@T@/state; echo "$*" >> $s/checks
+[[ "$(cat $s/active)" != active ]] || { echo running >> $s/unsafe; exit 1; }
+if [[ -e $s/kill-in-check ]]; then
+  rm $s/kill-in-check
+  (exec -a "node /opt/giggabit-agent-mail-service/dist/admin-main.js check-state" sleep 60) >/dev/null 2>&1 9>&- & echo $! > $s/check-pid
+  kill -KILL "$(ps -o ppid= $PPID | tr -d ' ')" $PPID; exit 1
+fi
+[[ ! -e $s/bad-state ]] || { echo '{"ok":false,"logins":{"july":1,"public":0,"unreadable":1},"problems":["logins"]}'; exit 1; }
+[[ "$*" != *--adopt-july* ]] || echo july > $s/format
+july=0 public=0; if [[ "$(cat $s/format)" == july ]]; then july=2; else public=2; fi
+echo "{\"ok\":true,\"logins\":{\"july\":$july,\"public\":$public,\"unreadable\":0},\"problems\":[]}"
+FAKE
+
+tree_digest() { bash -c "$(sed -n '/^digest() {/,/^}/p' "$here/../gateway/scripts/upgrade-root.sh"); export LC_ALL=C; digest \"\$1\"" _ "$1"; }
+# What stage() writes for the launchers and unit of a new build, which it renders without executable bits.
+write_files_digest() {
+  rm -rf "$t/plain"; cp -R --no-preserve=mode "$1/files" "$t/plain"
+  tree_digest "$t/plain" > "$1/program/files.digest"
+}
+
+# make_build NAME LABELS CHECKS: a complete slot, as an installation of that build has it.
+make_build() {
+  local b=$t/builds/$1 file
+  mkdir -p "$b"/{program/{dist,bin,node_modules/.bin},files}
+  echo "$1" > "$b/program/build"
+  echo '{"type":"module","version":"0.1.0"}' > "$b/program/package.json"
+  for file in gateway mcp-handler imap-smtp-provider http-server; do echo "export const build = '$1';" > "$b/program/dist/$file.js"; done
+  echo "export const labels = '$2';" > "$b/program/dist/vault.js"
+  echo "// $3" > "$b/program/dist/admin-main.js"
+  ln -s ../../dist/vault.js "$b/program/node_modules/.bin/tool"
+  printf '#!/bin/sh\nexec %s %s/dist/service-main.js "$@"\n' "$t/fake/node" "$program" > "$b/program/bin/$name"
+  # shellcheck disable=SC2016 # The launcher expands this.
+  printf '#!/bin/sh\n# %s\n[ "$(cat %s/state/active)" = active ] && [ ! -e %s/state/bad-tools-%s ] && echo '\''{"result":{"tools":[{"name":"send"}]}}'\''\n' "$1" "$t" "$t" "$1" > "$b/files/agent"
+  printf '#!/bin/sh\n# %s admin\n' "$1" > "$b/files/admin"
+  printf '#!/bin/sh\n# %s root\n' "$1" > "$b/files/admin-root"
+  printf '# %s\n[Service]\nExecStart=x\n' "$1" > "$b/files/unit"
+  [[ "$1" == july ]] || echo '# --operator-config' >> "$b/files/unit"
+  chmod 755 "$b"/files/{agent,admin,admin-root} "$b/program/bin/$name"
+  [[ "$3" == none ]] || write_files_digest "$b"
+}
+make_build july host-mail-vault none
+make_build v010 giggabit-agent-mail-service-vault none
+make_build next 'host-mail-vault giggabit-agent-mail-service-vault' check-state
+make_build later 'host-mail-vault giggabit-agent-mail-service-vault' check-state
+# The same program as next, with another unit.
+cp -R --no-dereference "$t/builds/next" "$t/builds/unit"; echo '# hardened' >> "$t/builds/unit/files/unit"; write_files_digest "$t/builds/unit"
+
+# The build as upgrade.sh hands it over, with values of the host still to fill in.
+make_payload() {
+  local p=$t/payload-$1 b=$t/builds/$1
+  mkdir "$p"; cp -R --no-dereference "$b/program" "$p/program"; rm -r "$p/program/bin" "$p/program/files.digest"; mkdir "$p/templates"
+  sed "s#$t/fake/node#@NODE_BIN@#" "$b/program/bin/$name" > "$p/templates/$name.in"
+  cp "$b/files/agent" "$p/templates/$name-agent.in"; cp "$b/files/admin" "$p/templates/$name-admin.in"
+  cp "$b/files/admin-root" "$p/templates/$name-admin-root.in"; cp "$b/files/unit" "$p/templates/$unit.in"
+}
+make_payload next; make_payload later; make_payload unit
+# Kept, so that a long run does not depend on the checkout.
+declare -A payload_digests
+for build in next later unit; do payload_digests[$build]="$(tree_digest "$t/payload-$build")"; done
+
+# The script under test, with the stand-ins first in its path. KILL_AT stops it after that many commands.
+sed "s#^export PATH=#export PATH=$t/fake:#; s#^umask 022#umask 022; . $t/hook#" "$here/../gateway/scripts/upgrade-root.sh" > "$t/script"
+grep -q "$t/hook" "$t/script" && grep -q "PATH=$t/fake" "$t/script"
+cat > "$t/hook" <<'HOOK'
+commands_run=0
+count_command() {
+  [[ $BASH_SUBSHELL == 0 && ( ${phase:-} == changing || -n "${record_phase:-}" ) ]] || return 0
+  commands_run=$((commands_run + 1))
+  echo $commands_run > "$COUNT_FILE"
+  [[ $commands_run != "${KILL_AT:-0}" ]] || kill -KILL $$
+}
+if [[ -n "${COUNT_FILE:-}" ]]; then set -T; trap count_command DEBUG; fi
+HOOK
+
+file_of() { case "$1" in agent) echo "/usr/local/bin/$name-agent" ;; admin) echo "/usr/local/bin/$name-admin" ;; unit) echo "/etc/systemd/system/$unit" ;; *) echo "/usr/local/libexec/$name-admin-root" ;; esac; }
+reset() { # BUILD STATE FORMAT
+  local file
+  rm -rf "$program" "$work" "/etc/${name:?}" "$t"/state/*
+  cp -R --no-dereference "$t/builds/$1/program" "$program"
+  for file in agent admin unit admin-root; do cp "$t/builds/$1/files/$file" "$(file_of "$file")"; done
+  [[ "$1" == july ]] || { mkdir "/etc/$name"; echo '{}' > "/etc/$name/operator.json"; }
+  echo "$2" > "$t/state/active"; echo "$3" > "$t/state/format"
+}
+run() { # check|upgrade BUILD, or rollback
+  local args=("$1")
+  [[ "$1" == rollback ]] || args+=("$t/payload-$2" "${3:-${payload_digests[$2]:-$(tree_digest "$t/payload-$2")}}" 100.64.0.1)
+  out="$(bash -p -- "$t/script" "${args[@]}" 2>&1)" && code=0 || code=$?
+  last="${out##*$'\n'}"
+}
+
+failures=0
+bad() { echo "FAIL $1: $2"; [[ -z "${out:-}" ]] || tail -8 <<< "$out"; failures=$((failures + 1)); }
+# Exactly one complete build, with its own launchers and unit, and nothing half done.
+whole() { # CASE BUILD STATE [PREVIOUS]
+  local file
+  diff -r --no-dereference "$t/builds/$2/program" "$program" >/dev/null || { bad "$1" "the program is not $2"; return; }
+  for file in agent admin unit admin-root; do
+    cmp -s "$t/builds/$2/files/$file" "$(file_of "$file")" || { bad "$1" "$file does not belong to $2"; return; }
+    [[ "$(stat -c %a "$(file_of "$file")")" == "$(stat -c %a "$t/builds/$2/files/$file")" ]] || { bad "$1" "$file has the wrong mode"; return; }
+  done
+  [[ "$(cat "$t/state/active")" == "$3" ]] || { bad "$1" "the service is $(cat "$t/state/active"), not $3"; return; }
+  [[ ! -e "$t/state/unsafe" ]] || { bad "$1" 'stored data was checked while the service ran'; return; }
+  for file in "$work"/{record,new,old}; do [[ ! -e "$file" ]] || { bad "$1" "$file is left"; return; }; done
+  if [[ -n "${4:-}" ]]; then
+    if ! diff -r --no-dereference "$t/builds/$4/program" "$work/previous/program" >/dev/null ||
+      ! diff -r "$t/builds/$4/files" "$work/previous/files" >/dev/null; then
+      bad "$1" "the saved build is not $4"
+    fi
+  fi
+  return 0
+}
+expect() { # CASE RESULT BUILD STATE [PREVIOUS]
+  local before=$failures
+  [[ "$last" == "$2"* ]] || bad "$1" "expected $2"
+  ((failures > before)) || whole "$1" "$3" "$4" "${5:-}"
+  ((failures > before)) || echo "ok   $1"
+}
+
+cases() {
+  for from in july v010; do
+    format=public; [[ $from != july ]] || format=july
+    for state in active inactive; do
+      for exchange in yes no; do
+        reset $from $state $format; [[ $exchange == yes ]] || touch "$t/state/no-exchange"
+        run upgrade next; expect "upgrade from $from, $state, exchange $exchange" PASS next $state $from
+        run rollback; expect '  and back' PASS $from $state next
+        run rollback; expect '  and forward again' PASS next $state $from
+        run upgrade later; expect '  and on to a later build' PASS later $state next
+        run upgrade later; expect '  and the same build again' 'PASS: This build is already installed. Nothing' later $state next
+      done
+    done
+  done
+  reset july active july; run upgrade next
+  grep -q -- '--adopt-july' "$t/state/checks" || bad 'adopting' 'the July format was not adopted'
+  [[ "$(stat -c '%a %a' "$work/record" 2>/dev/null)" == '' && "$(stat -c %a "$work")" == 711 && "$(stat -c %a "$work/state.tar")" == 600 ]] || bad 'modes' 'the work directory is open'
+  [[ "$(cat "/etc/$name/operator.json")" == '{"magic_link":{"enabled":false}}' ]] || bad 'policy' 'no policy was created'
+  reset v010 active july; run upgrade next; run rollback; expect 'no way back to a build that cannot read every login' 'FAIL: The new build cannot read everything' next active v010
+
+  for reason in no-start-next bad-tools-next bad-state no-stop; do
+    reset july active july; touch "$t/state/$reason"; run upgrade next
+    if [[ $reason == no-stop ]]; then
+      [[ "$last" == ATTENTION* ]] || bad "$reason" 'expected ATTENTION'
+      rm "$t/state/no-stop"; run rollback; expect 'a service that did not stop, then a second run' 'PASS: The old build is back' july active
+    else
+      expect "upgrade with $reason" 'FAIL' july active
+    fi
+  done
+  reset next active july; run upgrade later; touch "$t/state/no-start-next"; run rollback; expect 'a failed rollback keeps its target' FAIL later active next
+  rm "$t/state/no-start-next"; run rollback; expect '  and works later' PASS next active later
+  reset july activating july; echo auto-restart > "$t/state/sub"; touch "$t/state/no-start-july" "$t/state/no-start-next"; run upgrade next
+  expect 'a service that was failing before' 'FAIL: The service did not start. The old build is back. Its service was already failing before.' july inactive
+  reset july activating july; echo auto-restart > "$t/state/sub"; run upgrade next; expect 'an upgrade repairs a failing service' PASS next active july
+
+  reset july active july; cp -R --no-dereference /opt "$t/before"
+  run check next; expect '--check' 'PASS: Ready to upgrade' july active
+  diff -r --no-dereference "$t/before" /opt || bad '--check' 'it changed something'
+  ! grep -qE 'stop|start' "$t/state/log" || bad '--check' 'it touched the service'
+  run upgrade next 0000; expect 'a changed build' 'FAIL: The new build changed while it was copied. Nothing was changed.' july active
+  cp -R --no-dereference "$t/payload-next" "$t/payload-link"; ln -s /etc/passwd "$t/payload-link/program/dist/passwd"
+  run upgrade link; expect 'a build with a link that leads outside' 'FAIL: The new build has a link' july active
+  run rollback; expect 'rollback without an earlier build' 'FAIL: There is no earlier build' july active
+  echo x >> "$program/dist/vault.js"; sed -i 's/host-mail-vault//' "$program/dist/vault.js"; run upgrade next
+  [[ "$last" == 'FAIL: The installed build is unknown'* ]] || bad 'an unknown build' 'it was not refused'
+  reset next active july; run upgrade later; echo x >> "$work/previous/program/dist/gateway.js"
+  for _ in 1 2; do run rollback; [[ "$last" == 'FAIL: The earlier build is damaged'* ]] || bad 'a damaged earlier build' 'it was not refused'; done
+  whole 'a damaged earlier build' later active
+
+  reset july active july
+  # A process whose command line is that of the admin command.
+  (exec -a "node $program/dist/admin-main.js list" sleep 30) & sleep 0.2
+  run upgrade next; expect 'a running admin command' 'FAIL: An admin command is running. Finish it first. Nothing was changed.' july active
+  ! grep -qE '^(stop|start)' "$t/state/log" || bad 'a running admin command' 'the service was touched'
+  kill %% 2>/dev/null; wait 2>/dev/null || true
+  (exec 8> "/run/$name-upgrade.lock"; flock 8; run upgrade next; [[ "$last" == 'FAIL: Another upgrade is running'* ]]) || bad 'two upgrades at once' 'the second was not refused'
+  whole 'two upgrades at once' july active
+  umask 077; run upgrade next; umask 022; expect 'a caller with a strict umask' PASS next active july
+}
+
+# The whole path through upgrade.sh, as a normal user, with stand-ins for the build tools and for sudo.
+user_part() {
+  local repo=$t/repo b=$t/payload-next/program
+  mkdir -p "$repo"/{scripts,gateway/{scripts,bin,systemd}}
+  cp "$here"/{upgrade.sh,version-policy.mjs} "$repo/scripts/"
+  cp "$t/script" "$repo/gateway/scripts/upgrade-root.sh"
+  cp "$t/payload-next/templates/$name"{,-agent,-admin,-admin-root}.in "$repo/gateway/bin/"
+  cp "$t/payload-next/templates/$unit.in" "$repo/gateway/systemd/"
+  cp -R --no-dereference "$b/package.json" "$b/node_modules" "$repo/gateway/"
+  touch "$repo/gateway/bun.lock" "$repo/gateway/README.md"
+  cp -R "$b/dist" "$t/built"; cp "$b/build" "$t/built/"
+  fake bun <<'FAKE'
+#!/usr/bin/bash
+echo "bun $*" >> @T@/state/log
+case "$*" in --version) echo 1.3.9 ;; 'run check') [[ ! -e @T@/state/bad-tests ]] ;; 'run build') cp -R @T@/built dist; rm dist/build ;; esac
+FAKE
+  fake sudo <<'FAKE'
+#!/usr/bin/bash
+[[ ! -e @T@/state/no-sudo ]] || exit 1
+[[ "$1" != -v ]] || exit 0
+exec unshare --user --map-root-user "$@"
+FAKE
+  fake pkexec <<< $'#!/bin/sh\nexit 127'
+  fake tailscale <<< $'#!/bin/sh\necho 100.64.0.1'
+}
+as_user() {
+  out="$(PATH="$t/fake:$PATH" unshare --user --map-user=1000 --map-group=1000 bash "$t/repo/scripts/upgrade.sh" "$@" 2>&1)" && code=0 || code=$?
+  last="${out##*$'\n'}"
+}
+says() { if [[ "$code" == "$2" && "$last" == "$3"* ]]; then echo "ok   $1"; else bad "$1" "expected $2 $3, got $code"; fi; }
+
+review_cases() {
+  reset july active july; run upgrade next; run upgrade unit; expect 'a build that differs only in its unit' PASS unit active next
+
+  reset july active july; run upgrade next; echo good > "$work/state.tar"
+  touch "$t/state/no-space"; run upgrade later; expect 'no space for the stored data' 'FAIL: The stored data could not be copied.' next active july
+  [[ "$(cat "$work/state.tar")" == good && -z "$(find "$work" -name '.state*' -o -name 'state.new')" ]] || bad 'no space for the stored data' 'the last good copy was lost, or a draft is left'
+  rm "$t/state/no-space"; touch "$t/state/bad-state"; run upgrade later; expect 'damaged stored data' 'FAIL: The new build cannot read everything' next active july
+  [[ "$(cat "$work/state.tar")" == good ]] || bad 'damaged stored data' 'it replaced the last good copy'
+  mount -t tmpfs -o size=150M tmpfs /opt
+  reset july active july; head -c 80M /dev/zero > "/var/lib/$name/large"
+  run upgrade next; expect 'too little space for the stored data' 'FAIL: There is not enough free space' july active
+  ! grep -qE '^(stop|start)' "$t/state/log" || bad 'too little space for the stored data' 'the service was touched'
+  umount /opt; rm "/var/lib/$name/large"
+
+  reset july active july
+  { closed=0; bash -p -- "$t/script" upgrade "$t/payload-next" "${payload_digests[next]}" 100.64.0.1 2>&1 || closed=$?; echo "$closed" > "$t/code"; } | true
+  out='' last="$(cat "$t/code")"; expect 'a closed output' 10 next active july
+
+  reset july active july; run upgrade next; touch "$t/state/kill-in-check"; run rollback
+  [[ "$code" == 137 && -e "$work/record" ]] || bad 'a check that outlives a kill' 'the run was not killed'
+  run rollback; expect 'a check that outlives a kill' PASS july active next
+
+  reset july active july; touch "$t/state/kill-between-renames" "$t/state/no-exchange"; run upgrade next
+  [[ "$code" == 137 && ! -e "$program" ]] || bad 'a kill between two renames' 'the program directory is still there'
+  /usr/bin/mv "$t/fake/node" "$t/fake/node.away"
+  run rollback; expect 'recovery without a usable Node.js' 'PASS: The old build is back' july active
+  /usr/bin/mv "$t/fake/node.away" "$t/fake/node"
+
+  user_part
+  for command in upgrade rollback; do
+    reset july active july; touch "$t/state/kill-between-renames" "$t/state/no-exchange"; run upgrade next
+    if [[ $command == upgrade ]]; then as_user; else as_user --rollback; fi
+    says "upgrade.sh, $command after a power cut between two renames" 0 PASS
+    [[ -d "$program" && ! -e "$work/record" && "$(cat "$t/state/active")" == active ]] || bad 'upgrade.sh after a power cut' 'the service is not back'
+  done
+  whole 'upgrade.sh --rollback after a power cut' july active
+  reset july active july; as_user --check; says 'upgrade.sh --check' 0 'PASS: Ready to upgrade'; whole 'upgrade.sh --check' july active
+  as_user; says 'upgrade.sh' 0 'PASS: The new build is installed'
+  as_user; says 'upgrade.sh again' 0 'PASS: This build is already installed'
+  as_user --rollback; says 'upgrade.sh --rollback' 0 'PASS: The earlier build is back'; whole 'upgrade.sh --rollback' july active
+  touch "$t/state/bad-tests"; as_user; says 'upgrade.sh with failing tests' 1 'FAIL: A step failed before the upgrade began. Nothing was changed.'; whole 'upgrade.sh with failing tests' july active
+  rm "$t/state/bad-tests"; touch "$t/state/no-sudo"; as_user; says 'upgrade.sh without root access' 3 'ATTENTION: No result came back.'; whole 'upgrade.sh without root access' july active
+  rm "$t/state/no-sudo"; sed -i 's/"0.1.0"/"9.0.0"/' "$program/package.json"; as_user
+  says 'upgrade.sh to an older version' 1 'FAIL: A step failed before the upgrade began.'
+  [[ -z "$(find /tmp -maxdepth 2 -name payload -newer "$t/repo" 2>/dev/null)" ]] || bad 'upgrade.sh' 'a payload is left in the temporary directory'
+}
+
+# Kills one kind of run after each of its commands, then runs a second command and looks at the end state.
+kill_series() { # CASE FIRST SECOND EXCHANGE, where FIRST is upgrade or rollback and SECOND is same, back, or none
+  local n=0 total end
+  while :; do
+    n=$((n + 1))
+    if (((n - 1) % jobs != job)); then
+      [[ -z "${total:-}" ]] || ((n <= total)) || break
+      [[ -n "${total:-}" ]] || total=$(measure "$2" "$4")
+      continue
+    fi
+    prepare "$2" "$4"
+    export KILL_AT=$n COUNT_FILE=$t/count
+    if [[ "$2" == upgrade ]]; then run upgrade next; else run rollback; fi
+    unset KILL_AT COUNT_FILE
+    [[ "$code" == 137 ]] || break
+    committed=no; ! grep -q ' committed ' "$work/record" 2>/dev/null || committed=yes
+    [[ -e "$work/record" ]] || ! cmp -s "$program/build" "$t/builds/next/program/build" || [[ "$2" == rollback ]] || committed=yes
+    case "$3" in
+      same) if [[ "$2" == upgrade ]]; then run upgrade next; end=next; else rollback_again; fi ;;
+      back) if [[ "$2" == rollback ]]; then rollback_again; else run rollback; end=july; fi
+        [[ -e "$work/record" || "$last" != 'FAIL: There is no earlier build'* ]] || last=PASS ;;
+      none) run upgrade next 0000
+        if [[ "$2" == upgrade ]]; then end=july; [[ $committed == no ]] || end=next; else end="$(cat "$program/build")"; fi
+        [[ "$last" != 'FAIL: The new build changed'* ]] || last=PASS ;;
+    esac
+    [[ "$last" == PASS* ]] || { bad "$1 killed after command $n" 'the second run did not pass'; continue; }
+    whole "$1 killed after command $n" "$end" active
+  done
+  echo "done $1: killed after each of $((n - 1)) commands (part $((job + 1)) of $jobs)"
+}
+# Kills a run, then also kills the recovery after each of its commands. The third run has to put everything right.
+double_kills() { # FIRST EXCHANGE
+  local total n m=0 end
+  total=$(measure "$1" "$2")
+  for ((n = 1 + job * 7; n <= total; n += jobs * 7)); do
+    for ((m = 1; ; m++)); do
+      prepare "$1" "$2"
+      export COUNT_FILE=$t/count KILL_AT=$n
+      if [[ "$1" == upgrade ]]; then run upgrade next; else run rollback; fi
+      [[ "$code" == 137 && -e "$work/record" ]] || { unset COUNT_FILE KILL_AT; break; }
+      end=july; ! grep -q ' committed ' "$work/record" || end=next
+      [[ "$1" == upgrade ]] || { if [[ $end == july ]]; then end=next; else end=july; fi; }
+      KILL_AT=$m; run upgrade next 0000; unset COUNT_FILE KILL_AT
+      [[ "$code" == 137 ]] || break
+      run upgrade next 0000
+      whole "$1 killed after $n, recovery killed after $m" "$end" active
+      doubles=$((doubles + 1))
+    done
+  done
+}
+# Without a record, the killed rollback had not begun, or it was complete and only scrap was left. In the second case
+# the same command goes forward again.
+rollback_again() {
+  end=july
+  if [[ ! -e "$work/record" && "$(cat "$program/build")" == july ]]; then end=next; fi
+  run rollback
+}
+prepare() { # FIRST EXCHANGE
+  reset july active july
+  if [[ "$1" == rollback ]]; then run upgrade next; [[ "$last" == PASS* ]] || bad prepare 'the upgrade failed'; fi
+  [[ "$2" == yes ]] || touch "$t/state/no-exchange"
+}
+measure() { # FIRST EXCHANGE
+  prepare "$1" "$2"; export COUNT_FILE=$t/count
+  if [[ "$1" == upgrade ]]; then run upgrade next; else run rollback; fi
+  unset COUNT_FILE; cat "$t/count"
+}
+
+case "$2" in
+  cases) [[ -n "${ONLY_REVIEW:-}" ]] || cases; review_cases ;;
+  kills)
+    job=$3 jobs=$4
+    for first in ${FIRST:-upgrade rollback}; do
+      for second in ${SECOND:-same back none}; do
+        for exchange in ${EXCHANGE:-yes no}; do kill_series "$first, then $second, exchange $exchange" "$first" "$second" "$exchange"; done
+      done
+    done
+    [[ "${DOUBLES:-yes}" == yes ]] || EXCHANGE=none
+    doubles=0
+    for first in ${FIRST:-upgrade rollback}; do for exchange in ${EXCHANGE:-yes no}; do [[ "$exchange" == none ]] || double_kills "$first" "$exchange"; done; done
+    echo "done: killed the recovery too, in $doubles ways (part $((job + 1)) of $jobs)"
+    ;;
+esac
+if ((failures == 0)); then echo 'Upgrade tests passed.'; else echo "$failures upgrade tests failed."; exit 1; fi

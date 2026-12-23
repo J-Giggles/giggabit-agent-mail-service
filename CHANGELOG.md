@@ -20,10 +20,13 @@ notes.
   were not recognised before;
 - tell agents in the magic-link skill to stop when the capability is off, and to
   confirm which account is signed in;
-- read logins stored by builds older than 0.1.0, and keep their storage format
-  and audit hashes, so that such an installation can move back to its old build;
-- refuse to install over such a build until the upgrade supports it, or to create
-  a new master key when stored logins exist;
+- upgrade installations made from builds older than 0.1.0, and keep their storage
+  format and audit hashes;
+- make upgrades safe to interrupt: read every stored login with the new version
+  first, put the old version back if anything fails, and add
+  `upgrade.sh --check` and `upgrade.sh --rollback`. `install.sh` is now for new
+  hosts only;
+- refuse to create a new master key when a login vault exists;
 - let only one process at a time use the stored state, and add
   `admin check-state`;
 - delete a stored login that can no longer be read when it is revoked, and say

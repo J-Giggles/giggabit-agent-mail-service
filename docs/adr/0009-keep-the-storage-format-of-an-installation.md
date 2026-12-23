@@ -8,6 +8,17 @@ converted to the newer label. The older build can therefore always read the
 stored state again, so moving back only means changing the program files. The
 label has no effect on security, so a later conversion would gain nothing.
 
+There is one exception. `admin check-state --adopt-july` sets the older format
+and writes every login again under the older label. It exists for the upgrade of an
+installation that began with an older build, where the vault may be empty or hold
+logins of both kinds. It changes nothing when anything stored has a problem. On an
+installation that began with 0.1.0 or later it would change the audit hashes, so
+operators should not use it by hand.
+
+An older vault without any login cannot be told apart from a new one. If its
+program was uninstalled first, the next installation counts as new, and its audit
+hashes start again.
+
 Stored state is never put back from a copy when an installation moves back. An
 old copy could hold renewed tokens that a provider no longer accepts, and would
 have forgotten which messages were already sent.

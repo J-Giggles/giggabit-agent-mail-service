@@ -48,46 +48,42 @@ if node "$repo_root/scripts/version-policy.mjs" upgrade 0.2.0 0.1.0 >/dev/null 2
   exit 1
 fi
 
-installed="$(mktemp -d)"
-trap 'rm -rf -- "${installed:?}"' EXIT
-mkdir "$installed/dist" "$installed/state"
+sandbox="$(mktemp -d)"
+trap 'rm -rf -- "${sandbox:?}"' EXIT
+mkdir "$sandbox/state"
 check_installation() {
-  "$repo_root/scripts/check-installation.sh" "$installed" "$@" 2>&1
+  "$repo_root/scripts/check-installation.sh" "$sandbox/service" "$@" 2>&1
 }
-check_installation
-july='const label = "host-mail-vault";'
-public='const label = "giggabit-agent-mail-service-vault";'
-printf '%s\n' "$public" > "$installed/dist/vault.js"
-check_installation
-printf '%s\n' "$july" "$public" > "$installed/dist/vault.js"
-check_installation
-printf '%s\n' "$july" > "$installed/dist/vault.js"
-if message="$(check_installation)"; then
-  echo 'an installation from the July build unexpectedly passed' >&2
-  exit 1
-fi
-grep -q 'made from an older build' <<<"$message"
-grep -q 'Nothing was changed' <<<"$message"
-if ((EUID != 0)); then
-  chmod 000 "$installed/dist/vault.js"
-  if check_installation >/dev/null; then
-    echo 'an installation that cannot be read unexpectedly passed' >&2
+expect_refusal() {
+  local message
+  if message="$(check_installation "$sandbox/state" "$sandbox/credential")"; then
+    echo "an installation unexpectedly passed: $1" >&2
     exit 1
   fi
-fi
-rm -f "$installed/dist/vault.js"
-check_installation "$installed/state" "$installed/credential"
-touch "$installed/state/vault.sqlite"
-if message="$(check_installation "$installed/state" "$installed/credential")"; then
-  echo 'a vault without its master key unexpectedly passed' >&2
+  grep -q 'Nothing was changed' <<<"$message"
+  grep -q "$1" <<<"$message"
+}
+check_installation
+mkdir "$sandbox/service"
+expect_refusal 'scripts/upgrade.sh'
+rmdir "$sandbox/service"
+mkdir "$sandbox/.service-upgrade"
+check_installation
+touch "$sandbox/.service-upgrade/record"
+expect_refusal 'scripts/upgrade.sh'
+rm "$sandbox/.service-upgrade/record"
+touch "$sandbox/state/vault.sqlite"
+expect_refusal 'master key'
+touch "$sandbox/credential"
+check_installation "$sandbox/state" "$sandbox/credential"
+
+if "$repo_root/scripts/upgrade.sh" --unknown >/dev/null 2>&1 || "$repo_root/scripts/upgrade.sh" --check --rollback >/dev/null 2>&1; then
+  echo 'an unknown or doubled upgrade option unexpectedly passed' >&2
   exit 1
 fi
-grep -q 'master key' <<<"$message"
-touch "$installed/credential"
-check_installation "$installed/state" "$installed/credential"
 
 # Every way to install must check first, before it stops or replaces anything.
-for script in scripts/upgrade.sh scripts/install.sh gateway/scripts/install-system-service.sh; do
+for script in scripts/install.sh gateway/scripts/install-system-service.sh; do
   check_line="$(grep -n 'check-installation.sh' "$repo_root/$script" | head -n 1 | cut -d: -f1)"
   change_line="$(grep -nE 'bun install|exec "|pacman -S|systemctl stop|rm -rf' "$repo_root/$script" | head -n 1 | cut -d: -f1)"
   if [[ -z "$check_line" || -z "$change_line" ]] || ((check_line >= change_line)); then

@@ -1,18 +1,12 @@
 #!/bin/sh
 # usage: check-installation.sh INSTALL_DIR [STATE_DIR CREDENTIAL]
 #
-# Refuses to replace an installation that this version cannot upgrade safely. It changes nothing.
+# Refuses a new installation where one exists already. It changes nothing.
 set -eu
 
-vault="$1/dist/vault.js"
-if [ -e "$vault" ] && [ ! -r "$vault" ]; then
-  echo 'The installed program files cannot be read, so their build is unknown. Nothing was changed.' >&2
-  exit 1
-fi
-# The labels under which each build stores logins. Newer builds know both.
-if [ -e "$vault" ] && grep -q '\bhost-mail-vault\b' "$vault" && ! grep -q '\bgiggabit-agent-mail-service-vault\b' "$vault"; then
-  echo 'This installation was made from an older build that this version cannot upgrade yet.' >&2
-  echo 'Nothing was changed. See issue #30: https://github.com/J-Giggles/giggabit-agent-mail-service/issues/30' >&2
+work="${1%/*}/.${1##*/}-upgrade"
+if [ -e "$1" ] || [ -e "$work/record" ]; then
+  echo 'The service is installed already, or an upgrade was cut off. Use ./scripts/upgrade.sh. Nothing was changed.' >&2
   exit 1
 fi
 
