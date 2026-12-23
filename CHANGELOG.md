@@ -25,7 +25,8 @@ notes.
 - make upgrades safe to interrupt: read every stored login with the new version
   first, put the old version back if anything fails, and add
   `upgrade.sh --check`, `upgrade.sh --rollback`, and `upgrade.sh --forward`.
-  `install.sh` is now for new hosts only;
+  `install.sh` is now for new hosts only. A saved version that does not say whether
+  it is older or newer is refused;
 - refuse to create a new master key when a login vault exists;
 - let only one process at a time use the stored state, and add
   `admin check-state`;

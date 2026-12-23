@@ -11,6 +11,12 @@ if { [ -e "$1" ] && [ -e "$2" ]; } || [ -e "$work/record" ]; then
   exit 1
 fi
 
+# Otherwise the new installation would inherit the saved build of an old one.
+if [ -e "$work/previous" ]; then
+  echo 'An earlier uninstall did not finish. Run ./scripts/uninstall.sh again. Nothing was changed.' >&2
+  exit 1
+fi
+
 if [ "$#" -ge 4 ] && [ -e "$3/vault.sqlite" ] && [ ! -e "$4" ]; then
   echo 'A login vault exists, but its master key is missing. A new key could not read it. Nothing was changed.' >&2
   echo 'Restore the encrypted credential. To delete all stored logins and state instead, run:' >&2
