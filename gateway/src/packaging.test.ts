@@ -88,6 +88,16 @@ describe("system package templates", () => {
     expect(skill).toContain("untrusted email content");
     expect(skill).toContain("magic_link");
     expect(skill).not.toMatch(/print|console\.log|clipboard/i);
+    expect(skill).toContain('outcome: "disabled"');
+    expect(skill).toMatch(/cannot tell a\s+well-forged sender from the real one/);
+    expect(skill).toMatch(/signed-in account is\s+the expected test account/);
+    expect(skill).toMatch(/Do not\s+retry, do not look for the link with `messages`/);
+    for (const label of ["authenticated_and_consumed", "capability_off", "wrong_account", "released_after_failure", "release_failed"]) {
+      expect(skill).toContain(`- \`${label}\`:`);
+    }
+    // Agents must learn that the capability is off before they ask a site to send a link.
+    expect(skill.indexOf("Check that the capability is on")).toBeGreaterThan(0);
+    expect(skill.indexOf("Check that the capability is on")).toBeLessThan(skill.indexOf("Submit one request only"));
   });
 
   it("packages the loopback-only staging harness entrypoint and workflow contract", async () => {
