@@ -3,6 +3,8 @@ import { uptime } from "node:os";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { FolderCreateRefusal } from "./provider.js";
+
 const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{7,127}$/;
 const FOLDER_CREATES_PER_MINUTE = 10;
 const MINUTE_MS = 60_000;
@@ -200,13 +202,13 @@ export class MailCircuitBreaker {
   reserveFolderCreation(grantId: string): void {
     if (this.#stateStore) {
       if (!this.#stateStore.reserveFolderCreation(grantId)) {
-        throw new Error("folder creation rate limit reached");
+        throw new FolderCreateRefusal("rateLimited");
       }
       return;
     }
     const now = Math.floor(uptime() * 1000);
     const recent = (this.#folderCreateTimes.get(grantId) ?? []).filter((time) => time > now - MINUTE_MS);
-    if (recent.length >= FOLDER_CREATES_PER_MINUTE) throw new Error("folder creation rate limit reached");
+    if (recent.length >= FOLDER_CREATES_PER_MINUTE) throw new FolderCreateRefusal("rateLimited");
     this.#folderCreateTimes.set(grantId, [...recent, now]);
   }
 

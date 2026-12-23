@@ -4,13 +4,15 @@ import { HostMailGateway } from "./gateway.js";
 import type { GatewayAuditEvent } from "./gateway.js";
 import type { MailCircuitBreaker } from "./circuit-breaker.js";
 import type { AgentPrincipal } from "./identity.js";
-import { findFolder, type MailMessageDetail, type MailboxProvider } from "./provider.js";
+import { findFolder, FolderCreateRefusal, type MailMessageDetail, type MailboxProvider } from "./provider.js";
 
 const TEST_FOLDER = "Agent Gateway Test";
 
 export class VerificationTestFolderError extends Error {
-  constructor(specialUse?: "Drafts" | "Trash") {
-    super(specialUse
+  constructor(specialUse?: "Drafts" | "Trash" | FolderCreateRefusal) {
+    super(specialUse instanceof FolderCreateRefusal
+      ? `The folder "${TEST_FOLDER}" could not be created. ${specialUse.message}`
+      : specialUse
       ? `Set up a selectable ${specialUse} folder with its IMAP special-use role, then rerun admin verify.`
       : `Create or fix the folder "${TEST_FOLDER}" in this mailbox, then rerun admin verify. It must be selectable.`);
   }
@@ -181,10 +183,18 @@ export class ProviderVerificationHarness {
 
     if (!findFolder(folders, "drafts")) throw new VerificationTestFolderError("Drafts");
     if (!findFolder(folders, "trash")) throw new VerificationTestFolderError("Trash");
-    const testFolder = await gateway.callTool(principal, "folders", {
-      action: "create", grant_id: this.#provider.grant.grantId, folder: TEST_FOLDER,
-    });
-    return { testFolder: String(testFolder.folder), folderCreation: "verified" };
+    try {
+      const testFolder = await gateway.callTool(principal, "folders", {
+        action: "create", grant_id: this.#provider.grant.grantId, folder: TEST_FOLDER,
+      });
+      return { testFolder: String(testFolder.folder), folderCreation: "verified" };
+    } catch (error) {
+      if (!(error instanceof FolderCreateRefusal)) throw error;
+      // Everything else can still be verified in a folder that exists already.
+      const [folder, duplicate] = folders.filter(({ name }) => name === TEST_FOLDER);
+      if (error.reason !== "unsupportedNamespace" || !folder || duplicate) throw new VerificationTestFolderError(error);
+      return { testFolder: folder.path, folderCreation: "unsupported (unpinned namespace)" };
+    }
   }
 
   async #waitFor(folder: string, tag: string, minimum: number) {
