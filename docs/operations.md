@@ -79,6 +79,12 @@ Reading a message returns `sender` with the parsed `address`. A `warning` there
 means that the message is unusual and the address may not be the real sender.
 Confirm it before replying. `from` is only the displayed text, which can mislead.
 
+A reply to a mailing list, bulk mail, a bounce, or an automatic message is
+refused. The gateway recognises them by the `Auto-Submitted`, `Precedence`,
+`List-Id`, `X-Autoreply`, and `X-Autorespond` headers, an empty `Return-Path`, or a
+sender named `mailer-daemon` or `postmaster`. Mail without these signs is not
+recognised.
+
 ## Sends with an uncertain outcome
 
 A connection can fail after the mail server accepts a message but before the
