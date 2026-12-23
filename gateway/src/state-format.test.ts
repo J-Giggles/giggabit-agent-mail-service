@@ -252,6 +252,11 @@ describe("Built admin command", () => {
     ["a damaged audit log", "audit", async ({ directory }) => {
       await writeFile(join(directory, "audit.sqlite"), "not a database ".repeat(100));
     }],
+    ["a broken export policy", "operator_policy", async ({ directory }) => {
+      await writeFile(join(directory, "operator.json"), "{}");
+      await writeFile(join(directory, "attachment-export.json"), "{");
+      return ["--operator-config", join(directory, "operator.json")];
+    }],
     ["a broken operator policy", "operator_policy", async ({ directory }) => {
       await writeFile(join(directory, "operator.json"), "{");
       return ["--operator-config", join(directory, "operator.json")];

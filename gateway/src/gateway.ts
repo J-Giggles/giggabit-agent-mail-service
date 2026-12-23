@@ -9,15 +9,20 @@ import {
 
 import { MailCircuitBreaker, uncertainSend } from "./circuit-breaker.js";
 import type { AttachmentInspector } from "./attachment-inspector.js";
+import { AttachmentExportRefusal, checkExportableAttachment, type ExportableAttachment } from "./attachment-export.js";
 import type { AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
 import { SendOutcomeUnknownError } from "./provider.js";
 import type { MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
 import { recipientAddress, type SenderInfo } from "./recipients.js";
-import type { AttachmentQuarantine } from "./quarantine.js";
+import { QuarantineRefusal, type AttachmentContentScanner, type AttachmentQuarantine } from "./quarantine.js";
 
 const DEFAULT_SEARCH_LIMIT = 20;
 const MAX_SEARCH_LIMIT = 100;
+const MAX_CONCURRENT_EXPORTS = 2;
+const DEFAULT_ATTACHMENT_EXPORT_BYTES = 5 * 1024 * 1024;
+/** Hard export cap. Base64 grows this to about 14 MiB in an MCP response; the quarantine limit is 25 MiB. */
+export const MAX_ATTACHMENT_EXPORT_BYTES = 10 * 1024 * 1024;
 
 type ToolArguments = Record<string, unknown>;
 
@@ -41,6 +46,12 @@ export interface MagicLinkPolicy {
   rules: MagicLinkPolicyRule[];
 }
 
+/** Operator opt-in for raw attachment export. Without it, or for grants it omits, export is refused. */
+export interface AttachmentExportPolicy {
+  grantIds: string[];
+  maxBytes?: number;
+}
+
 export interface GatewayAuditEvent {
   occurredAt: string;
   runId: string;
@@ -58,6 +69,8 @@ export interface HostMailGatewayOptions {
   circuitBreaker?: MailCircuitBreaker;
   quarantine?: AttachmentQuarantine;
   attachmentInspector?: AttachmentInspector;
+  attachmentExportPolicy?: AttachmentExportPolicy;
+  exportScanner?: AttachmentContentScanner;
   magicLinkPolicy?: MagicLinkPolicy;
   now?: () => Date;
 }
@@ -205,11 +218,17 @@ export class HostMailGateway {
   readonly #auditAll: HostMailGatewayOptions["auditAll"];
   readonly #attachmentInspector: AttachmentInspector | undefined;
   readonly #circuitBreaker: MailCircuitBreaker;
+  readonly #exportGrants: Set<string>;
+  readonly #exportMaxBytes: number;
+  readonly #exportingRuns = new Set<string>();
+  readonly #exportScanner: AttachmentContentScanner | undefined;
   readonly #magicLinkClaims = new Map<string, MagicLinkClaim>();
   readonly #magicLinkPolicy = new Map<string, { expectedSenders: Set<string>; expectedHostnames: Set<string> }>();
   readonly #now: () => Date;
   readonly #providers: Map<string, MailboxProvider>;
   readonly #quarantine: AttachmentQuarantine | undefined;
+  /** How many mailbox grants the export policy names that do not exist, for example after a typing mistake. */
+  readonly unknownExportGrants: number;
 
   constructor(options: HostMailGatewayOptions) {
     this.#providers = new Map();
@@ -225,6 +244,18 @@ export class HostMailGateway {
     this.#circuitBreaker = options.circuitBreaker ?? new MailCircuitBreaker();
     this.#quarantine = options.quarantine;
     this.#now = options.now ?? (() => new Date());
+    const exportGrants = new Set(options.attachmentExportPolicy?.grantIds);
+    this.#exportGrants = new Set([...exportGrants].filter((grantId) => this.#providers.has(grantId)));
+    this.unknownExportGrants = exportGrants.size - this.#exportGrants.size;
+    this.#exportMaxBytes = options.attachmentExportPolicy?.maxBytes ?? DEFAULT_ATTACHMENT_EXPORT_BYTES;
+    this.#exportScanner = options.exportScanner;
+    if (
+      !Number.isSafeInteger(this.#exportMaxBytes) ||
+      this.#exportMaxBytes < 1 ||
+      this.#exportMaxBytes > MAX_ATTACHMENT_EXPORT_BYTES
+    ) {
+      throw new Error("attachment export policy is invalid");
+    }
     for (const rule of options.magicLinkPolicy?.rules ?? []) {
       const grantId = rule.grantId.trim();
       const expectedSenders = new Set(rule.expectedSenders.map((value) => value.trim().toLowerCase()).filter(Boolean));
@@ -241,6 +272,10 @@ export class HostMailGateway {
 
   get magicLinkEnabled(): boolean {
     return this.#magicLinkPolicy.size > 0;
+  }
+
+  get attachmentExportEnabled(): boolean {
+    return this.#exportGrants.size > 0;
   }
 
   async callTool(principal: AgentPrincipal, tool: string, input: ToolArguments): Promise<Record<string, unknown>> {
@@ -501,6 +536,7 @@ export class HostMailGateway {
         const messageRef = requiredString(input, "message_ref");
         const attachmentRef = requiredString(input, "attachment_ref");
         const { downloadAttachment } = provider;
+        const run = this.#quarantine.track(principal.runId, principal.expiresAt);
         const downloaded = await this.#auditUnreadable(principal, grantId, "attachments.download", attachmentRef, () =>
           downloadAttachment.call(provider, { folder, messageRef, attachmentRef }),
         );
@@ -508,11 +544,18 @@ export class HostMailGateway {
         try {
           attachment = await this.#quarantine.store({
             runId: principal.runId,
+            run,
+            grantId,
             attachmentRef,
             filename: downloaded.filename,
             contentType: downloaded.contentType,
             content: downloaded.content,
           });
+        } catch (error) {
+          if (error instanceof QuarantineRefusal) {
+            await this.#record(principal, grantId, `attachments.download.refused.${error.reason}`, attachmentRef);
+          }
+          throw error;
         } finally {
           downloaded.content.fill(0);
         }
@@ -544,6 +587,11 @@ export class HostMailGateway {
             ...(inspection.text === undefined ? {} : { text: inspection.text }),
           },
         };
+      }
+      if (input.action === "export") {
+        // Without a usable reference there is nothing to find, but the attempt is recorded.
+        const attachmentRef = typeof input.attachment_ref === "string" ? input.attachment_ref.trim() : "";
+        return this.#exportAttachment(principal, grantId, attachmentRef);
       }
       throw new Error("unsupported attachments action");
     }
@@ -715,6 +763,99 @@ export class HostMailGateway {
       if (error instanceof UnreadableMessageError) {
         await this.#record(principal, grantId, `${action}.refused.${error.reason}`, targetRef);
       }
+      throw error;
+    }
+  }
+
+  async #exportAttachment(
+    principal: AgentPrincipal,
+    grantId: string,
+    attachmentRef: string,
+  ): Promise<Record<string, unknown>> {
+    let approved;
+    try {
+      approved = await this.#approveExport(principal.runId, grantId, attachmentRef);
+    } catch (error) {
+      const reason = error instanceof AttachmentExportRefusal ? error.reason : "internal_error";
+      await this.#record(principal, grantId, `attachments.export.refused.${reason}`, attachmentRef);
+      throw error;
+    }
+    const { content, checked } = approved;
+    try {
+      await this.#record(principal, grantId, "attachments.export", attachmentRef);
+      return {
+        action: "export",
+        grant_id: grantId,
+        trust: "untrusted_email_content",
+        attachment: {
+          attachment_ref: attachmentRef,
+          content_type: checked.contentType,
+          size: content.length,
+          ...(checked.spreadsheetFormulaRisk === undefined
+            ? {}
+            : { spreadsheet_formula_risk: checked.spreadsheetFormulaRisk }),
+        },
+        content_base64: content.toString("base64"),
+      };
+    } finally {
+      content.fill(0);
+    }
+  }
+
+  async #approveExport(
+    runId: string,
+    grantId: string,
+    attachmentRef: string,
+  ): Promise<{ content: Buffer; checked: ExportableAttachment }> {
+    if (!this.#exportGrants.has(grantId)) throw new AttachmentExportRefusal("not_enabled");
+    // Each scan loads the whole signature database, so exports are limited to one per run and two overall.
+    if (this.#exportingRuns.has(runId) || this.#exportingRuns.size >= MAX_CONCURRENT_EXPORTS) {
+      throw new AttachmentExportRefusal("busy");
+    }
+    this.#exportingRuns.add(runId);
+    try {
+      return await this.#checkAndScan(runId, grantId, attachmentRef);
+    } finally {
+      this.#exportingRuns.delete(runId);
+    }
+  }
+
+  async #checkAndScan(
+    runId: string,
+    grantId: string,
+    attachmentRef: string,
+  ): Promise<{ content: Buffer; checked: ExportableAttachment }> {
+    const quarantine = this.#quarantine;
+    const resolve = () => {
+      try {
+        if (quarantine) return quarantine.resolveForGrant(runId, grantId, attachmentRef);
+      } catch {
+        // Every lookup failure gets the same refusal, so a caller cannot probe other runs or grants.
+      }
+      throw new AttachmentExportRefusal("unavailable");
+    };
+    const attachment = resolve();
+    const content = await quarantine?.read(attachment, this.#exportMaxBytes);
+    if (!content) throw new AttachmentExportRefusal("too_large");
+    try {
+      const checked = checkExportableAttachment({
+        filename: attachment.filename,
+        contentType: attachment.content_type,
+        content,
+      });
+      let clean;
+      try {
+        clean = (await this.#exportScanner?.scanContent(content))?.clean;
+      } catch (error) {
+        throw new AttachmentExportRefusal(error instanceof QuarantineRefusal ? "busy" : "scan_failed");
+      }
+      if (clean === undefined) throw new AttachmentExportRefusal("scan_failed");
+      if (!clean) throw new AttachmentExportRefusal("infected");
+      // The run may have ended or the attachment expired while the scanner was working.
+      if (resolve() !== attachment) throw new AttachmentExportRefusal("unavailable");
+      return { content, checked };
+    } catch (error) {
+      content.fill(0);
       throw error;
     }
   }

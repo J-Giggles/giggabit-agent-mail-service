@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -49,6 +49,53 @@ describe("Operator Configuration file seam", () => {
     await expect(readOperatorConfig(path)).rejects.toThrow("operator configuration is invalid");
 
     await writeFile(path, JSON.stringify({ password: "not-allowed" }));
+    await expect(readOperatorConfig(path)).rejects.toThrow("operator configuration is invalid");
+  });
+
+  it("enables attachment export only for named grants and a bounded size", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "operator-config-export-"));
+    const path = join(directory, "operator.json");
+    const exportPath = join(directory, "attachment-export.json");
+    const read = async (value: unknown) => {
+      await writeFile(exportPath, typeof value === "string" ? value : JSON.stringify(value));
+      return readOperatorConfig(path);
+    };
+    await writeFile(path, "{}");
+
+    // Without its own file, export is off.
+    await expect(readOperatorConfig(path)).resolves.toEqual({});
+    await expect(read({ enabled: false })).resolves.toEqual({});
+    await expect(read({ enabled: true, grant_ids: ["test-grant"] })).resolves.toEqual({
+      attachmentExportPolicy: { grantIds: ["test-grant"] },
+    });
+    await expect(read({ enabled: true, grant_ids: ["test-grant"], max_bytes: 1024 })).resolves.toEqual({
+      attachmentExportPolicy: { grantIds: ["test-grant"], maxBytes: 1024 },
+    });
+    for (const invalid of [
+      "",
+      "{",
+      true,
+      {},
+      { enabled: true },
+      { enabled: "true", grant_ids: ["test-grant"] },
+      { enabled: true, grant_ids: [] },
+      { enabled: true, grant_ids: ["test-grant"], max_bytes: 0 },
+      { enabled: true, grant_ids: ["test-grant"], max_bytes: 10 * 1024 * 1024 + 1 },
+      { enabled: true, grant_ids: ["test-grant"], types: ["exe"] },
+    ]) {
+      await expect(read(invalid)).rejects.toThrow("operator configuration is invalid");
+    }
+    // A file that cannot be read is a mistake, not the same as no file.
+    await rm(exportPath);
+    await mkdir(exportPath);
+    await expect(readOperatorConfig(path)).rejects.toThrow("operator configuration is invalid");
+  });
+
+  it("keeps the export policy out of the file that older versions read", async () => {
+    // An older version refuses settings that it does not know, and could not start after a rollback.
+    const directory = await mkdtemp(join(tmpdir(), "operator-config-shared-"));
+    const path = join(directory, "operator.json");
+    await writeFile(path, JSON.stringify({ attachment_export: { enabled: false } }));
     await expect(readOperatorConfig(path)).rejects.toThrow("operator configuration is invalid");
   });
 });

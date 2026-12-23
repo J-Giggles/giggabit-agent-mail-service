@@ -17,6 +17,8 @@ explicitly connected mailboxes without receiving provider credentials.
 - encrypted provider credentials and metadata-only local audit records;
 - restart-safe idempotency, reply locks, rate limits, and outbound freezes;
 - private attachment quarantine, ClamAV scanning, and sandboxed text preview;
+- [attachment export](docs/attachment-export.md) for PNG, JPEG, and CSV, disabled by
+  default;
 - a client-neutral MCP launcher plus an optional Codex plugin; and
 - an advanced Magic-Link Capability that is disabled by default.
 

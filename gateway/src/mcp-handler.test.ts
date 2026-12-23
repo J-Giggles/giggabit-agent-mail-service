@@ -1,4 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -7,6 +10,7 @@ import { AgentIdentityAuthority, signAgentRequest } from "./identity.js";
 import { GatewayMcpHandler } from "./mcp-handler.js";
 import { packageVersion } from "./package-version.js";
 import type { MailboxProvider } from "./provider.js";
+import { AttachmentQuarantine } from "./quarantine.js";
 
 describe("Gateway Streamable HTTP MCP seam", () => {
   it("rejects an invalid proof and accepts MCP initialization from the bound tailnet node", async () => {
@@ -155,5 +159,101 @@ describe("Gateway Streamable HTTP MCP seam", () => {
       "enabled-0002",
     );
     expect(enabled.match(/"name":"magic_link"/g)).toHaveLength(1);
+  });
+
+  it("returns exported bytes once as a binary resource, and nothing when export is off", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mcp-attachment-export-"));
+    const now = new Date("2026-07-11T10:00:00.000Z");
+    const content = "name,value\nsynthetic,1\n";
+    const blob = Buffer.from(content).toString("base64");
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
+      listFolders: async () => [],
+      search: async () => [],
+      read: async () => {
+        throw new Error("not used");
+      },
+      downloadAttachment: async () => ({
+        filename: "table.csv",
+        contentType: "text/csv",
+        content: Buffer.from(content),
+      }),
+    };
+    const session = (enabled: boolean) => {
+      const authority = new AgentIdentityAuthority({ signingKey: Buffer.alloc(32, 5), now: () => now });
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+      const runId = `run-export-${enabled}`;
+      const token = authority.issue({ runId, nodeId: "node-production-host", publicKey, lifetimeMs: 60_000 });
+      const handler = new GatewayMcpHandler({
+        authority,
+        gateway: new HostMailGateway({
+          providers: [provider],
+          audit: () => undefined,
+          quarantine: new AttachmentQuarantine({ now: () => now, root, scanner: { scan: async () => ({ clean: true }) } }),
+          exportScanner: { scanContent: async () => ({ clean: true }) },
+          ...(enabled ? { attachmentExportPolicy: { grantIds: ["mailbox-1"] } } : {}),
+        }),
+        tailnet: { identify: async () => ({ nodeId: "node-production-host" }) },
+      });
+      let id = 0;
+      return async (method: string, params: unknown) => {
+        id += 1;
+        const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+        const proof = {
+          method: "POST",
+          path: "/mcp",
+          body,
+          timestamp: now.toISOString(),
+          nonce: `nonce-export-${enabled}-00000${id}`,
+        };
+        const response = await handler.handle(
+          new Request("https://mail-host.tailnet.invalid/mcp", {
+            method: "POST",
+            headers: {
+              authorization: `Agent ${token}`,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              "x-agent-timestamp": proof.timestamp,
+              "x-agent-nonce": proof.nonce,
+              "x-agent-proof": signAgentRequest(privateKey, proof),
+            },
+            body,
+          }),
+          "100.64.0.10",
+        );
+        return response.text();
+      };
+    };
+    const call = (action: string) => ({
+      name: "attachments",
+      arguments: { action, grant_id: "mailbox-1", message_ref: "message-1", attachment_ref: "attachment-1" },
+    });
+    try {
+      const enabled = session(true);
+      expect(await enabled("tools/list", {})).toContain("export returns");
+      await enabled("tools/call", call("download"));
+      const exported = await enabled("tools/call", call("export"));
+      expect(exported.split(blob)).toHaveLength(2);
+      expect(JSON.parse(exported)).toMatchObject({
+        result: {
+          content: [
+            { type: "text" },
+            { type: "resource", resource: { uri: "attachment-export:attachment-1", mimeType: "text/csv", blob } },
+          ],
+          structuredContent: { action: "export", trust: "untrusted_email_content" },
+        },
+      });
+
+      const disabled = session(false);
+      expect(await disabled("tools/list", {})).not.toContain("export returns");
+      await disabled("tools/call", call("download"));
+      const refused = await disabled("tools/call", call("export"));
+      expect(refused).not.toContain(blob);
+      expect(JSON.parse(refused)).toMatchObject({
+        result: { isError: true, content: [{ type: "text", text: "Mail gateway operation failed." }] },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

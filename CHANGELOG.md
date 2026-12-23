@@ -38,6 +38,12 @@ notes.
 - tell agents when they reach the folder creation limit, and say in `admin verify`
   why the test folder could not be created. For a server that does not match the
   pinned namespace, it uses an existing test folder and checks everything else;
+- add operator-controlled export of PNG, JPEG, and CSV attachments,
+  off by default and gated by content checks, ClamAV, a size cap, and audit;
+- accept full-length IMAP attachment references in quarantine, which previously
+  refused references over 128 characters, so that downloads and previews from
+  ordinary mailboxes work;
+- run at most two malware scans at once, and limit what quarantine keeps;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - make verification fail closed when required tools are missing;

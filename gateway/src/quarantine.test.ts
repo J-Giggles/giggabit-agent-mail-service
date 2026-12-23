@@ -102,4 +102,152 @@ describe("Attachment quarantine seam", () => {
     ).rejects.toThrow("scanner unavailable");
     await expect(readdir(join(root, "run-failed-scan"))).resolves.toEqual([]);
   });
+
+  it("accepts provider-length references and filenames without using them in the host path", async () => {
+    const root = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-quarantine-"));
+    temporaryDirectories.push(root);
+    const quarantine = new AttachmentQuarantine({ root, scanner: { scan: async () => ({ clean: true }) } });
+    const messageRef = `m1.${Buffer.from(
+      JSON.stringify({ version: 1, folder: "INBOX", uidValidity: "1700000000", uid: 4242 }),
+    ).toString("base64url")}`;
+    const attachmentRef = `a1.${Buffer.from(JSON.stringify({ version: 1, messageRef, index: 0 })).toString("base64url")}`;
+    const filename = `${"long-name-".repeat(25)}.pdf`;
+
+    const result = await quarantine.store({
+      runId: "run-1",
+      attachmentRef,
+      filename,
+      contentType: "application/pdf",
+      content: Buffer.from("synthetic"),
+    });
+
+    expect(result).toMatchObject({ attachment_ref: attachmentRef, filename });
+    expect(result.path).not.toContain("long-name");
+    expect(quarantine.resolve("run-1", attachmentRef)).toBe(result);
+  });
+
+  it("limits what one run and all runs together can keep", async () => {
+    const root = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-quarantine-"));
+    temporaryDirectories.push(root);
+    let finish = () => {};
+    let blocked: Promise<void> | undefined;
+    const quarantine = new AttachmentQuarantine({
+      root, maxRunBytes: 100, maxTotalBytes: 150, scanner: { scan: async () => { await blocked; return { clean: true }; } },
+    });
+    const store = (runId: string, attachmentRef: string, size: number) =>
+      quarantine.store({ runId, attachmentRef, filename: "a", contentType: "text/plain", content: Buffer.alloc(size) });
+    await store("run-1", "a", 60);
+    await expect(store("run-1", "b", 60)).rejects.toThrow("quarantine is full");
+    // The same attachment again replaces the first copy.
+    await store("run-1", "b", 40);
+    await expect(store("run-2", "a", 60)).rejects.toThrow("quarantine is full");
+    await quarantine.cleanupRun("run-1");
+    // What is still being scanned counts too.
+    blocked = new Promise((resolve) => { finish = resolve; });
+    const pending = store("run-2", "a", 90);
+    await expect(store("run-3", "a", 90)).rejects.toThrow("quarantine is full");
+    finish();
+    await pending;
+    expect((await readdir(root)).sort()).toEqual(["run-2"]);
+  });
+
+  it("gives back the space of a refused attachment", async () => {
+    const root = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-quarantine-"));
+    temporaryDirectories.push(root);
+    const quarantine = new AttachmentQuarantine({ root, maxRunBytes: 100, scanner: { scan: async () => ({ clean: false }) } });
+    for (let count = 0; count < 3; count += 1) {
+      await expect(quarantine.store({
+        runId: "run-1", attachmentRef: "a", filename: "a", contentType: "text/plain", content: Buffer.alloc(90),
+      })).rejects.toThrow("failed malware scanning");
+    }
+  });
+
+  describe("runs that end", () => {
+    const file = (runId: string, attachmentRef: string, size = 10) =>
+      ({ runId, attachmentRef, filename: "a", contentType: "text/plain", content: Buffer.alloc(size) });
+    const setup = async (options: { scan?: () => Promise<{ clean: boolean }>; now?: () => Date } = {}) => {
+      const root = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-quarantine-"));
+      temporaryDirectories.push(root);
+      const quarantine = new AttachmentQuarantine({
+        root, maxRunBytes: 100, maxTotalBytes: 100, scanner: { scan: options.scan ?? (async () => ({ clean: true })) },
+        ...(options.now ? { now: options.now } : {}),
+      });
+      return { quarantine, root };
+    };
+
+    it("frees the space of a run whose identity has ended, although nobody said goodbye", async () => {
+      let now = new Date("2026-07-11T10:00:00.000Z");
+      const { quarantine, root } = await setup({ now: () => now });
+      const run = quarantine.track("run-1", "2026-07-11T18:00:00.000Z");
+      const stored = await quarantine.store({ ...file("run-1", "a", 90), run });
+      expect(stored.expires_at).toBe("2026-07-11T18:00:00.000Z");
+      await expect(quarantine.store(file("run-2", "a", 90))).rejects.toMatchObject({ reason: "quarantine_full" });
+      now = new Date("2026-07-11T18:00:00.000Z");
+      await quarantine.store(file("run-2", "a", 90));
+      expect(await readdir(root)).toEqual(["run-2"]);
+      expect(() => quarantine.resolve("run-1", "a")).toThrow("not found");
+    });
+
+    it("keeps nothing that arrives after the run has ended", async () => {
+      const { quarantine, root } = await setup();
+      // The download from the mail server began before the end and finished after it.
+      const run = quarantine.track("run-1", "2100-01-01T00:00:00.000Z");
+      await quarantine.cleanupRun("run-1");
+      await expect(quarantine.store({ ...file("run-1", "a", 90), run })).rejects.toThrow("run has ended");
+      await quarantine.store(file("run-2", "a", 90));
+      expect(await readdir(root)).toEqual(["run-2"]);
+    });
+
+    it("leaves nothing behind when a run ends at any moment of a download", async () => {
+      const { quarantine, root } = await setup({
+        scan: async () => { await new Promise((resolve) => setTimeout(resolve, Math.random() * 2)); return { clean: true }; },
+      });
+      for (let count = 0; count < 150; count += 1) {
+        const runId = `run-${count}`;
+        const pending = quarantine.store({ ...file(runId, "a", 90), run: quarantine.track(runId, "2100-01-01T00:00:00.000Z") }).catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, Math.random() * 3));
+        await quarantine.cleanupRun(runId);
+        await pending;
+      }
+      expect(await readdir(root)).toEqual([]);
+      await quarantine.store(file("last", "a", 100));
+    }, 20_000);
+
+    it("does not touch a renewed run with the same name when the old one ends", async () => {
+      let now = new Date("2026-07-11T10:00:00.000Z");
+      const { quarantine } = await setup({ now: () => now });
+      for (let count = 0; count < 100; count += 1) {
+        now = new Date(now.getTime() + 3_600_000);
+        const soon = new Date(now.getTime() + 1_000).toISOString();
+        await quarantine.store({ ...file("run-1", "old", 60), run: quarantine.track("run-1", soon) });
+        now = new Date(now.getTime() + 2_000);
+        // Two downloads of other runs need space at once, and the renewed run begins in between.
+        const others = [1, 2].map((index) => quarantine.store(file(`other-${index}`, "a", 45)).catch(() => undefined));
+        await new Promise((resolve) => setImmediate(resolve));
+        const renewed = quarantine.track("run-1", "2100-01-01T00:00:00.000Z");
+        await expect(quarantine.store({ ...file("run-1", "new", 5), run: renewed })).resolves.toBeDefined();
+        await Promise.all(others);
+        expect(renewed.ended).toBe(false);
+        for (const runId of ["run-1", "other-1", "other-2"]) await quarantine.cleanupRun(runId);
+      }
+    }, 20_000);
+
+    it("keeps one copy when the same attachment is downloaded twice at once", async () => {
+      const { quarantine, root } = await setup();
+      for (let count = 0; count < 20; count += 1) await Promise.all([1, 2].map(() => quarantine.store(file("run-1", "a", 20))));
+      expect(await readdir(join(root, "run-1"))).toHaveLength(1);
+      await quarantine.store(file("run-1", "b", 80));
+    });
+
+    it("scans at most four files of one run at once", async () => {
+      let finish = () => {};
+      const blocked = new Promise<{ clean: boolean }>((resolve) => { finish = () => resolve({ clean: true }); });
+      const { quarantine } = await setup({ scan: () => blocked });
+      const pending = [1, 2, 3, 4].map((index) => quarantine.store(file("run-1", `a${index}`)));
+      await expect(quarantine.store(file("run-1", "a5"))).rejects.toMatchObject({ reason: "busy" });
+      const other = quarantine.store(file("run-2", "a"));
+      finish();
+      await Promise.all([...pending, other]);
+    });
+  });
 });

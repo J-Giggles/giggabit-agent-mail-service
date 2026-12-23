@@ -1,0 +1,488 @@
+import { mkdtemp, rename, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { crc32, deflateSync } from "node:zlib";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  HostMailGateway,
+  MAX_ATTACHMENT_EXPORT_BYTES,
+  type AttachmentExportPolicy,
+  type GatewayAuditEvent,
+} from "./gateway.js";
+import type { MailboxProvider } from "./provider.js";
+import { AttachmentQuarantine, QuarantineRefusal, ScannerBusyError, type AttachmentContentScanner } from "./quarantine.js";
+
+interface Fixture {
+  filename: string;
+  contentType: string;
+  content: Buffer;
+}
+
+// An empty ZIP archive: only the end record that ZIP readers search for.
+const emptyZip = Buffer.concat([Buffer.from("PK\x05\x06", "latin1"), Buffer.alloc(18)]);
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const body = Buffer.concat([Buffer.from(type), data]);
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32BE(crc32(body));
+  return Buffer.concat([length, body, checksum]);
+}
+
+const png = Buffer.concat([
+  Buffer.from("89504e470d0a1a0a", "hex"),
+  pngChunk("IHDR", Buffer.from("00000001000000010800000000", "hex")),
+  pngChunk("IDAT", deflateSync(Buffer.from([0, 0]))),
+  pngChunk("IEND", Buffer.alloc(0)),
+]);
+const pngOf = (...chunks: Buffer[]) => Buffer.concat([png.subarray(0, 8), ...chunks]);
+const pngHeader = (width: number, height: number, tail = "0800000000") => {
+  const size = Buffer.alloc(8);
+  size.writeUInt32BE(width);
+  size.writeUInt32BE(height, 4);
+  return pngChunk("IHDR", Buffer.concat([size, Buffer.from(tail, "hex")]));
+};
+const PIXELS = pngChunk("IDAT", deflateSync(Buffer.from([0, 0])));
+const END = pngChunk("IEND", Buffer.alloc(0));
+const pngWith = (type: string, data: string) => pngOf(pngHeader(1, 1), pngChunk(type, Buffer.from(data, "latin1")), PIXELS, END);
+
+const segment = (marker: number, data: Buffer | string) => {
+  const body = Buffer.from(data as string, "latin1");
+  const head = Buffer.from([0xff, marker, 0, 0]);
+  head.writeUInt16BE(body.length + 2, 2);
+  return Buffer.concat([head, body]);
+};
+const frame = (width: number, height: number, marker = 0xc0) => {
+  const data = Buffer.from("080000000001011100", "hex");
+  data.writeUInt16BE(height, 1);
+  data.writeUInt16BE(width, 3);
+  return segment(marker, data);
+};
+const SCAN = Buffer.concat([segment(0xda, Buffer.from("0101003f00", "hex")), Buffer.from("12ff0034", "hex")]);
+const jpegOf = (...parts: Buffer[]) => Buffer.concat([Buffer.from("ffd8", "hex"), ...parts, Buffer.from("ffd9", "hex")]);
+const jpeg = jpegOf(segment(0xe0, "JF"), frame(1, 1), SCAN);
+
+const asPng = (content: Buffer): Fixture => ({ filename: "a.png", contentType: "image/png", content });
+const asJpeg = (content: Buffer): Fixture => ({ filename: "a.jpg", contentType: "image/jpeg", content });
+const asCsv = (content: Buffer | string): Fixture => ({
+  filename: "table.csv",
+  contentType: "text/csv",
+  content: Buffer.from(content),
+});
+
+const sample = asCsv("name,value\nsynthetic,1\n");
+
+const roots: string[] = [];
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+interface SetupOptions {
+  policy?: AttachmentExportPolicy | null;
+  scanner?: AttachmentContentScanner | null;
+  audit?: (event: GatewayAuditEvent) => void;
+  now?: () => Date;
+}
+
+const principal = (runId = "run-1") => ({
+  tokenId: "token-1",
+  runId,
+  nodeId: "node-1",
+  expiresAt: "2100-01-01T00:00:00.000Z",
+});
+
+async function setup(fixture: Fixture, options: SetupOptions = {}) {
+  const root = await mkdtemp(join(tmpdir(), "attachment-export-"));
+  roots.push(root);
+  const events: GatewayAuditEvent[] = [];
+  const duringDownload = { run: async () => {} };
+  const scanContent = vi.fn<AttachmentContentScanner["scanContent"]>(async () => ({ clean: true }));
+  const provider = (grantId: string): MailboxProvider => ({
+    grant: { grantId, label: "Synthetic", provider: "fake" },
+    listFolders: async () => [],
+    search: async () => [],
+    read: async () => {
+      throw new Error("not used");
+    },
+    downloadAttachment: async () => {
+      await duringDownload.run();
+      return { ...fixture, content: Buffer.from(fixture.content) };
+    },
+  });
+  const policy = options.policy === undefined ? { grantIds: ["mailbox-1"] } : options.policy;
+  const scanner = options.scanner === undefined ? { scanContent } : options.scanner;
+  const quarantine = new AttachmentQuarantine({
+    root,
+    scanner: { scan: async () => ({ clean: true }) },
+    ...(options.now ? { now: options.now } : {}),
+  });
+  const gateway = new HostMailGateway({
+    providers: [provider("mailbox-1"), provider("mailbox-2")],
+    audit: (event) => {
+      options.audit?.(event);
+      events.push(event);
+    },
+    quarantine,
+    ...(scanner ? { exportScanner: scanner } : {}),
+    ...(policy ? { attachmentExportPolicy: policy } : {}),
+  });
+  const call = (action: string, grantId = "mailbox-1", runId = "run-1") =>
+    gateway.callTool(principal(runId), "attachments", {
+      action,
+      grant_id: grantId,
+      message_ref: "message-1",
+      attachment_ref: "attachment-1",
+    });
+  await call("download");
+  events.length = 0;
+  return { call, duringDownload, events, gateway, quarantine, scanContent };
+}
+
+async function expectRefused(fixture: Fixture, reason: string, options?: SetupOptions): Promise<void> {
+  const { call, events } = await setup(fixture, options);
+  await expect(call("export")).rejects.toThrow("attachment export was refused");
+  expect(events).toEqual([
+    expect.objectContaining({
+      action: `attachments.export.refused.${reason}`,
+      grantId: "mailbox-1",
+      runId: "run-1",
+      targetRef: "attachment-1",
+    }),
+  ]);
+}
+
+describe("Attachment export policy", () => {
+  it("is off without operator policy and for grants outside it", async () => {
+    await expectRefused(sample, "not_enabled", { policy: null });
+    await expectRefused(sample, "not_enabled", { policy: { grantIds: ["mailbox-2"] } });
+  });
+
+  it("cannot be bypassed by naming an enabled grant for another grant's attachment", async () => {
+    const { call, events } = await setup(sample, { policy: { grantIds: ["mailbox-2"] } });
+    await expect(call("export", "mailbox-2")).rejects.toThrow("attachment export was refused");
+    expect(events[0]?.action).toBe("attachments.export.refused.unavailable");
+  });
+
+  it("rejects an export cap outside the hard limit", async () => {
+    for (const maxBytes of [0, 1.5, 10 * 1024 * 1024 + 1]) {
+      await expect(setup(sample, { policy: { grantIds: ["mailbox-1"], maxBytes } })).rejects.toThrow(
+        "attachment export policy is invalid",
+      );
+    }
+  });
+});
+
+describe("Attachment export gates", () => {
+  it.each<[string, Fixture, string]>([
+    ["png", { filename: "a.PNG", contentType: "image/png", content: png }, "image/png"],
+    ["jpeg", { filename: "a.jpg", contentType: "image/jpeg; name=a.jpg", content: jpeg }, "image/jpeg"],
+    ["csv", asCsv('name,note\r\n"Doe, J","said ""hi""\nagain"\r\n'), "text/csv"],
+  ])("exports the exact scanned bytes of a %s", async (_name, fixture, contentType) => {
+    const { call, events, scanContent } = await setup(fixture);
+    let scanned: Buffer | undefined;
+    scanContent.mockImplementation(async (content) => {
+      scanned = Buffer.from(content);
+      return { clean: true };
+    });
+    const result = await call("export");
+    expect(result).toMatchObject({
+      action: "export",
+      grant_id: "mailbox-1",
+      trust: "untrusted_email_content",
+      attachment: { attachment_ref: "attachment-1", content_type: contentType, size: fixture.content.length },
+    });
+    const exported = Buffer.from(result.content_base64 as string, "base64");
+    expect(exported.equals(fixture.content)).toBe(true);
+    expect(scanned?.equals(exported)).toBe(true);
+    expect(events).toEqual([expect.objectContaining({ action: "attachments.export", targetRef: "attachment-1" })]);
+    expect(JSON.stringify(events)).not.toContain(fixture.filename);
+  });
+
+  it("enforces the operator size cap at its exact boundary", async () => {
+    const fixture = sample;
+    const size = fixture.content.length;
+    const allowed = await setup(fixture, { policy: { grantIds: ["mailbox-1"], maxBytes: size } });
+    await expect(allowed.call("export")).resolves.toMatchObject({ action: "export" });
+    await expectRefused(fixture, "too_large", { policy: { grantIds: ["mailbox-1"], maxBytes: size - 1 } });
+  });
+
+  it("refuses infected content, scanner failure, and a missing scanner", async () => {
+    await expectRefused(sample, "infected", { scanner: { scanContent: async () => ({ clean: false }) } });
+    await expectRefused(sample, "scan_failed", {
+      scanner: { scanContent: async () => Promise.reject(new Error("timeout")) },
+    });
+    await expectRefused(sample, "scan_failed", { scanner: null });
+  });
+
+  it("says busy when too many scans are waiting, and records refused downloads", async () => {
+    await expectRefused(sample, "busy", { scanner: { scanContent: async () => Promise.reject(new ScannerBusyError()) } });
+    const { call, events, quarantine } = await setup(sample);
+    for (const [error, reason] of [[new ScannerBusyError(), "busy"], [new QuarantineRefusal("quarantine_full"), "quarantine_full"]] as const) {
+      events.length = 0;
+      vi.spyOn(quarantine, "store").mockRejectedValueOnce(error);
+      await expect(call("download")).rejects.toThrow();
+      expect(events.map((event) => event.action)).toEqual([`attachments.download.refused.${reason}`]);
+    }
+  });
+
+  it("allows one export at a time per run and two overall", async () => {
+    const { call, events, scanContent } = await setup(sample);
+    await call("download", "mailbox-1", "run-2");
+    await call("download", "mailbox-1", "run-3");
+    events.length = 0;
+    let finish = () => {};
+    const blocked = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    scanContent.mockImplementation(async () => {
+      await blocked;
+      return { clean: true };
+    });
+    const first = call("export");
+    await expect(call("export")).rejects.toThrow("attachment export was refused");
+    const second = call("export", "mailbox-1", "run-2");
+    await expect(call("export", "mailbox-1", "run-3")).rejects.toThrow("attachment export was refused");
+    expect(events.map((event) => [event.runId, event.action])).toEqual([
+      ["run-1", "attachments.export.refused.busy"],
+      ["run-3", "attachments.export.refused.busy"],
+    ]);
+    finish();
+    await Promise.all([first, second]);
+    await expect(call("export", "mailbox-1", "run-3")).resolves.toMatchObject({ action: "export" });
+  });
+
+  it("returns nothing when the allowed export cannot be audited", async () => {
+    let failing = false;
+    const { call } = await setup(sample, {
+      audit: () => {
+        if (failing) throw new Error("audit unavailable");
+      },
+    });
+    failing = true;
+    await expect(call("export")).rejects.toThrow("audit unavailable");
+  });
+
+  it("refuses a quarantined file that was replaced by a link", async () => {
+    const { call, events, quarantine } = await setup(sample);
+    const { path } = quarantine.resolve("run-1", "attachment-1");
+    await rename(path, `${path}.moved`);
+    await symlink(`${path}.moved`, path);
+    await expect(call("export")).rejects.toThrow();
+    expect(events[0]?.action).toBe("attachments.export.refused.internal_error");
+  });
+
+  it("keeps an attachment only as long as the identity of its run", async () => {
+    const { gateway, duringDownload, quarantine } = await setup(sample);
+    const download = (runId: string, expiresAt: string) =>
+      gateway.callTool({ ...principal(runId), expiresAt }, "attachments", {
+        action: "download", grant_id: "mailbox-1", message_ref: "message-1", attachment_ref: "attachment-1",
+      });
+    const soon = new Date(Date.now() + 60_000).toISOString();
+    await expect(download("run-2", soon)).resolves.toMatchObject({ attachment: { expires_at: soon } });
+    // The run ends while the mail server is still sending the file.
+    duringDownload.run = () => quarantine.cleanupRun("run-3");
+    await expect(download("run-3", soon)).rejects.toThrow("the run has ended");
+  });
+
+  it("records an export that names no attachment", async () => {
+    const { events, gateway } = await setup(sample);
+    await expect(gateway.callTool(principal(), "attachments", { action: "export", grant_id: "mailbox-1" })).rejects.toThrow();
+    expect(events.map((event) => event.action)).toEqual(["attachments.export.refused.unavailable"]);
+  });
+
+  it("does not offer export when no listed mailbox exists", async () => {
+    const known = await setup(sample);
+    expect([known.gateway.attachmentExportEnabled, known.gateway.unknownExportGrants]).toEqual([true, 0]);
+    const unknown = await setup(sample, { policy: { grantIds: ["mailbox-l"] } });
+    expect([unknown.gateway.attachmentExportEnabled, unknown.gateway.unknownExportGrants]).toEqual([false, 1]);
+  });
+
+  it("refuses another run, an ended run, and an expired attachment", async () => {
+    const other = await setup(sample);
+    await expect(other.call("export", "mailbox-1", "run-2")).rejects.toThrow("attachment export was refused");
+    expect(other.events[0]).toMatchObject({ action: "attachments.export.refused.unavailable", runId: "run-2" });
+
+    const ended = await setup(sample);
+    ended.scanContent.mockImplementation(async () => {
+      await ended.quarantine.cleanupRun("run-1");
+      return { clean: true };
+    });
+    await expect(ended.call("export")).rejects.toThrow("attachment export was refused");
+    expect(ended.events[0]?.action).toBe("attachments.export.refused.unavailable");
+
+    let now = new Date("2026-07-11T10:00:00.000Z");
+    const expired = await setup(sample, { now: () => now });
+    now = new Date("2026-07-12T10:00:00.000Z");
+    await expect(expired.call("export")).rejects.toThrow("attachment export was refused");
+  });
+});
+
+describe("Attachment export type checks", () => {
+  it.each<[string, Fixture, string]>([
+    ["executable", { filename: "a.exe", contentType: "application/x-msdownload", content: Buffer.from("MZ") }, "type_not_allowed"],
+    ["script", { filename: "a.sh", contentType: "text/x-shellscript", content: Buffer.from("#!/bin/sh\n") }, "type_not_allowed"],
+    ["archive", { filename: "a.zip", contentType: "application/zip", content: emptyZip }, "type_not_allowed"],
+    ["PDF", { filename: "a.pdf", contentType: "application/pdf", content: Buffer.from("%PDF-1.7\n%%EOF\n") }, "type_not_allowed"],
+    ["Word document", { filename: "a.docx", contentType: "application/octet-stream", content: emptyZip }, "type_not_allowed"],
+    ["double extension", { ...asPng(png), filename: "a.png.exe" }, "type_not_allowed"],
+    ["mismatched MIME type", { ...asPng(png), contentType: "image/jpeg" }, "type_mismatch"],
+    ["generic MIME type", { ...asPng(png), contentType: "application/octet-stream" }, "type_mismatch"],
+    ["executable named png", asPng(Buffer.from("MZ\x90\x00")), "invalid_content"],
+    ["png named jpeg", asJpeg(png), "invalid_content"],
+    ["png with a trailing archive", asPng(Buffer.concat([png, emptyZip])), "invalid_content"],
+    ["png with one trailing byte", asPng(Buffer.concat([png, Buffer.from([0])])), "invalid_content"],
+    ["truncated png", asPng(png.subarray(0, -6)), "invalid_content"],
+    ["png with an unknown chunk", asPng(pngWith("prVt", "x")), "invalid_content"],
+    ["png with split pixel data", asPng(pngOf(pngHeader(1, 1), PIXELS, pngChunk("tEXt", Buffer.from("a\0b")), PIXELS, END)), "invalid_content"],
+    ["png with an impossible colour type", asPng(pngOf(pngHeader(1, 1, "0801000000"), PIXELS, END)), "invalid_content"],
+    ["png with no width", asPng(pngOf(pngHeader(0, 1), PIXELS, END)), "invalid_content"],
+    ["png with an oversized side", asPng(pngOf(pngHeader(40_000, 1), PIXELS, END)), "invalid_content"],
+    ["png with too many pixels", asPng(pngOf(pngHeader(20_000, 20_000), PIXELS, END)), "invalid_content"],
+    ["png containing a PDF", asPng(pngWith("tEXt", "a\0%PDF-1.7")), "invalid_content"],
+    ["png containing an archive", asPng(pngWith("tEXt", `a\0${emptyZip.toString("latin1")}`)), "invalid_content"],
+    ["png containing a PDF with a loose header", asPng(pngWith("tEXt", "a\0%pdf 1.7")), "invalid_content"],
+    ["png containing a PDF without a header", asPng(pngWith("tEXt", "a\0trailer <<>> startxref 9")), "invalid_content"],
+    ["png containing PostScript", asPng(pngWith("tEXt", "a\0%!PS-Adobe-3.0")), "invalid_content"],
+    ["png with an archive far from its end", asPng(pngOf(pngHeader(1, 1), pngChunk("tEXt", Buffer.concat([Buffer.from("a\0"), emptyZip])), pngChunk("tEXt", Buffer.concat([Buffer.from("a\0"), Buffer.alloc(70_000, 0x20)])), PIXELS, END)), "invalid_content"],
+    ["png that is also a tar archive", asPng(pngWith("tEXt", `a\0${" ".repeat(257 - 43)}ustar`)), "invalid_content"],
+    ["png containing a disk image", asPng(pngWith("tEXt", "a\0conectix")), "invalid_content"],
+    ["png that is also a CD image", asPng(pngWith("tEXt", `a\0${" ".repeat(32_769 - 43)}CD001`)), "invalid_content"],
+    ["png containing a 7z archive", asPng(pngWith("tEXt", "a\x007z\xbc\xaf\x27\x1c")), "invalid_content"],
+    ["png with a wrong checksum", asPng(Buffer.concat([png.subarray(0, -1), Buffer.from([png.at(-1)! ^ 1])])), "invalid_content"],
+    ["png containing an SVG", asPng(pngWith("tEXt", "a\0<svg onload=x>")), "invalid_content"],
+    ["png with many compressed texts", asPng(pngOf(pngHeader(1, 1), ...Array.from({ length: 40 }, () => pngChunk("zTXt", Buffer.from("a\0\0x"))), PIXELS, END)), "invalid_content"],
+    ["png that needs too much memory", asPng(pngOf(pngHeader(10_000, 9_000, "1006000000"), PIXELS, END)), "invalid_content"],
+    ["jpeg with too much work in its scans", asJpeg(jpegOf(frame(10_000, 10_000, 0xc2), ...Array.from({ length: 60 }, () => SCAN))), "invalid_content"],
+    ["png containing a RAR archive", asPng(pngWith("tEXt", "a\0Rar!\x1a\x07\x01\x00")), "invalid_content"],
+    ["png containing a script", asPng(pngWith("tEXt", "a\0<ScRiPt>x</script>")), "invalid_content"],
+    ["jpeg with a trailing archive", asJpeg(Buffer.concat([jpeg, emptyZip])), "invalid_content"],
+    ["jpeg with a second image", asJpeg(Buffer.concat([jpeg, jpeg])), "invalid_content"],
+    ["truncated jpeg", asJpeg(jpeg.subarray(0, -2)), "invalid_content"],
+    ["jpeg containing a PDF", asJpeg(jpegOf(segment(0xfe, "%PDF-1.7"), frame(1, 1), SCAN)), "invalid_content"],
+    ["jpeg containing PHP", asJpeg(jpegOf(segment(0xfe, "<?php x"), frame(1, 1), SCAN)), "invalid_content"],
+    ["jpeg with no height", asJpeg(jpegOf(frame(1, 0), SCAN)), "invalid_content"],
+    ["jpeg with no scan", asJpeg(jpegOf(frame(1, 1))), "invalid_content"],
+    ["jpeg with too many pixels", asJpeg(jpegOf(frame(20_000, 20_000), SCAN)), "invalid_content"],
+    ["jpeg with two frames", asJpeg(jpegOf(frame(1, 1), frame(1, 1), SCAN)), "invalid_content"],
+    ["jpeg with a scan before its frame", asJpeg(jpegOf(SCAN, frame(1, 1))), "invalid_content"],
+    ["jpeg with a lossless frame", asJpeg(jpegOf(frame(1, 1, 0xc3), SCAN)), "invalid_content"],
+    ["jpeg with a frame of the wrong length", asJpeg(jpegOf(segment(0xc0, Buffer.from("0800010001030111000000", "hex")), SCAN)), "invalid_content"],
+    ["jpeg with an excessive number of scans", asJpeg(jpegOf(frame(1, 1, 0xc2), ...Array.from({ length: 1000 }, () => SCAN))), "invalid_content"],
+  ])("refuses %s", async (_name, fixture, reason) => {
+    await expectRefused(fixture, reason);
+  });
+
+  it("accepts images with ordinary metadata", async () => {
+    for (const fixture of [
+      asPng(pngWith("tEXt", "Comment\0Synthetic")),
+      asPng(pngOf(pngHeader(8_160, 6_144, "0802000000"), PIXELS, END)),
+      asJpeg(jpegOf(frame(12_000, 9_000, 0xc2), ...Array.from({ length: 12 }, () => SCAN))),
+      asJpeg(jpegOf(segment(0xe1, "Exif\0\0x"), segment(0xfe, "Synthetic"), frame(4000, 3000, 0xc2), SCAN, SCAN)),
+    ]) {
+      const { call } = await setup(fixture);
+      await expect(call("export")).resolves.toMatchObject({ action: "export" });
+    }
+  });
+
+  it.each<[string, Buffer | string]>([
+    ["empty", ""],
+    ["binary", Buffer.from("a,b\n\x00,c\n", "latin1")],
+    ["not UTF-8", Buffer.from("a,b\n\xff,c\n", "latin1")],
+    ["ragged", "a,b\n1,2,3\n"],
+    ["single-column", "a\nb\n"],
+    ["unbalanced", 'a,b\n"1,2\n'],
+    ["a script", "#!/bin/sh,x\na,b\n"],
+    ["markup", "<script>a,b</script>\n"],
+    ["a PDF", "%PDF-1.7,x\na,b\n"],
+    ["a PDF behind other data", "a,b\nc,%PDF-1.7\n"],
+    ["PostScript", "%!PS,x\na,b\n"],
+    ["a spreadsheet link file", 'ID;P\nC;K"x"\n'],
+    ["UTF-16", Buffer.from("\ufeffa,b\n", "utf16le")],
+    ["text with hidden direction changes", "a,b\nc,\u202egnp.exe\n"],
+    ["a C1 control character", "a,b\n\u009b,c\n"],
+  ])("refuses CSV that is %s", async (_name, content) => {
+    await expectRefused(asCsv(content), "invalid_content");
+  });
+
+  it("flags a formula behind a no-break space", async () => {
+    const { call } = await setup(asCsv("name,value\nx,\u00a0=1+1\n"));
+    await expect(call("export")).resolves.toMatchObject({ attachment: { spreadsheet_formula_risk: true } });
+  });
+
+  it.each([
+    ["a pipe delimiter", "a,b\nc|=1+1,d\n"],
+    ["a separator line", "sep=;\na;b\n"],
+    ["UTF-7", "a,b\nc,+AD0-1+1\n"],
+    ["UTF-7 inside a cell", "a,b\nc,x+ACwAPQ-40+-2\n"],
+    ["mixed invisible characters", "a,b\nc,\u200b \u2060 =1+1\n"],
+    ["a line break inside a cell", 'a,b\nc,"-1\n*42"\n'],
+    ["a sign and a quoted text", 'a,b\nc,"-""x""&A1"\n'],
+    ["a decimal comma", "a;b\n-1,5*A1;x\n"],
+    ["a decimal comma and a tab", "a\tb\n+0,1*(A1)\tx\n"],
+    ["a decimal comma in a comma table", "a,b\n-,5*A1\n"],
+    ["two decimal commas", "a;b\n-1,5*2,5e1 * A1;x\n"],
+    ["a decimal comma and a name that starts with E", "a;b\n-1,5*EXP(0)*A1;x\n"],
+    ["a decimal comma and a lower-case e", "a;b\n-1,5*excel;x\n"],
+    ["a decimal comma after quoted dashes", 'a,b\n"--",5*A1\n'],
+    ["a decimal comma after a quoted number", 'a,b\n"-1",5*A1\n'],
+    ["a line break and a number inside a cell", 'a,b\nc,"\n-1\n*A1"\n'],
+    ["a full-width equals sign", "a,b\nc,\uff1d1+1\n"],
+    ["a full-width at sign", "a,b\nc,\uff20SUM(1)\n"],
+    ["a full-width plus sign", "a,b\nc,\uff0bA1\n"],
+    ["a full-width minus sign", "a,b\nc,\uff0dA1\n"],
+    ["a zero-width character", "a,b\nc,\u200b=1+1\n"],
+    ["a line separator", "a,b\nc,\u2028=1+1\n"],
+    ["a byte order mark", "\ufeff=1+1,b\n"],
+  ])("flags a formula behind %s", async (_name, content) => {
+    const { call } = await setup(asCsv(content));
+    await expect(call("export")).resolves.toMatchObject({ attachment: { spreadsheet_formula_risk: true } });
+  });
+
+  it("checks a hostile CSV of the largest size quickly", async () => {
+    const room = MAX_ATTACHMENT_EXPORT_BYTES - 100;
+    const cell = (filler: string) => `a,b\nc,"${filler.repeat(Math.floor(room / Buffer.byteLength(filler)))}"\n`;
+    const contents = new Map([" ", "\u00a0", "\u200b ", "+", "-1 ", "+AA", '""', "|"].map((filler) => [filler, cell(filler)]));
+    for (const row of ["-1,-1\n", '"-1","-2"\n', "a;b\n", "-1.5e3\t-\n"]) contents.set(row, row.repeat(Math.floor(room / row.length)));
+    for (const [filler, content] of contents) {
+      const fixture = asCsv(content);
+      const { call } = await setup(fixture, {
+        policy: { grantIds: ["mailbox-1"], maxBytes: MAX_ATTACHMENT_EXPORT_BYTES },
+      });
+      const started = performance.now();
+      await expect(call("export"), JSON.stringify(filler)).resolves.toHaveProperty("attachment");
+      expect(performance.now() - started, JSON.stringify(filler)).toBeLessThan(1_500);
+    }
+  }, 40_000);
+
+  it.each([
+    ["blank lines at the end", "a,b\nc,d\n\n\r\n"],
+    ["tabs", "a\tb\nc\td\n"],
+    ["negative numbers and dashes", "a,b\n-1.5,-\n+2%,-3\n-4,-5\n"],
+    ["quoted negative numbers", 'a,b\n"-1,000.50","-"\n"+2%","-3"\n'],
+    ["decimal commas", "a;b\n-1,5;2\n-2,25;-3,5\n"],
+    ["numbers and text after a negative number", "a,b,c\n-1,2024-01-02,Pen\n-2,5 pens,x-y\n-3,-4,12:30\n"],
+    ["quoted text after a quoted negative number", 'a,b\n"-1","02-Jan-2024"\n"-","x*y"\n'],
+    ["quoted dashes", 'a,b\n"x","--"\n"---","-"\n'],
+    ["dashes and exponents", "a,b\n--,-1e-5\n---,+2.5E+3\n"],
+  ])("accepts an ordinary table with %s", async (_name, content) => {
+    const { call } = await setup(asCsv(content));
+    await expect(call("export")).resolves.toMatchObject({ attachment: { spreadsheet_formula_risk: false } });
+  });
+
+  it("accepts an ordinary table whose first column is ID", async () => {
+    const { call } = await setup(asCsv("ID;Product\n1;Pen\n"));
+    await expect(call("export")).resolves.toMatchObject({ attachment: { spreadsheet_formula_risk: false } });
+  });
+
+  it("flags spreadsheet formulas without changing the data", async () => {
+    const risky = await setup(asCsv('name,value\nx,"=1+1"\n'));
+    const result = await risky.call("export");
+    expect(result).toMatchObject({ attachment: { spreadsheet_formula_risk: true } });
+    expect(Buffer.from(result.content_base64 as string, "base64").toString()).toBe('name,value\nx,"=1+1"\n');
+    const plain = await setup(asCsv("name,value\nx,-1.5\n"));
+    await expect(plain.call("export")).resolves.toMatchObject({ attachment: { spreadsheet_formula_risk: false } });
+  });
+});
