@@ -433,28 +433,18 @@ function currentUidValidity(client: ImapFlow): bigint {
   return client.mailbox.uidValidity;
 }
 
-export interface AutomaticResponseHeaders {
-  autoSubmitted?: unknown;
-  precedence?: unknown;
-  listId?: unknown;
-  returnPath?: unknown;
-  xAutoReply?: unknown;
-  xAutoRespond?: unknown;
-  from?: string;
-}
-
-export function isAutomaticResponse(headers: AutomaticResponseHeaders): boolean {
-  const autoSubmitted = typeof headers.autoSubmitted === "string" ? headers.autoSubmitted.trim() : "";
-  const precedence = typeof headers.precedence === "string" ? headers.precedence.trim() : "";
-  const returnPath = typeof headers.returnPath === "string" ? headers.returnPath.replaceAll(" ", "") : "";
+/** Tells whether a message came from a mailing list or a program, so that nobody replies to it. */
+export function isAutomaticResponse(headers: Record<string, string[]>, from = ""): boolean {
+  const some = (name: string, matches: (value: string) => boolean) => (headers[name] ?? []).some(matches);
+  const always = () => true;
   return (
-    (Boolean(autoSubmitted) && autoSubmitted.toLowerCase() !== "no") ||
-    /^(bulk|junk|list)$/i.test(precedence) ||
-    headers.listId !== undefined ||
-    headers.xAutoReply !== undefined ||
-    headers.xAutoRespond !== undefined ||
-    returnPath === "<>" ||
-    /(^|[<\s])(mailer-daemon|postmaster)@/i.test(headers.from ?? "")
+    some("auto-submitted", (value) => !/^(?:no(?![\w-])|$)/i.test(value)) ||
+    some("precedence", (value) => /^(?:bulk|junk|list)(?![\w-])/i.test(value)) ||
+    some("list-id", always) ||
+    some("return-path", (value) => /^< ?>/.test(value)) ||
+    some("x-autoreply", always) ||
+    some("x-autorespond", always) ||
+    /(^|[<\s])(mailer-daemon|postmaster)@/i.test(from)
   );
 }
 
@@ -726,15 +716,7 @@ export class ImapSmtpProvider implements MailboxProvider {
             contentType: attachment.contentType,
             size: attachment.size,
           })),
-          autoSubmitted: isAutomaticResponse({
-            autoSubmitted: parsed.headers["auto-submitted"],
-            precedence: parsed.headers.precedence,
-            listId: parsed.headers["list-id"],
-            returnPath: parsed.headers["return-path"],
-            xAutoReply: parsed.headers["x-autoreply"],
-            xAutoRespond: parsed.headers["x-autorespond"],
-            from: parsed.from,
-          }),
+          autoSubmitted: isAutomaticResponse(parsed.headers, parsed.from),
         };
       } finally {
         lock.release();
