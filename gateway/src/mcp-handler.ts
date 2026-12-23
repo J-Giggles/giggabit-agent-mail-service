@@ -87,7 +87,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
   if (gateway.magicLinkEnabled) {
     register(
       "magic_link",
-      "Claim, release, and consume an expected magic-link message without exposing its bearer URL as plaintext.",
+      "Claim, release, and consume an expected magic-link message, for a sender and site that the operator allows, without exposing its bearer URL as plaintext.",
       false,
     );
   }

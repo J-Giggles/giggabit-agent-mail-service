@@ -13,6 +13,7 @@ interface StoredMessage {
   dropConnection?: boolean;
   /** The server leaves the message out of one reply, or refuses to send it. */
   omit?: "size" | "source";
+  arrivedAt?: string;
   refuse?: boolean;
   refuseSize?: boolean;
 }
@@ -75,7 +76,7 @@ vi.mock("imapflow", async () => ({
     }
     async #item(uid: number, message: StoredMessage, query: { source?: unknown }) {
       const size = message.size ?? message.source.length;
-      if (!query.source) return { uid, size };
+      if (!query.source) return { uid, size, internalDate: new Date(message.arrivedAt ?? "2026-07-11T10:00:00.000Z") };
       mailbox.downloaded.push(uid);
       if (message.dropConnection) {
         const error = new Error("read ECONNRESET");
@@ -434,6 +435,18 @@ describe("Messages that cannot be read", () => {
     mailbox.messages.set(1, { source: plain("Sign in", "https://example.invalid/login"), omit: "source" });
     mailbox.messages.set(2, { source: plain("Sign in", "https://example.invalid/login") });
     await expect(claimMagicLink(setup().gateway)).rejects.toThrow("magic link message correlation failed");
+  });
+
+  it("uses the mail server's arrival time and the parsed sender for magic links", async () => {
+    const link = plain("Sign in", "https://example.invalid/login");
+    const claimed = async (source: string, arrivedAt?: string) => {
+      mailbox.messages.clear();
+      mailbox.messages.set(1, { source, ...(arrivedAt ? { arrivedAt } : {}) });
+      return claimMagicLink(setup().gateway);
+    };
+    await expect(claimed(link)).resolves.toMatchObject({ action: "claim" });
+    await expect(claimed(link.replace("2026 10:00:00", "2044 10:00:00"), "2026-07-11T09:00:00.000Z")).rejects.toThrow("correlation failed");
+    await expect(claimed(link.replace("From: ", "From: evil@attacker.invalid, Site <").replace("invalid\r\nTo", "invalid>\r\nTo"))).rejects.toThrow("correlation failed");
   });
 
   it("fails the magic-link flow closed when an address list was cut", async () => {

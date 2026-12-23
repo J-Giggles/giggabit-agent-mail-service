@@ -13,7 +13,7 @@ import type { AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
 import { SendOutcomeUnknownError } from "./provider.js";
 import type { MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
-import { recipientAddress } from "./recipients.js";
+import { recipientAddress, type SenderInfo } from "./recipients.js";
 import type { AttachmentQuarantine } from "./quarantine.js";
 
 const DEFAULT_SEARCH_LIMIT = 20;
@@ -123,6 +123,18 @@ function sameAddress(actual: string, expected: string): boolean {
   const normalized = actual.trim().toLowerCase();
   const target = expected.trim().toLowerCase();
   return normalized === target || normalized.endsWith(`<${target}>`);
+}
+
+/** Compares with the parsed sender, never with the displayed text, and refuses any unusual message. */
+function isExactSender(sender: SenderInfo | undefined, expected: string): boolean {
+  if (!sender?.address || sender.warning) return false;
+  return sender.address.toLowerCase() === recipientAddress(expected)?.toLowerCase();
+}
+
+/** Uses the mail server's clock, because the sender writes the other date. Servers report whole seconds. */
+function arrivedSince(message: { arrivedAt?: string }, requestTime: Date): boolean {
+  const arrived = message.arrivedAt ? new Date(message.arrivedAt).getTime() : Number.NaN;
+  return arrived >= Math.floor(requestTime.getTime() / 1_000) * 1_000;
 }
 
 function decodeHtmlAttribute(value: string): string {
@@ -326,7 +338,16 @@ export class HostMailGateway {
 
     if (tool === "magic_link") {
       const policy = this.#magicLinkPolicy.get(grantId);
-      if (!policy) throw new Error("magic link is not allowed by operator policy");
+      if (!policy) {
+        await this.#record(principal, grantId, "magic_link.refused.disabled");
+        return {
+          action: requiredString(input, "action"),
+          grant_id: grantId,
+          success: false,
+          outcome: "disabled",
+          detail: "Magic links are turned off for this mailbox by the operator. No messages were read.",
+        };
+      }
       if (input.action === "release") {
         const claimId = requiredString(input, "claim_id");
         const claim = this.#magicLinkClaims.get(claimId);
@@ -392,15 +413,15 @@ export class HostMailGateway {
       }
       const candidates = messages.filter(
         (message) =>
-          new Date(message.receivedAt).getTime() >= requestTime.getTime() &&
-          sameAddress(message.from, expectedSender) &&
+          arrivedSince(message, requestTime) &&
+          isExactSender(message.sender, expectedSender) &&
           message.to.some((address) => sameAddress(address, recipientAlias)),
       );
       if (candidates.length !== 1) throw new Error("magic link message correlation failed");
       const message = await provider.read({ folder, messageRef: candidates[0]!.messageRef });
       if (
-        new Date(message.receivedAt).getTime() < requestTime.getTime() ||
-        !sameAddress(message.from, expectedSender) ||
+        !arrivedSince(message, requestTime) ||
+        !isExactSender(message.sender, expectedSender) ||
         !message.to.some((address) => sameAddress(address, recipientAlias))
       ) {
         throw new Error("magic link message identity changed");

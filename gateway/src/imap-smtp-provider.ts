@@ -282,17 +282,18 @@ export function isAutomaticResponse(headers: AutomaticResponseHeaders): boolean 
 }
 
 /** Checks the size before the download, and again after it in case the server reported it wrongly. */
-async function fetchSource(client: ImapFlow, reference: MessageReferencePayload): Promise<Buffer> {
+async function fetchSource(client: ImapFlow, reference: MessageReferencePayload): Promise<{ source: Buffer; arrivedAt?: string }> {
   if (currentUidValidity(client).toString() !== reference.uidValidity) {
     throw new Error("message reference expired because the mailbox identity changed");
   }
-  const envelope = await client.fetchOne(reference.uid, { size: true }, { uid: true });
+  const envelope = await client.fetchOne(reference.uid, FACTS, { uid: true });
   if (!envelope) throw new Error("message was not found");
-  if ((envelope.size ?? 0) > MAX_MESSAGE_BYTES) throw new UnreadableMessageError("too_large");
+  const { size, ...facts } = messageFacts(envelope);
+  if (size > MAX_MESSAGE_BYTES) throw new UnreadableMessageError("too_large");
   const message = await client.fetchOne(reference.uid, { source: SOURCE_LIMIT }, { uid: true });
   if (!message || !message.source) throw new Error("message was not found");
   if (message.source.length > MAX_MESSAGE_BYTES) throw new UnreadableMessageError("too_large");
-  return message.source;
+  return { source: message.source, ...facts };
 }
 
 /** Splits matches into downloads that are small enough to check the time limit between them. */
@@ -316,19 +317,35 @@ function assertConnected(client: ImapFlow): void {
   if (!client.usable) throw new Error("mail server connection ended");
 }
 
-async function fetchSizes(client: ImapFlow, uids: number[]): Promise<Map<number, number>> {
-  const sizes = new Map<number, number>();
+/** What the server knows about a message before it is downloaded. */
+interface MessageFacts {
+  size: number;
+  arrivedAt?: string;
+}
+
+function messageFacts(item: { size?: number | undefined; internalDate?: Date | string | undefined }): MessageFacts {
+  const arrived = item.internalDate === undefined ? undefined : new Date(item.internalDate);
+  return {
+    size: item.size ?? 0,
+    ...(arrived && Number.isFinite(arrived.getTime()) ? { arrivedAt: arrived.toISOString() } : {}),
+  };
+}
+
+const FACTS = { size: true, internalDate: true };
+
+async function fetchFacts(client: ImapFlow, uids: number[]): Promise<Map<number, MessageFacts>> {
+  const facts = new Map<number, MessageFacts>();
   try {
-    for await (const item of client.fetch(uids, { size: true }, { uid: true })) sizes.set(item.uid, item.size ?? 0);
+    for await (const item of client.fetch(uids, FACTS, { uid: true })) facts.set(item.uid, messageFacts(item));
   } catch (error) {
     if (!client.usable) throw error;
     // The server refused the group. Ask for each message alone, so that one refusal affects only that message.
     if (uids.length > 1) {
-      for (const uid of uids) for (const [found, size] of await fetchSizes(client, [uid])) sizes.set(found, size);
+      for (const uid of uids) for (const [found, fact] of await fetchFacts(client, [uid])) facts.set(found, fact);
     }
   }
   assertConnected(client);
-  return sizes;
+  return facts;
 }
 
 /**
@@ -404,9 +421,9 @@ export class ImapSmtpProvider implements MailboxProvider {
           results.set(uid, { messageRef: messageReference(input.folder, uidValidity, uid), folder: input.folder, skipped });
 
         try {
-          const sizes = await fetchSizes(client, selected);
+          const facts = await fetchFacts(client, selected);
           const readable = selected.flatMap((uid) => {
-            const size = sizes.get(uid);
+            const size = facts.get(uid)?.size;
             if (size !== undefined && size <= MAX_MESSAGE_BYTES) return [{ uid, size }];
             skip(uid, size === undefined ? "unavailable" : "too_large");
             return [];
@@ -421,7 +438,7 @@ export class ImapSmtpProvider implements MailboxProvider {
                 continue;
               }
               try {
-                results.set(uid, await this.#summarize(input.folder, uidValidity, uid, source, session.remainingMs()));
+                results.set(uid, await this.#summarize(input.folder, uidValidity, uid, source, facts.get(uid)?.arrivedAt, session.remainingMs()));
               } catch (error) {
                 if (!(error instanceof UnreadableMessageError)) throw error;
                 skip(uid, error.reason);
@@ -445,6 +462,7 @@ export class ImapSmtpProvider implements MailboxProvider {
     uidValidity: bigint,
     uid: number,
     source: Buffer,
+    arrivedAt: string | undefined,
     maxTimeMs: number,
   ): Promise<MailMessageSummary> {
     if (source.length > MAX_MESSAGE_BYTES) throw new UnreadableMessageError("too_large");
@@ -454,6 +472,8 @@ export class ImapSmtpProvider implements MailboxProvider {
       folder,
       subject: parsed.subject,
       from: parsed.from,
+      sender: describeSender(parsed.fromLine, parsed.sender),
+      ...(arrivedAt === undefined ? {} : { arrivedAt }),
       to: parsed.to === undefined ? [] : [parsed.to],
       receivedAt: parsed.receivedAt,
       snippet: parsed.text,
@@ -466,13 +486,15 @@ export class ImapSmtpProvider implements MailboxProvider {
       const reference = parseMessageReference(input.messageRef, input.folder);
       const lock = await client.getMailboxLock(input.folder, { readOnly: true });
       try {
-        const parsed = await this.#parser.parse(await fetchSource(client, reference), { maxTimeMs: session.remainingMs() });
+        const { source, arrivedAt } = await fetchSource(client, reference);
+        const parsed = await this.#parser.parse(source, { maxTimeMs: session.remainingMs() });
         return {
           messageRef: input.messageRef,
           folder: input.folder,
           subject: parsed.subject,
           from: parsed.from,
           sender: describeSender(parsed.fromLine, parsed.sender),
+          ...(arrivedAt === undefined ? {} : { arrivedAt }),
           to: parsed.to === undefined ? [] : [parsed.to],
           ...(parsed.cc === undefined ? {} : { cc: [parsed.cc] }),
           receivedAt: parsed.receivedAt,
@@ -618,7 +640,7 @@ export class ImapSmtpProvider implements MailboxProvider {
       const messageReferencePayload = parseMessageReference(input.messageRef, input.folder);
       const lock = await client.getMailboxLock(input.folder, { readOnly: true });
       try {
-        const source = await fetchSource(client, messageReferencePayload);
+        const { source } = await fetchSource(client, messageReferencePayload);
         const parsed = await this.#parser.parse(source, {
           attachmentIndex: reference.index,
           maxTimeMs: session.remainingMs(),

@@ -26,6 +26,10 @@ export interface MailMessageSummary {
   to: string[];
   receivedAt: string;
   snippet: string;
+  /** The parsed sender. `from` is only for display, because it can be misleading. */
+  sender?: SenderInfo;
+  /** When the mail server received the message. The sender chooses `receivedAt`, but not this. */
+  arrivedAt?: string;
   /** An address list was cut, so a comparison with it proves nothing. */
   truncated?: boolean;
 }
@@ -46,8 +50,6 @@ export interface MailAttachmentSummary {
 }
 
 export interface MailMessageDetail extends Omit<MailMessageSummary, "snippet"> {
-  /** The parsed sender. `from` is only for display, because it can be misleading. */
-  sender?: SenderInfo;
   text: string;
   html?: string;
   cc?: string[];

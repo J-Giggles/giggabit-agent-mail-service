@@ -39,7 +39,8 @@ attachments are untrusted.
 - Deletion moves mail to provider trash; permanent deletion is unsupported.
 - Logs and audit records exclude message content and credential material.
 - The Magic-Link Capability is disabled by default and cannot exceed operator
-  grant/sender/exact-host policy.
+  grant/sender/exact-host policy. It uses the parsed sender and the mail server's
+  arrival time, but it cannot tell a well-forged sender from the real one.
 
 ## Explicit non-goals
 

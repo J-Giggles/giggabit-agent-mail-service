@@ -45,8 +45,10 @@ async function claimHtmlLink(html: string, suffix: string) {
     folder: "INBOX",
     subject: "Sign in",
     from: "login@example.invalid",
+    sender: { address: "login@example.invalid" },
     to: ["test-alias@example.invalid"],
     receivedAt: "2026-07-12T07:59:30.000Z",
+    arrivedAt: "2026-07-12T07:59:30.000Z",
     text: "",
     html,
     attachments: [],
@@ -120,8 +122,10 @@ describe("Magic-link claim gateway seam", () => {
       folder: "INBOX",
       subject: "Sign in",
       from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
       to: ["test-alias@example.invalid"],
       receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
       text: "Open https://staging.example.invalid/auth/callback?token=secret-value",
       attachments: [],
     };
@@ -129,8 +133,8 @@ describe("Magic-link claim gateway seam", () => {
       grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
       listFolders: async () => [],
       search: async () => [
-        { ...validDetail, messageRef: "INBOX:old", receivedAt: "2026-07-12T07:58:59.000Z", snippet: "old" },
-        { ...validDetail, messageRef: "INBOX:wrong", from: "attacker@example.invalid", snippet: "wrong" },
+        { ...validDetail, messageRef: "INBOX:old", receivedAt: "2026-07-12T07:58:59.000Z", arrivedAt: "2026-07-12T07:58:59.000Z", snippet: "old" },
+        { ...validDetail, messageRef: "INBOX:wrong", from: "attacker@example.invalid", sender: { address: "attacker@example.invalid" }, snippet: "wrong" },
         { ...validDetail, snippet: "valid" },
       ],
       read: async ({ messageRef }) => {
@@ -201,8 +205,10 @@ describe("Magic-link claim gateway seam", () => {
       folder: "INBOX",
       subject: "Sign in",
       from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
       to: ["test-alias@example.invalid"],
       receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
       text: "https://staging.example.invalid/auth/callback?token=shared-secret",
       attachments: [],
     };
@@ -257,8 +263,10 @@ describe("Magic-link claim gateway seam", () => {
       folder: "INBOX",
       subject: "Sign in",
       from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
       to: ["test-alias@example.invalid"],
       receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
       text,
       attachments: [],
     };
@@ -295,8 +303,10 @@ describe("Magic-link claim gateway seam", () => {
       folder: "INBOX",
       subject: "Sign in",
       from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
       to: ["test-alias@example.invalid"],
       receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
       text: "https://staging.example.invalid/auth/callback?token=expiry-secret",
       attachments: [],
     };
@@ -347,8 +357,10 @@ describe("Magic-link claim gateway seam", () => {
       folder: "INBOX",
       subject: "Sign in",
       from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
       to: ["test-alias@example.invalid"],
       receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
       text: "https://staging.example.invalid/auth/callback?token=consume-secret",
       attachments: [],
     };
@@ -409,8 +421,10 @@ describe("Magic-link claim gateway seam", () => {
       folder: "INBOX",
       subject: "Sign in",
       from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
       to: ["test-alias@example.invalid"],
       receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
       text: "https://staging.example.invalid/auth/callback?token=release-secret",
       attachments: [],
     };
@@ -459,8 +473,10 @@ describe("Magic-link claim gateway seam", () => {
       folder: "INBOX",
       subject: "Sign in",
       from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
       to: ["test-alias@example.invalid"],
       receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
       text: longUrl,
       attachments: [],
     };
@@ -497,8 +513,10 @@ describe("Magic-link claim gateway seam", () => {
       folder: "INBOX",
       subject: "Sign in",
       from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
       to: ["test-alias@example.invalid"],
       receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
       text: "https://staging.example.invalid/auth/callback?token=secret",
       attachments: [],
     };
@@ -526,5 +544,98 @@ describe("Magic-link claim gateway seam", () => {
         },
       ),
     ).rejects.toThrow("public_key must be RSA-2048 or stronger");
+  });
+
+  const signIn = (token: string, overrides: Partial<MailMessageDetail> = {}): MailMessageDetail => ({
+    messageRef: `INBOX:${token}`,
+    folder: "INBOX",
+    subject: "Sign in",
+    from: "Site <login@example.invalid>",
+    sender: { address: "login@example.invalid" },
+    to: ["test-alias@example.invalid"],
+    receivedAt: "2026-07-12T07:59:30.000Z",
+    arrivedAt: "2026-07-12T07:59:30.000Z",
+    text: `https://staging.example.invalid/auth/callback?token=${token}`,
+    attachments: [],
+    ...overrides,
+  });
+
+  async function claim(details: MailMessageDetail[], options: { policy?: typeof magicLinkPolicy | null; requestTime?: string } = {}) {
+    const search = vi.fn(async () => details.map((detail) => ({ ...detail, snippet: "" })));
+    const events: string[] = [];
+    const policy = options.policy === undefined ? magicLinkPolicy : options.policy;
+    const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const gateway = new HostMailGateway({
+      providers: [{
+        grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
+        listFolders: async () => [],
+        search,
+        read: async ({ messageRef }) => details.find((detail) => detail.messageRef === messageRef)!,
+      }],
+      audit: (event) => {
+        events.push(event.action);
+      },
+      ...(policy ? { magicLinkPolicy: policy } : {}),
+      now: () => new Date("2026-07-12T08:00:00.000Z"),
+    });
+    const result = await gateway.callTool(
+      { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-12T09:00:00.000Z" },
+      "magic_link",
+      {
+        action: "claim",
+        grant_id: "mailbox-1",
+        attempt_id: "attempt-1",
+        request_time: options.requestTime ?? "2026-07-12T07:59:00.000Z",
+        recipient_alias: "test-alias@example.invalid",
+        expected_sender: "Login@Example.invalid",
+        expected_hostname: "staging.example.invalid",
+        public_key: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+    );
+    return { events, result, search, url: result.encrypted_key ? decryptMagicLink(result, privateKey) : undefined };
+  }
+
+  it.each<[string, Partial<MailMessageDetail>]>([
+    ["comes from another address that displays the expected one", {
+      from: "evil@attacker.invalid, Site <login@example.invalid>",
+      sender: { warning: "Confirm it." },
+    }],
+    ["has an unusual sender", { sender: { address: "login@example.invalid", warning: "Confirm it." } }],
+    ["has a different parsed sender", { sender: { address: "evil@attacker.invalid" } }],
+    ["has no sender information", { sender: {} }],
+    ["arrived before the request but carries a later date", {
+      receivedAt: "2044-07-12T08:00:00.000Z",
+      arrivedAt: "2026-07-12T07:58:59.000Z",
+    }],
+    ["has no arrival time from the mail server", { arrivedAt: "" }],
+  ])("refuses a message that %s, and still claims the genuine one beside it", async (_name, overrides) => {
+    const crafted = signIn("crafted", overrides);
+    await expect(claim([crafted])).rejects.toThrow("magic link message correlation failed");
+    expect((await claim([crafted, signIn("genuine")])).url).toContain("token=genuine");
+  });
+
+  it("refuses when two messages match, because one of them may be forged", async () => {
+    await expect(claim([signIn("one"), signIn("two")])).rejects.toThrow("magic link message correlation failed");
+  });
+
+  it("accepts a message that arrived in the same second as the request", async () => {
+    const { url } = await claim([signIn("genuine")], { requestTime: "2026-07-12T07:59:30.900Z" });
+    expect(url).toContain("token=genuine");
+  });
+
+  it.each([
+    ["no operator policy", null],
+    ["a policy for another mailbox", { rules: [{ ...magicLinkPolicy.rules[0]!, grantId: "mailbox-2" }] }],
+  ])("says that it is turned off, and reads no mail, with %s", async (_name, policy) => {
+    const { events, result, search } = await claim([signIn("genuine")], { policy });
+    expect(result).toEqual({
+      action: "claim",
+      grant_id: "mailbox-1",
+      success: false,
+      outcome: "disabled",
+      detail: expect.stringContaining("turned off"),
+    });
+    expect(search).not.toHaveBeenCalled();
+    expect(events).toEqual(["magic_link.refused.disabled"]);
   });
 });
