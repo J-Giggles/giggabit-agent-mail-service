@@ -51,10 +51,15 @@ not authorize. Pause for owner input when any precondition is missing.
 ## Workflow
 
 1. Call `preview_status`. If no automation-capable preview is attached, call `preview_open`.
-2. Navigate to the owner-authorized request page. Confirm the visible application and exact origin.
-3. Record the UTC request time in ephemeral task state immediately before submitting the dedicated
+2. Check that the capability is on, before any link is requested. Call `magic_link release` with the
+   Grant ID and a claim ID that you made up. If the tool is missing or the result is
+   `outcome: "disabled"`, report `capability_off` and stop. The general failure
+   `Mail gateway operation failed.` is expected here and does not mean that it is off. This call
+   reads no mail.
+3. Navigate to the owner-authorized request page. Confirm the visible application and exact origin.
+4. Record the UTC request time in ephemeral task state immediately before submitting the dedicated
    alias. Submit one request only.
-4. Start one fresh `functions.exec` isolate. Within it:
+5. Start one fresh `functions.exec` isolate. Within it:
    - Generate a non-extractable 2048-bit RSA-OAEP/SHA-256 private key and export only the SPKI public key.
    - Find the installed `magic_link` MCP tool from `ALL_TOOLS` and call `claim` with the Grant ID,
      Inbox folder, unique attempt ID, request time, recipient alias, exact sender, exact hostname,
@@ -71,12 +76,17 @@ not authorize. Pause for owner input when any precondition is missing.
      the expected test account. Reduce that to one boolean. Do not return page content.
    - On verified success, call `magic_link consume` with the same grant and claim ID. This marks the
      attempt consumed and recoverably trashes the test message.
-   - If another account is signed in, treat it as a verification failure, sign out, and tell the owner.
-   - On navigation or verification failure, call `magic_link release` so a controlled retry is
-     possible. If release itself fails, return only `release_failed`.
-   - Emit exactly one secret-free result: `authenticated_and_consumed`, `released_after_failure`,
-     or `release_failed`.
-5. Confirm the browser remains signed in at a stable, non-bearer application page. Record only the
+   - If another account is signed in, sign out, call `magic_link release`, and return `wrong_account`,
+     even when signing out or releasing fails. Never retry this.
+   - On any other navigation or verification failure, call `magic_link release` so a controlled retry
+     is possible.
+   - Emit exactly one secret-free result:
+     - `authenticated_and_consumed`: the expected test account is signed in.
+     - `capability_off`: the operator has not allowed this mailbox. Ask the owner to sign in.
+     - `wrong_account`: someone else's account was signed in. Stop, and tell the owner at once.
+     - `released_after_failure`: the attempt failed and may be retried with a new link.
+     - `release_failed`: the attempt failed and the claim could not be released.
+6. Confirm the browser remains signed in at a stable, non-bearer application page. Record only the
    attempt ID, expected hostname, result label, and timestamps in Linear.
 
 ## Loopback staging harness
@@ -91,6 +101,9 @@ Have the owner type the dedicated alias into the collaborative browser request f
 same fresh isolate used for MCP operations, claim exactly one pending attempt from the Unix control
 socket. Keep its alias and generated link local to the isolate, send the synthetic message through
 the designated grant, and then continue the normal `magic_link` claim/decrypt/navigation flow.
+The harness has no accounts, and its signed-in page names none. With the harness only, the success
+signal is that page together with the one pending attempt that you claimed.
+
 The harness keeps token hashes, aliases, attempts, and browser sessions in memory only and emits no
 request logs. Stop it and remove the tailnet route immediately after the test.
 
