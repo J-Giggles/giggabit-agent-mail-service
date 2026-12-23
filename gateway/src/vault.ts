@@ -5,8 +5,23 @@ import { DatabaseSync } from "node:sqlite";
 
 const CIPHER = "aes-256-gcm";
 const IV_BYTES = 12;
+const AUTH_TAG_BYTES = 16;
 const MASTER_KEY_BYTES = 32;
 const VAULT_VERSION = 1;
+/** How long to wait for another process, so that a renewed login is not lost to a short read. */
+const BUSY_TIMEOUT_MS = 5_000;
+
+/**
+ * Which build made an installation. The first builds stored logins under another label. An installation keeps its
+ * format, so that the build that made it can always read everything again. The label has no effect on security.
+ */
+export type StateFormat = "july" | "public";
+const STATE_FORMATS: StateFormat[] = ["july", "public"];
+const VAULT_LABELS: Record<StateFormat, string> = {
+  july: "host-mail-vault",
+  public: "giggabit-agent-mail-service-vault",
+};
+
 const GRANT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -50,10 +65,15 @@ function assertNonEmpty(label: string, value: string): void {
   }
 }
 
-function aadFor(grantId: string, provider: string): Buffer {
-  // This is a persisted cryptographic protocol label, not a product name. It
-  // must remain stable so grants encrypted before the product rename decrypt.
-  return Buffer.from(`giggabit-agent-mail-service-vault:${VAULT_VERSION}:${grantId}:${provider}`, "utf8");
+function aadFor(format: StateFormat, grantId: string, provider: string): Buffer {
+  return Buffer.from(`${VAULT_LABELS[format]}:${VAULT_VERSION}:${grantId}:${provider}`, "utf8");
+}
+
+/** The stored login cannot be read with this master key under either label. */
+export class UnreadableLoginError extends Error {
+  constructor() {
+    super("credential vault record could not be decrypted");
+  }
 }
 
 function rowToSummary(row: Omit<VaultRow, "ciphertext" | "iv" | "auth_tag">): MailboxGrantSummary {
@@ -81,6 +101,7 @@ export class CredentialVault {
     this.#masterKey = Buffer.from(options.masterKey);
     this.#now = options.now ?? (() => new Date());
     this.#database.exec(`
+      PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
       PRAGMA journal_mode = DELETE;
       PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS mailbox_grants (
@@ -93,7 +114,111 @@ export class CredentialVault {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS vault_format (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        format TEXT NOT NULL
+      ) STRICT;
     `);
+  }
+
+  /** Tells which format this vault writes. The first call decides it from the stored logins and records it. */
+  stateFormat(): StateFormat {
+    return this.recordedFormat() ?? this.#transaction(() => {
+      const recorded = this.recordedFormat();
+      if (recorded) return recorded;
+      const rows = this.#rows();
+      const formats = rows.map((row) => this.#decrypt(row)?.format);
+      if (rows.length > 0 && formats.every((format) => format === undefined)) throw new UnreadableLoginError();
+      const format = formats.includes("july") ? "july" : "public";
+      this.#record(format, rows);
+      return format;
+    });
+  }
+
+  /** Makes this a July vault, whatever it was, or changes nothing if a login cannot be read. */
+  adoptJuly(): void {
+    this.#transaction(() => {
+      const rows = this.#rows();
+      if (rows.some((row) => !this.#decrypt(row))) throw new UnreadableLoginError();
+      this.#record("july", rows);
+    });
+  }
+
+  recordedFormat(): StateFormat | undefined {
+    const row = this.#database.prepare("SELECT format FROM vault_format WHERE singleton = 1").get();
+    if (!row) return undefined;
+    const format = STATE_FORMATS.find((item) => item === row.format);
+    if (!format) throw new Error("credential vault state format is unknown");
+    return format;
+  }
+
+  /** Finds the format of each stored login, without changing anything. */
+  checkLogins(): { ok: boolean; labels: Record<string, StateFormat | "unreadable"> } {
+    const recorded = this.recordedFormat();
+    const labels: Record<string, StateFormat | "unreadable"> = {};
+    for (const row of this.#rows()) labels[row.grant_id] = this.#decrypt(row)?.format ?? "unreadable";
+    // The July build reads only July logins, so a July vault with any other could not go back.
+    const ok = Object.values(labels).every((label) => label !== "unreadable" && (recorded !== "july" || label === "july"));
+    return { ok, labels };
+  }
+
+  #rows(): VaultRow[] {
+    return this.#database.prepare("SELECT * FROM mailbox_grants").all() as unknown as VaultRow[];
+  }
+
+  #record(format: StateFormat, rows: VaultRow[]): void {
+    this.#database
+      .prepare("INSERT INTO vault_format VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET format = excluded.format")
+      .run(format);
+    if (format !== "july") return;
+    const update = this.#database.prepare("UPDATE mailbox_grants SET ciphertext = ?, iv = ?, auth_tag = ? WHERE grant_id = ?");
+    for (const row of rows) {
+      const login = this.#decrypt(row);
+      if (login?.format !== "public") continue;
+      const { ciphertext, iv, authTag } = this.#encrypt(login.secret, format, row.grant_id, row.provider);
+      update.run(ciphertext, iv, authTag, row.grant_id);
+    }
+  }
+
+  #transaction<Result>(work: () => Result): Result {
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      this.#database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (this.#database.isTransaction) this.#database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  #encrypt(secret: MailboxSecret, format: StateFormat, grantId: string, provider: string) {
+    const plaintext = Buffer.from(JSON.stringify(secret), "utf8");
+    const iv = randomBytes(IV_BYTES);
+    const cipher = createCipheriv(CIPHER, this.#masterKey, iv);
+    cipher.setAAD(aadFor(format, grantId, provider));
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    plaintext.fill(0);
+    return { ciphertext, iv, authTag: cipher.getAuthTag() };
+  }
+
+  #decrypt(row: VaultRow): { format: StateFormat; secret: MailboxSecret } | undefined {
+    for (const format of STATE_FORMATS) {
+      let plaintext: Buffer | undefined;
+      try {
+        const decipher = createDecipheriv(CIPHER, this.#masterKey, Buffer.from(row.iv), { authTagLength: AUTH_TAG_BYTES });
+        decipher.setAAD(aadFor(format, row.grant_id, row.provider));
+        decipher.setAuthTag(Buffer.from(row.auth_tag));
+        plaintext = Buffer.concat([decipher.update(Buffer.from(row.ciphertext)), decipher.final()]);
+        const value: unknown = JSON.parse(plaintext.toString("utf8"));
+        if (value && typeof value === "object" && !Array.isArray(value)) return { format, secret: value as MailboxSecret };
+      } catch {
+        // Not this label, or damaged.
+      } finally {
+        plaintext?.fill(0);
+      }
+    }
+    return undefined;
   }
 
   put(input: MailboxGrantInput): void {
@@ -102,13 +227,7 @@ export class CredentialVault {
     }
     assertNonEmpty("label", input.label);
     assertNonEmpty("provider", input.provider);
-    const plaintext = Buffer.from(JSON.stringify(input.secret), "utf8");
-    const iv = randomBytes(IV_BYTES);
-    const cipher = createCipheriv(CIPHER, this.#masterKey, iv);
-    cipher.setAAD(aadFor(input.grantId, input.provider));
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const authTag = cipher.getAuthTag();
-    plaintext.fill(0);
+    const { ciphertext, iv, authTag } = this.#encrypt(input.secret, this.stateFormat(), input.grantId, input.provider);
     const now = this.#now().toISOString();
 
     this.#database
@@ -134,23 +253,9 @@ export class CredentialVault {
     if (!row) {
       return null;
     }
-    try {
-      const decipher = createDecipheriv(CIPHER, this.#masterKey, Buffer.from(row.iv));
-      decipher.setAAD(aadFor(row.grant_id, row.provider));
-      decipher.setAuthTag(Buffer.from(row.auth_tag));
-      const plaintext = Buffer.concat([decipher.update(Buffer.from(row.ciphertext)), decipher.final()]);
-      try {
-        const value: unknown = JSON.parse(plaintext.toString("utf8"));
-        if (!value || typeof value !== "object" || Array.isArray(value)) {
-          throw new Error("credential vault record is invalid");
-        }
-        return value as MailboxSecret;
-      } finally {
-        plaintext.fill(0);
-      }
-    } catch {
-      throw new Error("credential vault record could not be decrypted");
-    }
+    const login = this.#decrypt(row);
+    if (!login) throw new UnreadableLoginError();
+    return login.secret;
   }
 
   list(): MailboxGrantSummary[] {

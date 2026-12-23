@@ -20,7 +20,7 @@ describe("mailbox grant revocation", () => {
       revoke,
     };
 
-    await expect(revokeMailboxGrant(vault, "google-1", request)).resolves.toBe(true);
+    await expect(revokeMailboxGrant(vault, "google-1", request)).resolves.toBe("revoked");
     expect(request).toHaveBeenCalledWith(
       "https://oauth2.googleapis.com/revoke",
       expect.objectContaining({ method: "POST", body: expect.any(URLSearchParams) }),
@@ -46,6 +46,19 @@ describe("mailbox grant revocation", () => {
     await expect(revokeMailboxGrant(vault, "google-1", async () => new Response(null, { status: 500 }))).rejects.toThrow(
       "provider revocation failed",
     );
+    expect(revoke).not.toHaveBeenCalled();
+  });
+
+  it("keeps the login when reading it fails for another reason than damage", async () => {
+    const revoke = vi.fn(() => true);
+    const vault = {
+      list: () => [{ grantId: "google-1", label: "Google", provider: "google-oauth", createdAt: "", updatedAt: "" }],
+      get: () => {
+        throw new Error("database is locked");
+      },
+      revoke,
+    };
+    await expect(revokeMailboxGrant(vault, "google-1")).rejects.toThrow("database is locked");
     expect(revoke).not.toHaveBeenCalled();
   });
 });

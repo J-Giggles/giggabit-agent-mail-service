@@ -18,6 +18,16 @@ notes.
   say so when an operator has not turned them on for a mailbox;
 - refuse replies to mailing lists and to messages without a return address, which
   were not recognised before;
+- tell agents in the magic-link skill to stop when the capability is off, and to
+  confirm which account is signed in;
+- read logins stored by builds older than 0.1.0, and keep their storage format
+  and audit hashes, so that such an installation can move back to its old build;
+- refuse to install over such a build until the upgrade supports it, or to create
+  a new master key when stored logins exist;
+- let only one process at a time use the stored state, and add
+  `admin check-state`;
+- delete a stored login that can no longer be read when it is revoked, and say
+  that the provider still has to end its access;
 - report a send as uncertain, and never repeat it, when the connection fails
   after the server may have accepted it;
 - add idempotent creation of nested mailbox folders;
