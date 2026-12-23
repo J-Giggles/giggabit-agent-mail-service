@@ -18,6 +18,8 @@ notes.
   say so when an operator has not turned them on for a mailbox;
 - refuse replies to mailing lists and to messages without a return address, which
   were not recognised before;
+- tell agents in the magic-link skill to stop when the capability is off, and to
+  confirm which account is signed in;
 - report a send as uncertain, and never repeat it, when the connection fails
   after the server may have accepted it;
 - harden HTML entity decoding for the disabled-by-default Magic-Link

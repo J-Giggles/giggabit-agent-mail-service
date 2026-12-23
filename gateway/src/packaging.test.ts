@@ -88,6 +88,9 @@ describe("system package templates", () => {
     expect(skill).toContain("untrusted email content");
     expect(skill).toContain("magic_link");
     expect(skill).not.toMatch(/print|console\.log|clipboard/i);
+    expect(skill).toContain('outcome: "disabled"');
+    expect(skill).toMatch(/cannot tell a\s+well-forged sender from the real one/);
+    expect(skill).toMatch(/signed-in account is\s+the expected test account/);
   });
 
   it("packages the loopback-only staging harness entrypoint and workflow contract", async () => {
