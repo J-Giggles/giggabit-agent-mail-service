@@ -1,0 +1,77 @@
+import { domainToASCII, domainToUnicode } from "node:url";
+
+const MAX_LENGTH = 1_000;
+const LOCAL_PART = /^[^\s\ufffd\p{C}\p{Default_Ignorable_Code_Point}@,;:<>()[\]"\\]+$/u;
+const DOMAIN = /^(?!.*\p{Default_Ignorable_Code_Point})[\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)*$/u;
+const NUMERIC_HOST = /(?:^|\.)(?:\d+|0x[0-9a-f]*)$/i;
+const QUOTED_NAME = /^"(?:[^"\\]|\\.)*"$/;
+const PLAIN_NAME = /^[^"<>@,;:()\\]*$/;
+/** A comment that every parser reads the same way: one level, with nothing in it that could look like syntax. */
+const SIMPLE_COMMENT = /\([^()"\\<>@,;:]*\)$/;
+
+/**
+ * Returns an address in the exact form to send to, or undefined when the text is anything but one bare address. The
+ * domain comes back in lower-case ASCII. Anything that a later step could turn into a different address is refused.
+ */
+function bareAddress(text: string): string | undefined {
+  const [local = "", domain = "", ...others] = text.split("@");
+  if (others.length > 0 || !LOCAL_PART.test(local) || !DOMAIN.test(domain) || NUMERIC_HOST.test(domain)) return undefined;
+  if (text.normalize("NFKC") !== text) return undefined;
+  const ascii = domainToASCII(domain);
+  const unicode = domainToUnicode(ascii);
+  // Encoded domains must decode to an ordinary name and encode back to the same text.
+  if (!ascii || /(?:^|\.)xn--/.test(unicode) || !DOMAIN.test(unicode) || unicode.normalize("NFKC") !== unicode || domainToASCII(unicode) !== ascii) return undefined;
+  if (/^[\x21-\x7e]+$/.test(domain) && ascii !== domain.toLowerCase()) return undefined;
+  return `${local}@${ascii}`;
+}
+
+/**
+ * Splits "name <address>" or a bare address. The name must be one quoted string, plain words, or the address again,
+ * which some mail programs write there.
+ */
+function addressOf(text: string): string | undefined {
+  if (!text.endsWith(">")) return bareAddress(text);
+  const start = text.lastIndexOf("<");
+  if (start < 0) return undefined;
+  const name = text.slice(0, start).trim();
+  const inner = text.slice(start + 1, -1).trim();
+  return QUOTED_NAME.test(name) || PLAIN_NAME.test(name) || name === inner ? bareAddress(inner) : undefined;
+}
+
+/** Returns the address in a recipient entry that a caller wrote, or undefined unless it is exactly one. */
+export function recipientAddress(entry: string): string | undefined {
+  return entry.length > MAX_LENGTH || /[\r\n\0]/.test(entry) ? undefined : addressOf(entry.trim());
+}
+
+/** What a caller may know about who sent a message. The gateway never sends to this address by itself. */
+export interface SenderInfo {
+  address?: string;
+  /** Present when the message is unusual, so the address may not be the real sender. */
+  warning?: string;
+}
+
+/**
+ * Describes the sender for a caller that has to name the recipient of a reply. Mail programs disagree about unusual From
+ * lines, so the address comes without a warning only when the line is an ordinary one and the mail parser agrees.
+ */
+export function describeSender(fromLine: string | undefined, parsedSender: string | undefined): SenderInfo {
+  const agreed = agreedSender(fromLine, parsedSender);
+  if (agreed) return { address: agreed };
+  const address = parsedSender === undefined ? undefined : recipientAddress(parsedSender);
+  return address
+    ? { address, warning: "The From line is unusual. This address may not be the real sender. Confirm it before you reply." }
+    : { warning: "This message does not have one clear sender. Confirm the address before you reply." };
+}
+
+function agreedSender(fromLine: string | undefined, parsedSender: string | undefined): string | undefined {
+  if (fromLine === undefined || parsedSender === undefined || fromLine.length > MAX_LENGTH) return undefined;
+  const line = fromLine.trim();
+  const withoutComment = line.replace(SIMPLE_COMMENT, "").trim();
+  let address = addressOf(withoutComment);
+  if (!address && withoutComment === line && line.endsWith(">")) {
+    // A comment may also stand between the name and the address.
+    const start = line.lastIndexOf("<");
+    address = addressOf(`${line.slice(0, Math.max(0, start)).trim().replace(SIMPLE_COMMENT, "")}${line.slice(start)}`);
+  }
+  return address && address === bareAddress(parsedSender) ? address : undefined;
+}

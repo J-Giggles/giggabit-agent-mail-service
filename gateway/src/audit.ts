@@ -65,6 +65,18 @@ export class SqliteGatewayAudit {
       .run(event.occurredAt, event.runId, event.nodeId, event.grantId, event.action, targetHash);
   }
 
+  /** Records all of the events or none. One transaction costs one disk write, however many events there are. */
+  recordAll(events: GatewayAuditEvent[]): void {
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      for (const event of events) this.record(event);
+      this.#database.exec("COMMIT");
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   recent(limit = 100): StoredGatewayAuditEvent[] {
     if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 1_000) throw new Error("audit limit is invalid");
     const rows = this.#database

@@ -30,6 +30,7 @@ describe("Gateway reply-loop seam", () => {
       grant_id: "mailbox-1",
       folder: "INBOX",
       message_ref: "human-1",
+      to: ["sender@example.invalid"],
       idempotency_key: "reply-run-1-0001",
       body: "Thanks",
     };
