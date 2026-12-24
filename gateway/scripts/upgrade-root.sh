@@ -290,6 +290,8 @@ recover() {
   unchanged='The old build was put back after an earlier run, and nothing else was changed.'
   # Another step back would be one too many.
   [[ "$action$kind" != rollbackupgrade ]] || pass "The old build is back. The service is $(state_word)."
+  # Going forward would mean the build that was just undone, and that one is gone.
+  [[ "$action$kind" != forwardupgrade ]] || fail "The old build is back. The upgrade was not finished. To start it again: ./scripts/upgrade.sh without an option. The service is $(state_word)."
 }
 
 find_user() {
@@ -355,9 +357,10 @@ stage() {
   digest "$slot/files" > "$slot/program/files.digest"
   digests "$slot" "$slot/program" > "$slot/digests"
 }
-role_of() { cat "$1/role" 2>/dev/null || echo older; }
-# The digests of a slot whose program is in $2.
-digests() { printf '%s\n%s\n' "$(digest "$2")" "$(digest "$1/files")"; }
+# older or newer. Anything else is damage, because a guess could turn a command around.
+role_of() { local role=none; [[ ! -r "$1/role" ]] || role="$(< "$1/role")"; [[ "$role" =~ ^(older|newer)$ ]] && echo "$role" || echo none; }
+# What a slot whose program is in $2 has to keep. The role is part of it.
+digests() { printf '%s\n%s\n%s\n' "$(digest "$2")" "$(digest "$1/files")" "$(role_of "$1")"; }
 
 # The stored data is copied while the service is stopped, so its space is checked before.
 check_state_space() {
@@ -389,9 +392,7 @@ check_state() {
     -p ProtectSystem=strict -p ProtectHome=yes -p "ReadWritePaths=$state_dir" -p LimitCORE=0 -p RuntimeMaxSec=120 \
     "$node" "$checker/dist/admin-main.js" check-state "$@" --state-dir "$state_dir" --operator-config "$policy" </dev/null)" || {
     [[ -z "$report" ]] || say "Stored data: $report"
-    if jq -e '.logins.unreadable > 0' <<< "${report:-null}" >/dev/null 2>&1; then
-      say 'A stored login is damaged. Add the same mailbox grant again with the installed admin command, then upgrade.'
-    fi
+    explain_logins "${report:-null}"
     return 1
   }
   say "Stored data: $report"
@@ -403,6 +404,14 @@ check_state() {
   jq -e ".ok == true and .logins.unreadable == 0 and ($allowed)" <<< "$report" >/dev/null
 }
 
+explain_logins() {
+  if jq -e '.logins.unreadable > 0 and .logins.july + .logins.public == 0' <<< "$1" >/dev/null 2>&1; then
+    say 'No stored login can be read. Check first that the master key belongs to this installation, because new logins would replace the stored ones.'
+    say 'If the key is right, the logins are damaged. Revoke them, add them again with the installed admin command, and run this again.'
+  elif jq -e '.logins.unreadable > 0' <<< "$1" >/dev/null 2>&1; then
+    say 'A stored login is damaged. Add the same mailbox grant again with the installed admin command, and run this again.'
+  fi
+}
 copy_state() {
   runuser -u "$user" -- tar -C "$state_dir" -cf - . | put 600 root:root "$work/state.new"
 }
@@ -432,6 +441,8 @@ main() {
   # Nobody else may open the lock, or they could hold it.
   umask 077
   exec 9> "/run/$name-upgrade.lock"
+  # Also one that an earlier version left open.
+  chmod 600 "/run/$name-upgrade.lock"
   umask 022
   # After a kill, the last command of the earlier run can hold the lock for a moment longer.
   flock -w 5 9 || fail "Another upgrade is running. $unchanged"
@@ -452,13 +463,14 @@ main() {
 
   if [[ "$action" == rollback || "$action" == forward ]]; then
     [[ -d "$previous/program" ]] || fail "There is no other build to go to. $unchanged"
+    # Checked before the role is used, because the role decides which way the command goes.
+    [[ "$(role_of "$previous")" != none && "$(< "$previous/digests")" == "$(digests "$previous" "$previous/program")" ]] ||
+      fail "The other build is damaged, or was saved by an earlier version of this script. $unchanged"
     if [[ "$action$(role_of "$previous")" == rollbacknewer ]]; then
       pass "The earlier build is back already. The service is $(state_word). To go forward again: ./scripts/upgrade.sh --forward"
     elif [[ "$action$(role_of "$previous")" == forwardolder ]]; then
       pass "The newer build is in place already. The service is $(state_word). To go back: ./scripts/upgrade.sh --rollback"
     fi
-    [[ "$(< "$previous/digests")" == "$(digests "$previous" "$previous/program")" ]] ||
-      fail "The other build is damaged. $unchanged"
     check_loads "$previous" || fail "The other build does not run with the installed Node.js. $unchanged"
     to="$(labels_of "$previous/program")"
     new_digest="$(head -n 1 "$previous/digests")"
@@ -499,8 +511,8 @@ main() {
   [[ "$kind" == upgrade ]] || rm -rf -- "$new"
   mkdir "$old" "$old/files"
   save_files "$old/files"
-  digests "$old" "$program" > "$old/digests"
   if [[ "$kind" == rollback ]]; then echo newer; else echo older; fi > "$old/role"
+  digests "$old" "$program" > "$old/digests"
   sync -f "$work"
   temporary=''
   write_record
@@ -554,6 +566,9 @@ main() {
   record_phase=committed
   write_record || { record_phase=started; false; }
   finish
+  # For example after an installation that was cut off at the very end.
+  [[ "$(systemctl is-enabled "$unit" 2>/dev/null)" == enabled ]] ||
+    say "The service does not start by itself when this machine starts. To change that: systemctl enable $unit"
   if [[ "$kind" == rollback ]]; then
     pass "The earlier build is back. The service is $(state_word). To go forward again: ./scripts/upgrade.sh --forward"
   fi

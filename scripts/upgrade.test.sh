@@ -65,6 +65,7 @@ case "$1" in
       User) echo tester ;; ActiveState) cat $s/active ;; SubState) cat $s/sub 2>/dev/null || echo x ;;
       FragmentPath) echo /etc/systemd/system/$name.service ;;
     esac ;;
+  is-enabled) [[ ! -e $s/disabled ]] || { echo disabled; exit 1; }; echo enabled ;;
   stop) if [[ "$2" != $name.service ]]; then kill -KILL "$(cat $s/check-pid 2>/dev/null)" 2>/dev/null; sleep 0.1; exit 0; fi
     [[ ! -e $s/no-stop ]] || exit 1
     rm -f $s/sub; echo inactive > $s/active ;;
@@ -85,6 +86,7 @@ if [[ -e $s/kill-in-check ]]; then
   (exec -a "node /opt/giggabit-agent-mail-service/dist/admin-main.js check-state" sleep 60) >/dev/null 2>&1 9>&- & echo $! > $s/check-pid
   kill -KILL "$(ps -o ppid= $PPID | tr -d ' ')" $PPID; exit 1
 fi
+[[ ! -e $s/all-bad ]] || { echo '{"ok":false,"logins":{"july":0,"public":0,"unreadable":2},"problems":["logins"]}'; exit 1; }
 [[ ! -e $s/bad-state ]] || { echo '{"ok":false,"logins":{"july":1,"public":0,"unreadable":1},"problems":["logins"]}'; exit 1; }
 [[ "$*" != *--adopt-july* ]] || echo july > $s/format
 july=0 public=0; if [[ "$(cat $s/format)" == july ]]; then july=2; else public=2; fi
@@ -324,6 +326,32 @@ review_cases() {
   touch "$t/state/bad-state"; run upgrade next; expect 'a damaged login' FAIL july active
   grep -q 'Add the same mailbox grant again' <<< "$out" || bad 'a damaged login' 'it does not say what to do'
 
+  reset next active july; run upgrade later; run rollback; run upgrade unit; expect 'an upgrade right after a rollback' PASS unit active next
+  run rollback; expect '  and back' PASS next active unit
+  reset july active july; run upgrade next; run rollback; run upgrade later; run rollback; expect 'rollback, a third build, rollback' PASS july active later
+
+  for role in missing empty wrong turned; do
+    reset july active july; run upgrade next
+    case $role in missing) rm "$work/previous/role" ;; empty) : > "$work/previous/role" ;; wrong) echo x > "$work/previous/role" ;; turned) echo newer > "$work/previous/role" ;; esac
+    for command in rollback forward; do run $command; expect "a role that is $role, $command" 'FAIL: The other build is damaged, or was saved by an earlier version of this script. Nothing was changed.' next active; done
+  done
+
+  reset next active july; run upgrade later; touch "$t/state/kill-between-renames" "$t/state/no-exchange"; run upgrade unit
+  [[ "$code" == 137 ]] || bad 'forward after a cut-off upgrade' 'the run was not killed'
+  run forward; expect 'forward after a cut-off upgrade' 'FAIL: The old build is back. The upgrade was not finished. To start it again: ./scripts/upgrade.sh without an option.' later active next
+
+  reset july active july; run upgrade next; touch "$t/state/old-node"
+  run rollback; expect 'a rollback needs no new Node.js' PASS july active next
+  run forward; expect 'going forward needs it' 'FAIL: The new build needs Node.js 24.18.0' july active next; rm "$t/state/old-node"
+  touch "$t/state/all-bad"; run upgrade later; expect 'no readable login at all' FAIL july active
+  grep -q 'Check first that the master key' <<< "$out" || bad 'no readable login at all' 'it does not name the master key'
+  rm "$t/state/all-bad"; chmod 644 "/run/$name-upgrade.lock"; run upgrade later
+  [[ "$(stat -c %a "/run/$name-upgrade.lock")" == 600 ]] || bad 'an older lock file' 'it stays open to others'
+
+  reset july active july; touch "$t/state/disabled"; run upgrade next; expect 'a service that is not enabled' PASS next active july
+  grep -q 'does not start by itself' <<< "$out" || bad 'a service that is not enabled' 'it does not say so'
+  reset july active july; run upgrade next; ! grep -q 'does not start by itself' <<< "$out" || bad 'an enabled service' 'it says that it is not'
+
   user_part
   for command in upgrade rollback; do
     reset july active july; touch "$t/state/kill-between-renames" "$t/state/no-exchange"; run upgrade next
@@ -360,14 +388,17 @@ kill_series() { # CASE FIRST SECOND EXCHANGE, where FIRST is upgrade, rollback, 
     if [[ "$2" == upgrade ]]; then run upgrade next; else run "$2"; fi
     unset KILL_AT COUNT_FILE
     [[ "$code" == 137 ]] || break
-    committed=no; ! grep -q ' committed ' "$work/record" 2>/dev/null || committed=yes
-    [[ -e "$work/record" ]] || ! cmp -s "$program/build" "$t/builds/next/program/build" || [[ "$2" != upgrade ]] || committed=yes
+    # What recovery has to leave: the build before the run, or the one after it once that was committed. Without a
+    # record, the run had not begun or was complete, and whole() checks that nothing is mixed.
+    case "$2" in upgrade | forward) before=july after=next ;; *) before=next after=july ;; esac
+    expected_end=$before
+    if [[ -e "$work/record" ]]; then ! grep -q ' committed ' "$work/record" || expected_end=$after; else expected_end="$(cat "$program/build")"; fi
     case "$3" in
       same) case "$2" in upgrade) run upgrade next; end=next ;; rollback) run rollback; end=july ;; forward) run forward; end=next ;; esac ;;
       back) case "$2" in rollback) run forward; end=next ;; *) run rollback; end=july ;; esac
         [[ -e "$work/record" || "$last" != 'FAIL: There is no other build'* ]] || last=PASS ;;
       none) run upgrade next 0000
-        if [[ "$2" == upgrade ]]; then end=july; [[ $committed == no ]] || end=next; else end="$(cat "$program/build")"; fi
+        end=$expected_end
         [[ "$last" != 'FAIL: The new build changed'* ]] || last=PASS ;;
     esac
     [[ "$last" == PASS* ]] || { bad "$1 killed after command $n" 'the second run did not pass'; continue; }
@@ -383,10 +414,10 @@ double_kills() { # FIRST EXCHANGE
     for ((m = 1; ; m++)); do
       prepare "$1" "$2"
       export COUNT_FILE=$t/count KILL_AT=$n
-      if [[ "$1" == upgrade ]]; then run upgrade next; else run rollback; fi
+      if [[ "$1" == upgrade ]]; then run upgrade next; else run "$1"; fi
       [[ "$code" == 137 && -e "$work/record" ]] || { unset COUNT_FILE KILL_AT; break; }
       end=july; ! grep -q ' committed ' "$work/record" || end=next
-      [[ "$1" == upgrade ]] || { if [[ $end == july ]]; then end=next; else end=july; fi; }
+      [[ "$1" != rollback ]] || { if [[ $end == july ]]; then end=next; else end=july; fi; }
       KILL_AT=$m; run upgrade next 0000; unset COUNT_FILE KILL_AT
       [[ "$code" == 137 ]] || break
       run upgrade next 0000
@@ -418,7 +449,7 @@ case "$2" in
     done
     [[ "${DOUBLES:-yes}" == yes ]] || EXCHANGE=none
     doubles=0
-    for first in ${FIRST:-upgrade rollback}; do [[ "$first" != forward ]] || continue; for exchange in ${EXCHANGE:-yes no}; do [[ "$exchange" == none ]] || double_kills "$first" "$exchange"; done; done
+    for first in ${FIRST:-upgrade rollback forward}; do for exchange in ${EXCHANGE:-yes no}; do [[ "$exchange" == none ]] || double_kills "$first" "$exchange"; done; done
     echo "done: killed the recovery too, in $doubles ways (part $((job + 1)) of $jobs)"
     ;;
 esac

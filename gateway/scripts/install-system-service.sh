@@ -88,7 +88,10 @@ if [ ! -e "$CREDENTIAL" ]; then
   trap 'rm -f "$plaintext"' EXIT HUP INT TERM
   chmod 600 "$plaintext"
   openssl rand 32 > "$plaintext"
-  systemd-creds encrypt --with-key=auto --name=mail-vault-master "$plaintext" "$CREDENTIAL"
+  # Written beside it first, so that an interrupted installation leaves no half key.
+  systemd-creds encrypt --with-key=auto --name=mail-vault-master "$plaintext" "$CREDENTIAL.new"
+  sync "$CREDENTIAL.new"
+  mv "$CREDENTIAL.new" "$CREDENTIAL"
   rm -f "$plaintext"
   trap - EXIT HUP INT TERM
 fi
@@ -105,8 +108,11 @@ install -d -o "$RUNTIME_USER" -g "$RUNTIME_GROUP" -m 700 "$STATE_DIR"
 
 sed -e "s/@TAILSCALE_IP@/$TAILSCALE_IP/g" -e "s/@RUNTIME_USER@/$RUNTIME_USER/g" \
   -e "s/@RUNTIME_GROUP@/$RUNTIME_GROUP/g" "$SOURCE_DIR/systemd/giggabit-agent-mail-service.service.in" \
-  > "/etc/systemd/system/$SERVICE_NAME.service"
-chmod 644 "/etc/systemd/system/$SERVICE_NAME.service"
+  > "/etc/systemd/system/.$SERVICE_NAME.service.new"
+chmod 644 "/etc/systemd/system/.$SERVICE_NAME.service.new"
+# With it in place, install.sh counts this as installed, and upgrade.sh takes over.
+sync "/etc/systemd/system/.$SERVICE_NAME.service.new"
+mv "/etc/systemd/system/.$SERVICE_NAME.service.new" "/etc/systemd/system/$SERVICE_NAME.service"
 systemctl daemon-reload
 systemctl enable --now "$SERVICE_NAME.service"
 systemctl is-active --quiet "$SERVICE_NAME.service"

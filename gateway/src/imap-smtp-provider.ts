@@ -319,8 +319,10 @@ async function folderCreateNamespace(client: ImapFlow) {
   let replies: unknown[];
   try {
     replies = await rawImapReplies(client, "NAMESPACE", false);
-  } catch {
-    throw new FolderCreateRefusal("namespaceUnavailable");
+  } catch (error) {
+    // A refusal is an answer and will not change. Anything else, such as a lost connection, may work the next time.
+    const status = (error as { responseStatus?: unknown } | undefined)?.responseStatus;
+    throw new FolderCreateRefusal(status === "NO" || status === "BAD" ? "unsupportedNamespace" : "namespaceUnavailable");
   }
   if (replies.length !== 1) throw new FolderCreateRefusal("unsupportedNamespace");
 

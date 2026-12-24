@@ -71,7 +71,9 @@ touch "$sandbox/unit"
 expect_refusal 'scripts/upgrade.sh'
 rmdir "$sandbox/service"
 check_installation
-mkdir "$sandbox/.service-upgrade"
+mkdir -p "$sandbox/.service-upgrade/previous"
+expect_refusal 'uninstall.sh'
+rmdir "$sandbox/.service-upgrade/previous"
 check_installation
 touch "$sandbox/.service-upgrade/record"
 expect_refusal 'scripts/upgrade.sh'
