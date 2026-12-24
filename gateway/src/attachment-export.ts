@@ -33,12 +33,12 @@ const FOREIGN_FORMATS = /PK\x05\x06|Rar!\x1a\x07|7z\xbc\xaf\x27\x1c|%!PS|startxr
 const MARKUP = /<(?:script|html|\?php|!doctype|(?:svg|body|iframe|object|embed)[\s/>])/i;
 /**
  * The same for compressed pixels, which look like noise. There, a mark of four bytes occurs by chance in about one of a
- * hundred pictures of 5 MB. These are long enough that it happens in fewer than one of a million.
+ * hundred pictures of 5 MB. These are long enough that it happens in fewer than one of a hundred thousand.
  */
 const FOREIGN_FORMATS_IN_PIXELS = /Rar!\x1a\x07|7z\xbc\xaf\x27\x1c|%!PS-A|startxref|conectix|%[Pp][Dd][Ff][-\s]\d\.\d/;
 const MARKUP_IN_PIXELS = /<(?:script|\?php\s[\s -~]{2}|!doctype|(?:html|body)[\s/>][\s -~]{4}|svg[\s/>][\s -~]{8}|(?:iframe|object|embed)[\s/>])/i;
-/** Some readers look for the start of a PDF only here. */
-const FILE_START = 1_024;
+/** Some readers accept a PDF that starts here. */
+const LAST_PDF_START = 1_024;
 /** A mark can begin or end in the pixels. */
 const MARK_OVERLAP = 16;
 /** Marks that count only at one place. */
@@ -117,10 +117,10 @@ function refuseSecondFormat(text: string): void {
 function refuseSecondFormatInImage(content: Buffer, pixels: [start: number, end: number][]): void {
   const text = content.toString("latin1");
   if (FOREIGN_FORMATS_IN_PIXELS.test(text) || MARKUP_IN_PIXELS.test(text)) invalid();
-  // A ZIP archive that holds a file has all of these, wherever they are.
-  if (["PK\x03\x04", "PK\x01\x02", "PK\x05\x06"].every((mark) => text.includes(mark))) invalid();
+  // A ZIP archive that holds a file has a directory entry and an end record, wherever they are.
+  if (text.includes("PK\x01\x02") && text.includes("PK\x05\x06")) invalid();
   if (FOREIGN_FORMATS_AT.some(([offset, mark]) => text.startsWith(mark, offset))) invalid();
-  const others = [text.slice(0, FILE_START)];
+  const others = [text.slice(0, LAST_PDF_START + MARK_OVERLAP)];
   let offset = 0;
   for (const [start, end] of [...pixels, [text.length, text.length] as const]) {
     others.push(text.slice(Math.max(0, offset - MARK_OVERLAP), start + MARK_OVERLAP));

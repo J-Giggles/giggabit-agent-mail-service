@@ -77,7 +77,8 @@ too.
 
 A file is refused when it contains the marks of a PDF, PostScript, ZIP, RAR, 7z,
 tar, ISO, or VHD file, or, for an image, common HTML, SVG, or PHP markup. Short
-marks also occur by chance in compressed pixels, so there only longer ones count.
+marks also occur by chance in compressed pixels. After the first 1,024 bytes, only
+longer marks count there, and a ZIP file only when its directory is there too.
 This stops common files that are valid in two formats, not every possible one. Keep
 the file's name and type when you pass it on.
 

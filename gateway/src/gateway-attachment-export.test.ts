@@ -421,7 +421,7 @@ describe("Attachment export type checks", () => {
 
   // Short marks occur by chance in compressed pixels, in about one of a hundred pictures of 5 MB.
   it.each([["png", pngOfPixels], ["jpeg", jpegOfPixels]] as const)("accepts large %s pictures whatever their pixels happen to spell", async (_name, build) => {
-    const chance = ["%PDF", "%pDf", "%PDF-1", "%!PS", "PK\x05\x06", "PK\x01\x02", "<svg ", "<SVG>", "<html", "<?php", "<bOdy>"];
+    const chance = ["%PDF", "%pDf", "%PDF-1", "%!PS", "PK\x05\x06", "<svg ", "<SVG>", "<html", "<?php", "<bOdy>"];
     for (let seed = 1; seed <= 24; seed += 1) {
       const pixels = noise(5_000_000, seed);
       // Each picture has one of them for certain, somewhere in its pixels, and one has them all.
@@ -437,6 +437,7 @@ describe("Attachment export type checks", () => {
     ["a PDF without a header", "startxref"],
     ["PostScript", "%!PS-Adobe-3.0"],
     ["a ZIP archive", zip],
+    ["a ZIP archive with a damaged file header", zip.subarray(4)],
     ["a RAR archive", "Rar!\x1a\x07\x01\x00"],
     ["a 7z archive", "7z\xbc\xaf\x27\x1c"],
     ["a script", "<script>/*"],
@@ -450,9 +451,18 @@ describe("Attachment export type checks", () => {
   });
 
   it("refuses short marks at the start of a file, and between the scans of a jpeg", async () => {
-    const early = noise(100_000, 1);
-    early.write("%PDF", 500, "latin1");
-    await expectRefused(pngOfPixels(early), "invalid_content");
+    // Some PDF readers accept a start at byte 1,024 at the latest.
+    for (const position of [600, 1_022, 1_024]) {
+      const early = pngOf(pngHeader(2_000, 1_500), pngChunk("IDAT", noise(100_000, 1)), END);
+      // Zeros around the mark, and a new checksum.
+      early.write("\0%PDF\0", position - 1, "latin1");
+      early.writeUInt32BE(crc32(early.subarray(37, 41 + 100_000)), 41 + 100_000);
+      await expectRefused(asPng(early), "invalid_content");
+    }
+    // The mark begins before the pixels and ends in them.
+    const comment = segment(0xfe, Buffer.alloc(2_000));
+    const scan = Buffer.concat([segment(0xda, Buffer.from("0101003f%P", "latin1")), Buffer.from("DF"), Buffer.alloc(100)]);
+    await expectRefused(asJpeg(jpegOf(comment, frame(1, 1), scan)), "invalid_content");
     await expectRefused(asJpeg(jpegOf(frame(1, 1, 0xc2), SCAN, segment(0xfe, "%PDF"), SCAN)), "invalid_content");
     await expectRefused(asJpeg(jpegOf(frame(1, 1), SCAN, segment(0xfe, "x<svg "))), "invalid_content");
   });
