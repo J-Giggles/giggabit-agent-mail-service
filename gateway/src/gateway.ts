@@ -575,7 +575,7 @@ export class HostMailGateway {
       if (input.action === "inspect") {
         if (!this.#quarantine || !this.#attachmentInspector) throw new Error("sandboxed attachment inspection is unavailable");
         const attachmentRef = requiredString(input, "attachment_ref");
-        const attachment = this.#quarantine.resolve(principal.runId, attachmentRef);
+        const attachment = this.#quarantine.resolveForGrant(principal.runId, grantId, attachmentRef);
         const inspection = await this.#attachmentInspector.inspect(attachment.path);
         await this.#record(principal, grantId, "attachments.inspect", attachmentRef);
         return {

@@ -92,6 +92,11 @@ function safeFilename(filename: string): string {
   return value && value !== "." && value !== ".." ? value : "attachment.bin";
 }
 
+/** Two mailboxes can have the same attachment reference, because it names only the folder and the message. */
+function handleKey(attachmentRef: string, grantId: string | undefined): string {
+  return JSON.stringify([grantId ?? null, attachmentRef]);
+}
+
 export class AttachmentQuarantine {
   readonly #runs = new Map<string, QuarantineRun>();
   readonly #lifetimeMs: number;
@@ -173,8 +178,9 @@ export class AttachmentQuarantine {
       expires_at: new Date(Math.min(this.#now().getTime() + this.#lifetimeMs, run.endsAt)).toISOString(),
       ...(input.grantId === undefined ? {} : { grant_id: input.grantId }),
     };
-    const previous = run.handles.get(input.attachmentRef);
-    run.handles.set(input.attachmentRef, attachment);
+    const key = handleKey(input.attachmentRef, input.grantId);
+    const previous = run.handles.get(key);
+    run.handles.set(key, attachment);
     if (previous) await this.#remove(run, previous.path);
     return attachment;
   }
@@ -213,18 +219,19 @@ export class AttachmentQuarantine {
     if (!this.#runs.has(runId)) await rmdir(join(this.#root, runId)).catch(() => undefined);
   }
 
-  resolve(runId: string, attachmentRef: string): QuarantinedAttachment {
+  /** An attachment that was stored for a mailbox grant is found only with that grant. */
+  resolve(runId: string, attachmentRef: string, grantId?: string): QuarantinedAttachment {
     assertId("runId", runId);
     assertAttachmentRef(attachmentRef);
-    const attachment = this.#runs.get(runId)?.handles.get(attachmentRef);
+    const attachment = this.#runs.get(runId)?.handles.get(handleKey(attachmentRef, grantId));
     if (!attachment) throw new Error("quarantined attachment handle was not found for this run");
     return attachment;
   }
 
   /** Resolves an unexpired attachment only for the run and mailbox grant that downloaded it. */
   resolveForGrant(runId: string, grantId: string, attachmentRef: string): QuarantinedAttachment {
-    const attachment = this.resolve(runId, attachmentRef);
-    if (attachment.grant_id !== grantId || new Date(attachment.expires_at).getTime() <= this.#now().getTime()) {
+    const attachment = this.resolve(runId, attachmentRef, grantId);
+    if (new Date(attachment.expires_at).getTime() <= this.#now().getTime()) {
       throw new Error("quarantined attachment handle was not found for this grant");
     }
     return attachment;
@@ -286,8 +293,8 @@ export class AttachmentQuarantine {
   #forgetPath(path: string): void {
     for (const run of this.#runs.values()) {
       run.files.delete(path);
-      for (const [attachmentRef, attachment] of run.handles) {
-        if (attachment.path === path) run.handles.delete(attachmentRef);
+      for (const [key, attachment] of run.handles) {
+        if (attachment.path === path) run.handles.delete(key);
       }
     }
   }

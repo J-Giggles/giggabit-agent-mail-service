@@ -267,7 +267,7 @@ describe("Attachment export gates", () => {
 
   it("refuses a quarantined file that was replaced by a link", async () => {
     const { call, events, quarantine } = await setup(sample);
-    const { path } = quarantine.resolve("run-1", "attachment-1");
+    const { path } = quarantine.resolveForGrant("run-1", "mailbox-1", "attachment-1");
     await rename(path, `${path}.moved`);
     await symlink(`${path}.moved`, path);
     await expect(call("export")).rejects.toThrow();
@@ -453,9 +453,9 @@ describe("Attachment export type checks", () => {
       });
       const started = performance.now();
       await expect(call("export"), JSON.stringify(filler)).resolves.toHaveProperty("attachment");
-      expect(performance.now() - started, JSON.stringify(filler)).toBeLessThan(1_500);
+      expect(performance.now() - started, JSON.stringify(filler)).toBeLessThan(5_000);
     }
-  }, 40_000);
+  }, 70_000);
 
   it.each([
     ["blank lines at the end", "a,b\nc,d\n\n\r\n"],

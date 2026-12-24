@@ -43,7 +43,8 @@ notes.
 - accept full-length IMAP attachment references in quarantine, which previously
   refused references over 128 characters, so that downloads and previews from
   ordinary mailboxes work;
-- run at most two malware scans at once, and limit what quarantine keeps;
+- run at most two malware scans at once, and keep at most 100 MiB in quarantine for
+  one run and 300 MiB in total, also when export is off;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - make verification fail closed when required tools are missing;

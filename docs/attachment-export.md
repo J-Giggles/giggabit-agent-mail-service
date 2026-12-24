@@ -38,8 +38,9 @@ change the policy.
 
 ## Turn it off
 
-Delete the file, or set `enabled` to `false`, and restart the service. Agents then
-no longer see the export action. Files that they already received stay with them.
+Delete the file, or set `enabled` to `false`, and restart the service. The other
+settings can stay in the file. Agents then no longer see the export action. Files
+that they already received stay with them.
 
 The policy has a file of its own, so it does not get in the way when you go back to a
 version without export. That version does not read the file, and simply has export
@@ -109,7 +110,7 @@ attachment reference. A successful export is `attachments.export`. A refusal is
 | --- | --- |
 | `not_enabled` | The policy does not allow this grant. |
 | `unavailable` | This run and grant hold no current attachment with that reference. |
-| `busy` | This run already has an export in progress, two others are running, or too many scans are waiting. The agent can retry. |
+| `busy` | This run already has an export in progress, two others are running, or too many scans are waiting. Trying again later can work. |
 | `too_large` | The file exceeds `max_bytes`. |
 | `type_not_allowed` | The filename extension is not on the list. |
 | `type_mismatch` | The declared MIME type does not match the extension. |
@@ -118,5 +119,5 @@ attachment reference. A successful export is `attachments.export`. A refusal is
 | `infected` | ClamAV raised an alert. |
 | `internal_error` | The export failed for another reason. |
 
-The agent sees only a generic failure. If the record cannot be written, nothing
+The agent sees only a generic failure, also for `busy`. The audit log has the reason. If the record cannot be written, nothing
 is exported.

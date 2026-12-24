@@ -65,6 +65,9 @@ describe("Operator Configuration file seam", () => {
     // Without its own file, export is off.
     await expect(readOperatorConfig(path)).resolves.toEqual({});
     await expect(read({ enabled: false })).resolves.toEqual({});
+    // Switching it off means changing only this word in the documented example.
+    await expect(read({ enabled: false, grant_ids: ["example-mail"], max_bytes: 5242880 })).resolves.toEqual({});
+    await expect(read({ enabled: false, grant_ids: [], max_bytes: 0 })).resolves.toEqual({});
     await expect(read({ enabled: true, grant_ids: ["test-grant"] })).resolves.toEqual({
       attachmentExportPolicy: { grantIds: ["test-grant"] },
     });

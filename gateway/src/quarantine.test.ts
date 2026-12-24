@@ -138,8 +138,9 @@ describe("Attachment quarantine seam", () => {
       quarantine.store({ runId, attachmentRef, filename: "a", contentType: "text/plain", content: Buffer.alloc(size) });
     await store("run-1", "a", 60);
     await expect(store("run-1", "b", 60)).rejects.toThrow("quarantine is full");
-    // The same attachment again replaces the first copy.
     await store("run-1", "b", 40);
+    // Until a new copy has passed the scan, both copies need space.
+    await expect(store("run-1", "b", 40)).rejects.toThrow("quarantine is full");
     await expect(store("run-2", "a", 60)).rejects.toThrow("quarantine is full");
     await quarantine.cleanupRun("run-1");
     // What is still being scanned counts too.
@@ -160,6 +161,21 @@ describe("Attachment quarantine seam", () => {
         runId: "run-1", attachmentRef: "a", filename: "a", contentType: "text/plain", content: Buffer.alloc(90),
       })).rejects.toThrow("failed malware scanning");
     }
+  });
+
+  it("keeps attachments of two mailboxes apart when their references are the same", async () => {
+    const root = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-quarantine-"));
+    temporaryDirectories.push(root);
+    const quarantine = new AttachmentQuarantine({ root, scanner: { scan: async () => ({ clean: true }) } });
+    const store = (grantId: string) => quarantine.store({
+      runId: "run-1", grantId, attachmentRef: "a", filename: "a", contentType: "text/plain", content: Buffer.from(grantId),
+    });
+    const first = await store("mailbox-1");
+    const second = await store("mailbox-2");
+    expect(quarantine.resolveForGrant("run-1", "mailbox-1", "a")).toBe(first);
+    expect(quarantine.resolveForGrant("run-1", "mailbox-2", "a")).toBe(second);
+    expect(existsSync(first.path)).toBe(true);
+    expect(() => quarantine.resolve("run-1", "a")).toThrow("not found");
   });
 
   describe("runs that end", () => {
@@ -186,6 +202,18 @@ describe("Attachment quarantine seam", () => {
       await quarantine.store(file("run-2", "a", 90));
       expect(await readdir(root)).toEqual(["run-2"]);
       expect(() => quarantine.resolve("run-1", "a")).toThrow("not found");
+    });
+
+    it("removes the files of such a run at the regular cleanup, and leaves the others", async () => {
+      let now = new Date("2026-07-11T10:00:00.000Z");
+      const { quarantine, root } = await setup({ now: () => now });
+      await quarantine.store({ ...file("run-1", "a"), run: quarantine.track("run-1", "2026-07-11T11:00:00.000Z") });
+      await quarantine.store({ ...file("run-2", "a"), run: quarantine.track("run-2", "2026-07-11T18:00:00.000Z") });
+      now = new Date("2026-07-11T11:00:00.000Z");
+      await quarantine.cleanupExpired();
+      expect(await readdir(root)).toEqual(["run-2"]);
+      expect(() => quarantine.resolve("run-1", "a")).toThrow("not found");
+      expect(quarantine.resolve("run-2", "a")).toBeDefined();
     });
 
     it("keeps nothing that arrives after the run has ended", async () => {

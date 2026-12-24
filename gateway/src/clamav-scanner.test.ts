@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { ClamAvScanner } from "./clamav-scanner.js";
+import { ScannerBusyError } from "./quarantine.js";
 
 describe("ClamAV scanner", () => {
   it("fails closed on scanner errors and distinguishes infected attachments", async () => {
@@ -75,6 +76,12 @@ describe("ClamAV scanner", () => {
     expect(most).toBe(2);
     // Beyond the queue, a scan is refused at once.
     const results = await Promise.allSettled(Array.from({ length: 40 }, () => scanner.scan("/quarantine/a")));
-    expect(results.some((result) => result.status === "rejected")).toBe(true);
+    const refused = results.flatMap((result) => (result.status === "rejected" ? [result.reason as unknown] : []));
+    // Two run and 16 wait.
+    expect(refused).toHaveLength(22);
+    for (const reason of refused) {
+      expect(reason).toBeInstanceOf(ScannerBusyError);
+      expect(reason).toMatchObject({ reason: "busy" });
+    }
   });
 });

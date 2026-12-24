@@ -34,7 +34,8 @@ const configSchema = z.object({
  */
 const EXPORT_POLICY_FILE = "attachment-export.json";
 const exportSchema = z.union([
-  z.object({ enabled: z.literal(false) }).strict(),
+  // The other settings may stay and are not checked, so that switching export off changes one word and always works.
+  z.object({ enabled: z.literal(false), grant_ids: z.unknown().optional(), max_bytes: z.unknown().optional() }).strict(),
   z.object({
     enabled: z.literal(true),
     grant_ids: z.array(z.string().trim().min(1).max(128)).min(1),
