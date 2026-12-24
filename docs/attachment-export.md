@@ -59,7 +59,10 @@ until its quarantine expires.
 ## What is accepted
 
 The filename extension, the declared MIME type, and the content must all match
-one row. A generic type such as `application/octet-stream` is refused.
+one row. A generic type such as `application/octet-stream` is refused. For CSV, the
+other types that mail programs declare are accepted too, such as
+`application/vnd.ms-excel`, which Windows uses when Excel is installed. The content
+decides: a real Excel file is refused under any name and type.
 
 | Type | Content check |
 | --- | --- |
@@ -73,9 +76,10 @@ pixels on a side. Progressive JPEG scans and compressed PNG metadata are limited
 too.
 
 A file is refused when it contains the marks of a PDF, PostScript, ZIP, RAR, 7z,
-tar, ISO, or VHD file, or, for an image, common HTML, SVG, or PHP markup. This
-stops common files that are valid in two formats, not every possible one. Keep the
-file's name and type when you pass it on.
+tar, ISO, or VHD file, or, for an image, common HTML, SVG, or PHP markup. Short
+marks also occur by chance in compressed pixels, so there only longer ones count.
+This stops common files that are valid in two formats, not every possible one. Keep
+the file's name and type when you pass it on.
 
 These checks refuse some legitimate files. Open those in your mail client.
 Examples are phone photos that store a video or second picture after the image,

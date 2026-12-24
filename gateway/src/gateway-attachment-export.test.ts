@@ -1,3 +1,4 @@
+import { createCipheriv } from "node:crypto";
 import { mkdtemp, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,6 +73,37 @@ const asCsv = (content: Buffer | string): Fixture => ({
   contentType: "text/csv",
   content: Buffer.from(content),
 });
+
+const EXCEL = "application/vnd.ms-excel";
+/** The start of an old Excel file, and the parts of a new one: a file header, its directory entry, and the end record. */
+const xls = Buffer.concat([Buffer.from("d0cf11e0a1b11ae1", "hex"), Buffer.alloc(504)]);
+const zip = Buffer.concat([
+  Buffer.from("PK\x03\x04", "latin1"), Buffer.alloc(26), Buffer.from("xl/workbook.xml"),
+  Buffer.from("PK\x01\x02", "latin1"), Buffer.alloc(42), Buffer.from("xl/workbook.xml"),
+  emptyZip,
+]);
+
+/** Repeatable noise, which is what compressed pixels look like. */
+function noise(size: number, seed: number): Buffer {
+  const key = Buffer.alloc(32);
+  key.writeUInt32BE(seed);
+  return createCipheriv("aes-256-ctr", key, Buffer.alloc(16)).update(Buffer.alloc(size));
+}
+const withMarks = (pixels: Buffer, marks: (Buffer | string)[]) => {
+  marks.forEach((mark, index) => Buffer.from(mark as string, "latin1").copy(pixels, 5_000 + index * 1_000));
+  return pixels;
+};
+const pngOfPixels = (pixels: Buffer) => {
+  // Several chunks, as most programs write them.
+  const chunks = [];
+  for (let offset = 0; offset < pixels.length; offset += 65_536) chunks.push(pngChunk("IDAT", pixels.subarray(offset, offset + 65_536)));
+  return asPng(pngOf(pngHeader(2_000, 1_500, "0802000000"), pngChunk("tEXt", Buffer.from("Comment\0Synthetic")), ...chunks, END));
+};
+const jpegOfPixels = (pixels: Buffer) => {
+  // In a scan, 0xff is always followed by a zero.
+  for (let offset = pixels.indexOf(0xff); offset >= 0; offset = pixels.indexOf(0xff, offset + 1)) pixels[offset] = 0xfe;
+  return asJpeg(jpegOf(segment(0xe1, "Exif\0\0x"), frame(4_000, 3_000), segment(0xda, Buffer.from("0101003f00", "hex")), pixels));
+};
 
 const sample = asCsv("name,value\nsynthetic,1\n");
 
@@ -385,6 +417,70 @@ describe("Attachment export type checks", () => {
       const { call } = await setup(fixture);
       await expect(call("export")).resolves.toMatchObject({ action: "export" });
     }
+  });
+
+  // Short marks occur by chance in compressed pixels, in about one of a hundred pictures of 5 MB.
+  it.each([["png", pngOfPixels], ["jpeg", jpegOfPixels]] as const)("accepts large %s pictures whatever their pixels happen to spell", async (_name, build) => {
+    const chance = ["%PDF", "%pDf", "%PDF-1", "%!PS", "PK\x05\x06", "PK\x01\x02", "<svg ", "<SVG>", "<html", "<?php", "<bOdy>"];
+    for (let seed = 1; seed <= 24; seed += 1) {
+      const pixels = noise(5_000_000, seed);
+      // Each picture has one of them for certain, somewhere in its pixels, and one has them all.
+      const marks = seed === 24 ? chance : [chance[seed % chance.length]!];
+      const { call } = await setup(build(withMarks(pixels, marks)), { policy: { grantIds: ["mailbox-1"], maxBytes: MAX_ATTACHMENT_EXPORT_BYTES } });
+      await expect(call("export"), JSON.stringify(marks)).resolves.toMatchObject({ action: "export" });
+    }
+  }, 60_000);
+
+  it.each<[string, Buffer | string]>([
+    ["a PDF", "%PDF-1.7\n"],
+    ["a PDF with a loose header", "%pdf 1.4"],
+    ["a PDF without a header", "startxref"],
+    ["PostScript", "%!PS-Adobe-3.0"],
+    ["a ZIP archive", zip],
+    ["a RAR archive", "Rar!\x1a\x07\x01\x00"],
+    ["a 7z archive", "7z\xbc\xaf\x27\x1c"],
+    ["a script", "<script>/*"],
+    ["PHP", "<?php /*"],
+    ["HTML", "<html><p>text"],
+    ["an SVG", "<svg onload=x>"],
+    ["a frame", "<iframe src=x>"],
+  ])("still refuses pictures with %s among their pixels", async (_name, mark) => {
+    await expectRefused(pngOfPixels(withMarks(noise(100_000, 1), [mark])), "invalid_content");
+    await expectRefused(jpegOfPixels(withMarks(noise(100_000, 1), [mark])), "invalid_content");
+  });
+
+  it("refuses short marks at the start of a file, and between the scans of a jpeg", async () => {
+    const early = noise(100_000, 1);
+    early.write("%PDF", 500, "latin1");
+    await expectRefused(pngOfPixels(early), "invalid_content");
+    await expectRefused(asJpeg(jpegOf(frame(1, 1, 0xc2), SCAN, segment(0xfe, "%PDF"), SCAN)), "invalid_content");
+    await expectRefused(asJpeg(jpegOf(frame(1, 1), SCAN, segment(0xfe, "x<svg "))), "invalid_content");
+  });
+
+  it.each([EXCEL, "application/csv", "application/x-csv", "text/x-csv", "text/comma-separated-values", "text/x-comma-separated-values"])(
+    "accepts a CSV that is declared as %s, and returns it as text/csv",
+    async (contentType) => {
+      const { call } = await setup({ ...sample, contentType });
+      await expect(call("export")).resolves.toMatchObject({ attachment: { content_type: "text/csv" } });
+    },
+  );
+
+  it.each<[string, Buffer | string]>([
+    ["an old Excel file", xls],
+    ["a new Excel file", zip],
+    ["an Excel file in XML", '<?xml version="1.0"?>\n<?mso-application progid="Excel.Sheet"?>\n<Workbook/>\n'],
+    ["a web page with a table", "<table><tr><td>a,b</td></tr></table>\n"],
+    ["a spreadsheet link file", 'ID;P\nC;K"x"\n'],
+  ])("refuses %s, by its content and by its name", async (_name, content) => {
+    await expectRefused({ ...asCsv(content), contentType: EXCEL }, "invalid_content");
+    for (const filename of ["a.xls", "a.xlsx", "a.xlsm"]) {
+      await expectRefused({ filename, contentType: EXCEL, content: Buffer.from(content) }, "type_not_allowed");
+    }
+  });
+
+  it("does not accept the Excel label for a picture, or a general label for a CSV", async () => {
+    await expectRefused({ ...asPng(png), contentType: EXCEL }, "type_mismatch");
+    await expectRefused({ ...sample, contentType: "application/octet-stream" }, "type_mismatch");
   });
 
   it.each<[string, Buffer | string]>([

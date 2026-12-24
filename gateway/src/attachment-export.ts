@@ -28,8 +28,19 @@ const MAX_JPEG_SCANS = 100;
 /** A viewer may go over every pixel once for each scan. */
 const MAX_JPEG_SCAN_PIXELS = 2_000_000_000;
 const MAX_COMPRESSED_METADATA = 16;
-/** Marks of formats that other programs find by searching inside a file. PDF is checked without regard to case. */
-const FOREIGN_FORMATS = ["PK\x05\x06", "Rar!\x1a\x07", "7z\xbc\xaf\x27\x1c", "%!PS", "startxref", "conectix"];
+/** Marks of formats that other programs find by searching inside a file, and common web markup. */
+const FOREIGN_FORMATS = /PK\x05\x06|Rar!\x1a\x07|7z\xbc\xaf\x27\x1c|%!PS|startxref|conectix|%[Pp][Dd][Ff]/;
+const MARKUP = /<(?:script|html|\?php|!doctype|(?:svg|body|iframe|object|embed)[\s/>])/i;
+/**
+ * The same for compressed pixels, which look like noise. There, a mark of four bytes occurs by chance in about one of a
+ * hundred pictures of 5 MB. These are long enough that it happens in fewer than one of a million.
+ */
+const FOREIGN_FORMATS_IN_PIXELS = /Rar!\x1a\x07|7z\xbc\xaf\x27\x1c|%!PS-A|startxref|conectix|%[Pp][Dd][Ff][-\s]\d\.\d/;
+const MARKUP_IN_PIXELS = /<(?:script|\?php\s[\s -~]{2}|!doctype|(?:html|body)[\s/>][\s -~]{4}|svg[\s/>][\s -~]{8}|(?:iframe|object|embed)[\s/>])/i;
+/** Some readers look for the start of a PDF only here. */
+const FILE_START = 1_024;
+/** A mark can begin or end in the pixels. */
+const MARK_OVERLAP = 16;
 /** Marks that count only at one place. */
 const FOREIGN_FORMATS_AT = [[257, "ustar"], [32_769, "CD001"]] as const;
 const COMPRESSED_METADATA = new Set(["iCCP", "iTXt", "zTXt"]);
@@ -63,12 +74,17 @@ interface ExportType {
   check(content: Buffer): Omit<ExportableAttachment, "contentType"> | void;
 }
 
+/** Windows declares a CSV file as Excel when Excel is installed. The content decides, so a real Excel file is refused. */
+const CSV_ALIASES = [
+  "application/vnd.ms-excel", "application/csv", "application/x-csv", "text/x-csv", "text/comma-separated-values",
+  "text/x-comma-separated-values",
+];
 const JPEG: ExportType = { contentType: "image/jpeg", aliases: ["image/jpg"], check: checkJpeg };
 const EXPORT_TYPES = new Map<string, ExportType>([
   ["png", { contentType: "image/png", check: checkPng }],
   ["jpg", JPEG],
   ["jpeg", JPEG],
-  ["csv", { contentType: "text/csv", check: checkCsv }],
+  ["csv", { contentType: "text/csv", aliases: CSV_ALIASES, check: checkCsv }],
 ]);
 
 function invalid(): never {
@@ -84,21 +100,35 @@ export function checkExportableAttachment(input: AttachmentToCheck): ExportableA
   if (declared !== type.contentType && !type.aliases?.includes(declared)) {
     throw new AttachmentExportRefusal("type_mismatch");
   }
-  refuseSecondFormat(input.content);
   const details = type.check(input.content);
   return { contentType: type.contentType, ...details };
 }
 
 /** Refuses a file with the marks of another common format, which another program could open instead. */
-function refuseSecondFormat(content: Buffer): void {
-  if (FOREIGN_FORMATS.some((mark) => content.includes(mark, 0, "latin1"))) invalid();
-  if (FOREIGN_FORMATS_AT.some(([offset, mark]) => content.toString("latin1", offset, offset + mark.length) === mark)) invalid();
-  if (/%pdf/i.test(content.toString("latin1"))) invalid();
+function refuseSecondFormat(text: string): void {
+  if (FOREIGN_FORMATS.test(text)) invalid();
+  if (FOREIGN_FORMATS_AT.some(([offset, mark]) => text.startsWith(mark, offset))) invalid();
 }
 
-/** Refuses common web markup in an image, which a misconfigured web server or browser could run. */
-function refuseMarkup(content: Buffer): void {
-  if (/<(?:script|html|\?php|!doctype|(?:svg|body|iframe|object|embed)[\s/>])/i.test(content.toString("latin1"))) invalid();
+/**
+ * Does the same for an image, and refuses web markup, which a misconfigured web server or browser could run. Short marks
+ * count everywhere but in the compressed pixels, given as the start and end of each part.
+ */
+function refuseSecondFormatInImage(content: Buffer, pixels: [start: number, end: number][]): void {
+  const text = content.toString("latin1");
+  if (FOREIGN_FORMATS_IN_PIXELS.test(text) || MARKUP_IN_PIXELS.test(text)) invalid();
+  // A ZIP archive that holds a file has all of these, wherever they are.
+  if (["PK\x03\x04", "PK\x01\x02", "PK\x05\x06"].every((mark) => text.includes(mark))) invalid();
+  if (FOREIGN_FORMATS_AT.some(([offset, mark]) => text.startsWith(mark, offset))) invalid();
+  const others = [text.slice(0, FILE_START)];
+  let offset = 0;
+  for (const [start, end] of [...pixels, [text.length, text.length] as const]) {
+    others.push(text.slice(Math.max(0, offset - MARK_OVERLAP), start + MARK_OVERLAP));
+    offset = end;
+  }
+  // The byte between the parts is in no mark.
+  const rest = others.join("\0");
+  if (FOREIGN_FORMATS.test(rest) || MARKUP.test(rest)) invalid();
 }
 
 /** Bounds the memory that a viewer needs. Many expand every pixel to four samples, whatever the file holds. */
@@ -108,11 +138,11 @@ function checkDimensions(width: number, height: number, bytesPerPixel: number): 
 }
 
 function checkPng(content: Buffer): void {
-  refuseMarkup(content);
   if (!content.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) invalid();
   let offset = 8;
   let previous = "";
-  let sawData = false;
+  /** From the first chunk of pixel data to the last. */
+  let pixels: [start: number, end: number] | undefined;
   let compressed = 0;
   for (;;) {
     if (offset + 12 > content.length) invalid();
@@ -128,11 +158,11 @@ function checkPng(content: Buffer): void {
       if (!PNG_BIT_DEPTHS.get(data[9]!)?.includes(data[8]!) || data[10] !== 0 || data[11] !== 0 || data[12]! > 1) invalid();
     } else if (type === "IDAT") {
       // Pixel data must be one unbroken run.
-      if (sawData && previous !== "IDAT") invalid();
-      sawData = true;
+      if (pixels && previous !== "IDAT") invalid();
+      pixels = [pixels?.[0] ?? offset, end];
     } else if (type === "IEND") {
-      if (length !== 0 || !sawData || end !== content.length) invalid();
-      return;
+      if (length !== 0 || !pixels || end !== content.length) invalid();
+      return refuseSecondFormatInImage(content, [pixels]);
     } else if (!PNG_METADATA.has(type)) {
       invalid();
     } else if (COMPRESSED_METADATA.has(type)) {
@@ -146,11 +176,10 @@ function checkPng(content: Buffer): void {
 }
 
 function checkJpeg(content: Buffer): void {
-  refuseMarkup(content);
   if (content.length < 4 || content.readUInt16BE(0) !== 0xffd8) invalid();
   let offset = 2;
   let pixels = 0;
-  let scans = 0;
+  const scans: [start: number, end: number][] = [];
   for (;;) {
     if (content[offset] !== 0xff) invalid();
     while (content[offset] === 0xff) offset += 1;
@@ -169,15 +198,17 @@ function checkJpeg(content: Buffer): void {
       checkDimensions(data.readUInt16BE(3), data.readUInt16BE(1), 4);
       pixels = data.readUInt16BE(3) * data.readUInt16BE(1);
     } else if (marker === 0xda) {
-      scans += 1;
-      if (pixels === 0 || scans > MAX_JPEG_SCANS || pixels * scans > MAX_JPEG_SCAN_PIXELS) invalid();
-      offset = skipJpegScan(content, offset);
+      const end = skipJpegScan(content, offset);
+      scans.push([offset, end]);
+      if (pixels === 0 || scans.length > MAX_JPEG_SCANS || pixels * scans.length > MAX_JPEG_SCAN_PIXELS) invalid();
+      offset = end;
     } else if (![0xc4, 0xdb, 0xdd, 0xfe].includes(marker) && (marker < 0xe0 || marker > 0xef)) {
       // Only tables, restart intervals, comments, and application data may surround the image.
       invalid();
     }
   }
-  if (scans === 0 || offset !== content.length) invalid();
+  if (scans.length === 0 || offset !== content.length) invalid();
+  refuseSecondFormatInImage(content, scans);
 }
 
 /** Entropy-coded data runs to the next marker other than a stuffed 0xff byte, fill, or a restart marker. */
@@ -327,6 +358,7 @@ function withoutTrailingLines(text: string): string {
 }
 
 function checkCsv(content: Buffer): Omit<ExportableAttachment, "contentType"> {
+  refuseSecondFormat(content.toString("latin1"));
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(content);
