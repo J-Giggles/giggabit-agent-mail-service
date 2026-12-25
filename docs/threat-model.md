@@ -11,7 +11,8 @@
 ## Trusted boundary
 
 One operator administers one Production Host and its Mailbox Grants. Enrolled
-agent runs inside that Administrative Trust Domain may use connected grants.
+agent runs inside that Administrative Trust Domain may use connected grants, except
+those that the operator closed to all agents.
 The service does not provide per-agent grant authorization and is not
 multi-tenant.
 
@@ -30,6 +31,13 @@ attachments are untrusted.
 - The service and its stored data belong to a system account of their own.
 - Credentials are encrypted at rest and never supplied through agent-visible
   arguments or environment variables.
+- The optional account page answers only the operator's own tailnet devices, needs a
+  passkey that root registered, and asks for it again before each change. A one-time
+  code of a root command opens it without a passkey, for 15 minutes. Its limits
+  are in [the account page guide](account-page.md).
+- An account that was added on the account page, or with `add-account`, is closed to
+  agents until the operator opens it. The `add-password`, `add-google`, and
+  `add-microsoft` commands add open accounts.
 - HTML is sanitized; remote content is not loaded; links are not opened
   automatically; attachments fail closed through ClamAV and bubblewrap.
 - Messages are parsed in child processes with size, time, memory, and concurrency

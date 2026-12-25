@@ -85,6 +85,10 @@ check_installation "$sandbox/state" "$sandbox/credential"
 ln -s /etc/passwd "$sandbox/state/audit.sqlite"
 expect_refusal 'something else than files'
 rm "$sandbox/state/audit.sqlite"
+mkdir "$sandbox/fake"
+printf '#!/bin/sh\nexit 1\n' > "$sandbox/fake/find"
+chmod 755 "$sandbox/fake/find"
+PATH="$sandbox/fake:$PATH" expect_refusal 'could not be looked through'
 
 # Giving the stored data away replaces every file, whatever its name is and whoever owns it, and drops everything else.
 chown() { :; }

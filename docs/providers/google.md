@@ -9,8 +9,8 @@ project supplies no shared client ID, secret, consent screen, or verification.
 4. Create a Desktop OAuth client.
 5. Run `giggabit-agent-mail-service-admin add-google` in a visible local
    terminal.
-6. Enter your client ID and enter the client secret only at the echo-disabled
-   prompt. Complete consent and MFA in the browser.
+6. Enter your client ID. Enter the client secret only when asked for it; nothing
+   that you type there appears on the screen. Complete consent and MFA in the browser.
 
 The gateway starts a temporary loopback callback, uses PKCE, requests offline
 access, and stores provider credentials only in the encrypted vault. It does

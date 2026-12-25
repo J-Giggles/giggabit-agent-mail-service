@@ -47,6 +47,8 @@ export interface MailServerEndpoint {
 export interface MailboxConnection {
   mailboxAddress: string;
   username: string;
+  /** Only where the server for sending wants another name than the one for reading. */
+  smtpUsername?: string;
   password?: string;
   accessToken?: string;
   imap: MailServerEndpoint;
@@ -193,7 +195,7 @@ function createSmtpTransport(connection: MailboxConnection) {
   const implicitTls = connection.smtp.secure || connection.smtp.port === 465;
   const auth = connection.accessToken
     ? { type: "OAuth2" as const, user: connection.username, accessToken: connection.accessToken }
-    : { user: connection.username, pass: connection.password ?? "" };
+    : { user: connection.smtpUsername ?? connection.username, pass: connection.password ?? "" };
   return createTransport({
     host: connection.smtp.host,
     port: connection.smtp.port,

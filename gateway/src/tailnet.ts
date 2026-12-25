@@ -12,6 +12,15 @@ export interface TailnetNodeIdentity {
   nodeName: string;
 }
 
+/** A device of a person. userId is the Tailscale user it belongs to. */
+export interface TailnetPerson {
+  nodeId: string;
+  userId: string;
+  /** What Tailscale calls the device and the person, for a question to the operator. */
+  device: string;
+  person: string;
+}
+
 export interface TailscaleCliVerifierOptions {
   lookup?: (peerIp: string) => Promise<string>;
   lookupLocal?: () => Promise<string>;
@@ -54,6 +63,11 @@ async function lookupLocalWithCli(): Promise<string> {
   return stdout;
 }
 
+/** User IDs can be larger than a number can hold exactly, so they stay as they were written. */
+function keepWholeIds(key: string, value: unknown, context?: { source?: string }): unknown {
+  return key === "ID" && typeof value === "number" ? context?.source ?? String(value) : value;
+}
+
 function nodeIdentity(node: unknown): TailnetNodeIdentity {
   if (!node || typeof node !== "object") throw new Error("tailnet node identity could not be verified");
   const fields = node as { StableID?: unknown; ID?: unknown; Name?: unknown; DNSName?: unknown };
@@ -91,6 +105,29 @@ export class TailscaleCliVerifier implements TailnetIdentityVerifier {
       throw new Error("tailnet peer identity could not be verified");
     }
     return nodeIdentity((value as { Node?: unknown }).Node);
+  }
+
+  /** Whether an address can belong to a Tailscale device at all. It asks nobody. */
+  isPeer(peerIp: string): boolean {
+    return isTailnetIp(normalizePeerIp(peerIp));
+  }
+
+  /** Refuses tagged devices, because those belong to no person. */
+  async identifyPerson(rawPeerIp: string): Promise<TailnetPerson> {
+    const peerIp = normalizePeerIp(rawPeerIp);
+    if (!isTailnetIp(peerIp)) throw new Error("request did not originate from a tailnet peer");
+    try {
+      const { Node: node, UserProfile: profile } = JSON.parse(await this.#lookup(peerIp), keepWholeIds) as {
+        Node?: { Tags?: unknown }; UserProfile?: { ID?: unknown; LoginName?: unknown };
+      };
+      const tags = node?.Tags;
+      const userId = String(profile?.ID);
+      if ((Array.isArray(tags) && tags.length > 0) || !/^[1-9][0-9]{0,29}$/.test(userId)) throw new Error();
+      const { nodeId, nodeName } = nodeIdentity(node);
+      return { nodeId, userId, device: nodeName, person: typeof profile?.LoginName === "string" ? profile.LoginName : "" };
+    } catch {
+      throw new Error("tailnet peer is not a device of a person");
+    }
   }
 
   async identifyLocal(): Promise<TailnetNodeIdentity> {

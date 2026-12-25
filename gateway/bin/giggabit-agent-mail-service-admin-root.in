@@ -1,5 +1,11 @@
 #!/bin/sh
 set -u
+# These talk to the running service, so it keeps running.
+case "${1:-}" in
+  accounts | test-account | test-accounts | reconnect | add-account | allow-agents | stop-agents | page-setup | page-off | page-code | add-device | remove-device)
+    exec @NODE_BIN@ /opt/giggabit-agent-mail-service/dist/operator-cli.js "$@"
+    ;;
+esac
 was_active=no
 if systemctl is-active --quiet giggabit-agent-mail-service.service; then
   was_active=yes

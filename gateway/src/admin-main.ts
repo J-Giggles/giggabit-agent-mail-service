@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
+import { settleAccounts } from "./account-manager.js";
+import { openAccountStore } from "./account-store.js";
 import { MailCircuitBreaker, SqliteMailCircuitStateStore } from "./circuit-breaker.js";
 import { SqliteGatewayAudit } from "./audit.js";
 import { deriveAuditKey } from "./audit-key.js";
@@ -21,37 +22,14 @@ import { defaultOutboundLimits, readOutboundLimits } from "./outbound-limits.js"
 import { ProviderVerificationHarness, VerificationTestFolderError } from "./provider-verification.js";
 import { checkState } from "./state-check.js";
 import { lockState, StateInUseError } from "./state-lock.js";
+import { PromptCancelled, TerminalPrompt } from "./terminal-prompt.js";
 import { CredentialVault, type MailboxSecret } from "./vault.js";
 
 const input = process.stdin;
 const output = process.stdout;
-let prompt: ReturnType<typeof createInterface> | undefined;
-
-function prompter(): ReturnType<typeof createInterface> {
-  prompt ??= createInterface({ input, output });
-  return prompt;
-}
-
-async function ask(label: string, fallback?: string): Promise<string> {
-  const suffix = fallback ? ` [${fallback}]` : "";
-  const value = (await prompter().question(`${label}${suffix}: `)).trim();
-  const answer = value || fallback;
-  if (!answer) throw new Error(`${label} is required`);
-  return answer;
-}
-
-async function askSecret(label: string): Promise<string> {
-  const hide = input.isTTY && output.isTTY;
-  if (hide) execFileSync("stty", ["-echo"], { stdio: ["inherit", "inherit", "inherit"] });
-  try {
-    const value = await prompter().question(`${label}: `);
-    output.write("\n");
-    if (!value) throw new Error(`${label} is required`);
-    return value;
-  } finally {
-    if (hide) execFileSync("stty", ["echo"], { stdio: ["inherit", "inherit", "inherit"] });
-  }
-}
+const prompt = new TerminalPrompt(input, output);
+const ask = (label: string, fallback?: string) => prompt.ask(label, fallback);
+const askSecret = (label: string) => prompt.askSecret(label);
 
 function port(value: string): number {
   const parsed = Number.parseInt(value, 10);
@@ -243,20 +221,42 @@ export async function googleAuthorization(
   return token.refresh_token;
 }
 
-function store(vault: CredentialVault, details: Awaited<ReturnType<typeof mailboxDetails>>, provider: string, auth: MailboxSecret["auth"]): void {
-  vault.put({
+/** Replaces the login of an account that is there already. It stays closed to agents if it was, and keeps its limits. */
+export function store(
+  vault: CredentialVault, closedVault: CredentialVault, results: string, details: Awaited<ReturnType<typeof mailboxDetails>>, provider: string,
+  auth: MailboxSecret["auth"],
+): void {
+  const target = closedVault.list().some((grant) => grant.grantId === details.grantId) ? closedVault : vault;
+  let outboundLimits = defaultOutboundLimits(provider);
+  let smtpUsername: string | undefined;
+  try {
+    outboundLimits = readOutboundLimits(target, details.grantId) ?? outboundLimits;
+    const old = target.get(details.grantId);
+    // iCloud wants another name for sending, and this command does not ask for it.
+    if (old?.username === details.username && typeof old.smtpUsername === "string") smtpUsername = old.smtpUsername;
+  } catch {
+    // The stored login is damaged, and this repairs it.
+  }
+  target.put({
     grantId: details.grantId,
     label: details.label,
     provider,
     secret: {
       mailboxAddress: details.mailboxAddress,
       username: details.username,
+      ...(smtpUsername ? { smtpUsername } : {}),
       imap: details.imap,
       smtp: details.smtp,
       auth,
-      outboundLimits: defaultOutboundLimits(provider),
+      outboundLimits: { ...outboundLimits },
     },
   });
+  // The last test was one of the former login.
+  if (existsSync(results)) {
+    const store = openAccountStore(results);
+    store.forgetCheck(details.grantId);
+    store.close();
+  }
 }
 
 const REVOCATION_MESSAGES = {
@@ -308,9 +308,11 @@ async function run(stateDirectory: string): Promise<void> {
 
   const masterKey = readSystemdCredential("mail-vault-master");
   const vault = new CredentialVault({ databasePath: join(stateDirectory, "vault.sqlite"), masterKey });
+  const closedVault = new CredentialVault({ databasePath: join(stateDirectory, "closed-accounts.sqlite"), masterKey });
   try {
     if (command === "check-state") {
       const report = await checkState(vault, stateDirectory, {
+        closed: closedVault,
         adoptJuly: process.argv.includes("--adopt-july"),
         operatorConfig: commandOption(process.argv, "--operator-config"),
       });
@@ -320,22 +322,29 @@ async function run(stateDirectory: string): Promise<void> {
     }
     // Without one readable login the service cannot start, so a new one would not help. Ask before the provider does.
     if (command?.startsWith("add-")) requireReadableLogins(vault);
+    settleAccounts(vault, closedVault);
     if (command === "list") {
       for (const grant of vault.list()) output.write(`${grant.grantId}\t${grant.provider}\t${grant.label}\n`);
+      for (const grant of closedVault.list()) output.write(`${grant.grantId}\t${grant.provider}\t${grant.label}\tclosed to agents\n`);
       return;
     }
     if (command === "revoke") {
       const grantId = await ask("Grant ID to revoke");
-      output.write(REVOCATION_MESSAGES[await revokeMailboxGrant(vault, grantId)]);
+      const closed = closedVault.list().some((grant) => grant.grantId === grantId);
+      // The prompt stays open, so that one Ctrl+C does not stop between the provider and the stored login.
+      output.write(REVOCATION_MESSAGES[await revokeMailboxGrant(closed ? closedVault : vault, grantId)]);
       return;
     }
     if (command === "verify") {
       const grantId = await ask("Grant ID to verify");
-      const grant = vault.list().find((item) => item.grantId === grantId);
+      prompt.close();
+      // An account that is closed to agents can be verified too.
+      const home = closedVault.list().some((item) => item.grantId === grantId) ? closedVault : vault;
+      const grant = home.list().find((item) => item.grantId === grantId);
       if (!grant) throw new Error("mailbox grant was not found");
-      const connections = new VaultMailboxConnectionSource({ vault });
+      const connections = new VaultMailboxConnectionSource({ vault: home });
       const connection = await connections.getConnection(grantId);
-      const outboundLimits = readOutboundLimits(vault, grantId);
+      const outboundLimits = readOutboundLimits(home, grantId);
       const provider = new ImapSmtpProvider({
         grant: {
           grantId,
@@ -367,7 +376,7 @@ async function run(stateDirectory: string): Promise<void> {
     if (command === "add-password") {
       const details = await mailboxDetails(undefined, mailboxOverrides);
       const password = await askSecret("Mailbox password or app password");
-      store(vault, details, "imap-smtp", { type: "password", password });
+      store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "imap-smtp", { type: "password", password });
       output.write("Mailbox grant stored in the encrypted vault. Restart the gateway to activate it.\n");
       return;
     }
@@ -382,8 +391,9 @@ async function run(stateDirectory: string): Promise<void> {
         smtpSecure: "no",
       }, mailboxOverrides);
       const clientId = await ask("Your Microsoft public-client application ID");
+      prompt.close();
       const refreshToken = await microsoftDeviceAuthorization(clientId, tenant);
-      store(vault, details, "microsoft-oauth", {
+      store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "microsoft-oauth", {
         type: "oauth2",
         tokenEndpoint: `${microsoftOAuthBase(tenant)}/token`,
         clientId,
@@ -404,7 +414,7 @@ async function run(stateDirectory: string): Promise<void> {
       const clientId = await ask("Your Google desktop OAuth client ID");
       const clientSecret = await askSecret("Your Google desktop OAuth client secret");
       const refreshToken = await googleAuthorization(clientId, clientSecret);
-      store(vault, details, "google-oauth", {
+      store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "google-oauth", {
         type: "oauth2",
         tokenEndpoint: "https://oauth2.googleapis.com/token",
         clientId,
@@ -417,6 +427,7 @@ async function run(stateDirectory: string): Promise<void> {
     throw new Error("command must be list, check-state, revoke, verify, add-password, add-microsoft, add-google, or reset-circuit");
   } finally {
     masterKey.fill(0);
+    closedVault.close();
     vault.close();
   }
 }
@@ -434,6 +445,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         process.exitCode = 3;
         return;
       }
+      if (error instanceof PromptCancelled) {
+        // Every command asks first and changes something only afterwards.
+        process.stderr.write("Cancelled. Nothing was changed.\n");
+        process.exitCode = 130;
+        return;
+      }
       if (error instanceof OperatorError) {
         process.stderr.write(`${error.message}\n`);
         process.exitCode = 1;
@@ -442,5 +459,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       process.stderr.write("giggabit-agent-mail-service-admin could not complete the requested operation.\n");
       process.exitCode = 1;
     })
-    .finally(() => prompt?.close());
+    .finally(() => prompt.close());
 }

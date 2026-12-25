@@ -56,6 +56,7 @@ fake runuser <<'FAKE'
 shift 3
 if [[ "$1" == tar && -e @T@/state/no-space ]]; then echo part; exit 1; fi
 [[ "$1" != du || ! -e @T@/state/no-du ]] || exit 1
+[[ "$1" != find || ! -e @T@/state/no-find ]] || exit 1
 exec "$@"
 FAKE
 for command in openssl systemd-creds tailscale bwrap clamscan setfacl; do fake "$command" <<< $'#!/bin/sh\nexit 0'; done
@@ -71,9 +72,13 @@ fake chown <<'FAKE'
 case "${*: -1}" in
   /var/lib/giggabit-agent-mail-service) [[ ! -e @T@/state/no-chown-${2%%:*} ]] || { [[ ! -e @T@/state/extra-draft ]] || mkdir -p /var/lib/giggabit-agent-mail-service/.renewed/deep; exit 1; }; echo "${2%%:*}" > @T@/state/owner ;;
   /var/lib/giggabit-agent-mail-service/*) [[ "$(cat @T@/state/owner)" == root ]] || echo 'copy in an open folder' >> @T@/state/unsafe ;;
-  /etc/giggabit-agent-mail-service) [[ "$1" == -hR && "$2" == root:* ]] && echo "${2#*:}" > @T@/state/policy-group ;;
+  /etc/giggabit-agent-mail-service) echo "$1 $2" >> @T@/state/policy-chowns; [[ "$2" == root:* ]] && echo "${2#*:}" > @T@/state/policy-group ;;
   *) exec /usr/bin/chown "$@" ;;
 esac
+FAKE
+fake stat <<'FAKE'
+#!/usr/bin/bash
+if [[ "$*" == '-c %U /var/lib/giggabit-agent-mail-service' ]]; then cat @T@/state/owner; else exec /usr/bin/stat "$@"; fi
 FAKE
 fake id <<'FAKE'
 #!/usr/bin/bash
@@ -125,6 +130,7 @@ if [[ -e $s/kill-in-check ]]; then
 fi
 [[ ! -e $s/extra-link ]] || { rm $s/extra-link; ln -s /nowhere /var/lib/giggabit-agent-mail-service/audit.sqlite; }
 [[ ! -e $s/all-bad ]] || { echo '{"ok":false,"logins":{"july":0,"public":0,"unreadable":2},"problems":["logins"]}'; exit 1; }
+[[ ! -e $s/bad-closed ]] || { echo '{"ok":false,"logins":{"july":2,"public":0,"unreadable":0},"closed_accounts":{"readable":1,"unreadable":1},"problems":["closed_accounts"]}'; exit 1; }
 [[ ! -e $s/bad-state ]] || { echo '{"ok":false,"logins":{"july":1,"public":0,"unreadable":1},"problems":["logins"]}'; exit 1; }
 [[ "$*" != *--adopt-july* ]] || echo july > $s/format
 july=0 public=0; if [[ "$(cat $s/format)" == july ]]; then july=2; else public=2; fi
@@ -308,6 +314,31 @@ account_cases() {
   rm "/var/lib/$name/audit.sqlite" || bad 'stored data with a link' 'the link is gone'
   expect 'stored data with a link' 'FAIL: The stored data contains something else than files. Nothing was changed.' july active
   ! grep -qE '^(stop|start)' "$t/state/log" || bad 'stored data with a link' 'the service was touched'
+  # A renewal of the certificate must not stop the way back.
+  reset july active july; touch "$t/state/no-start-next"; run upgrade next
+  grep -q "^stop $name-certificate.service$" "$t/state/log" || bad 'the renewal of the certificate' 'it was not stopped before going back'
+  # The folder of the policy changes hands before what is in it, and is closed to others.
+  reset v010 active public; chmod 755 "/etc/$name"; run upgrade next
+  [[ "$last" == PASS* && "$(head -n 1 "$t/state/policy-chowns")" == "-h root:$account" && "$(stat -c %a "/etc/$name")" == 750 ]] || bad 'the folder of the policy' 'it was not closed first'
+  # Whoever goes back has to know whose data it is then.
+  owner_said() { grep -c '^The stored data belongs to the user tester again\.$' <<< "$out" || true; }
+  reset july active july; run upgrade next; [[ "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'it is named after an upgrade'
+  for _ in 1 2; do run rollback; [[ "$last" == PASS* && "$(owner_said)" == 1 ]] || bad 'the owner of the stored data' 'it is not named after going back'; done
+  run forward; [[ "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'it is named after going forward'
+  touch "$t/state/no-start-later"; run upgrade later; [[ "$last" == FAIL* && "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'it is named although nothing changed'
+  reset july active july; touch "$t/state/no-start-next"; run upgrade next; [[ "$last" == FAIL* && "$(owner_said)" == 1 ]] || bad 'the owner of the stored data' 'it is not named after a failed upgrade'
+  reset july active july; touch "$t/state/no-useradd"; run upgrade next
+  [[ "$last" == FAIL* && "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'it is named although the data stayed where it was'
+  # Recovery hands the data back, and then the upgrade goes on.
+  reset july active july; touch "$t/state/kill-between-renames" "$t/state/no-exchange"; run upgrade next
+  [[ "$code" == 137 && "$(cat "$t/state/owner")" == "$account" ]] || bad 'the owner of the stored data' 'the run was not killed after the hand-over'
+  run upgrade next; [[ "$last" == PASS* && "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'the former one is named at the end'
+  # A build without the account page runs as the user of the agents, who must not read its settings.
+  reset july active july; run upgrade next
+  for file in operator-page.json page-certificate.pem page-key.pem; do echo x > "/etc/$name/$file"; chmod 640 "/etc/$name/$file"; done
+  page_modes() { stat -c %a "/etc/$name"/{operator-page.json,page-certificate.pem,page-key.pem} | sort -u; }
+  run rollback; [[ "$last" == PASS* && "$(page_modes)" == 600 ]] || bad 'the settings of the account page' 'an older build could read them'
+  run forward; [[ "$last" == PASS* && "$(page_modes)" == 640 ]] || bad 'the settings of the account page' 'the service cannot read them again'
   # Undo also works when something else than files appears meanwhile.
   reset july active july; run upgrade next; touch "$t/state/extra-link" "$t/state/bad-state"; run rollback
   expect 'a link that appears during a rollback' 'FAIL: The new build cannot read everything' next active july
@@ -347,6 +378,12 @@ check_cases() {
   run upgrade next; expect 'a running admin command' 'FAIL: An admin command is running. Finish it first. Nothing was changed.' july active
   ! grep -qE '^(stop|start)' "$t/state/log" || bad 'a running admin command' 'the service was touched'
   kill %% 2>/dev/null; wait 2>/dev/null || true
+  reset next active july; (exec -a "node $program/dist/operator-cli.js page-setup" sleep 30) & sleep 0.2
+  run upgrade later; expect 'a running command of the account page' 'FAIL: An admin command is running. Finish it first. Nothing was changed.' next active
+  kill %% 2>/dev/null; wait 2>/dev/null || true
+  reset next active july; touch "$t/state/bad-closed"; run upgrade later; expect 'a damaged login of a closed account' FAIL next active
+  grep -q 'closed to agents has a damaged login' <<< "$out" || bad 'a damaged login of a closed account' 'it does not say what to do'
+  reset july active july
   [[ "$(stat -c %a "/run/$name-upgrade.lock")" == 600 ]] || bad 'the lock' 'other users can hold it'
   (exec 8> "/run/$name-upgrade.lock"; flock 8; run upgrade next; [[ "$last" == 'FAIL: Another upgrade is running'* ]]) || bad 'two upgrades at once' 'the second was not refused'
   whole 'two upgrades at once' july active
@@ -397,6 +434,15 @@ stored_data_cases() {
   run upgrade next; expect 'too little space for the stored data' 'FAIL: There is not enough free space' july active
   ! grep -qE '^(stop|start)' "$t/state/log" || bad 'too little space for the stored data' 'the service was touched'
   umount /opt; rm "/var/lib/$name/large"
+  # Where the stored data has a file system of its own.
+  reset july active july; mount -t tmpfs -o size=100M tmpfs "/var/lib/$name"
+  echo state > "/var/lib/$name/outbound-state.sqlite"; head -c 60M /dev/zero > "/var/lib/$name/large"
+  run upgrade next; expect 'too little space beside the stored data' "FAIL: There is not enough free space in /var/lib/$name for" july active
+  ! grep -qE '^(stop|start)' "$t/state/log" || bad 'too little space beside the stored data' 'the service was touched'
+  umount "/var/lib/$name"
+  reset july active july; touch "$t/state/no-find"; run upgrade next
+  expect 'stored data that cannot be looked through' 'FAIL: The stored data could not be looked through. Nothing was changed.' july active
+  ! grep -qE '^(stop|start)' "$t/state/log" || bad 'stored data that cannot be looked through' 'the service was touched'
 
   reset july active july
   { closed=0; bash -p -- "$t/script" upgrade "$t/payload-next" "${payload_digests[next]}" 100.64.0.1 2>&1 || closed=$?; echo "$closed" > "$t/code"; } | true

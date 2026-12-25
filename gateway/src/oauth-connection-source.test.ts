@@ -46,6 +46,9 @@ describe("OAuth provider connection seam", () => {
     });
     const source = new VaultMailboxConnectionSource({ vault, fetch });
 
+    // Calls at the same time share one renewal, because the provider may accept the old token only once.
+    const together = await Promise.all([1, 2, 3].map(() => source.getConnection("google-mailbox")));
+    expect(new Set(together.map((connection) => connection.accessToken)).size).toBe(1);
     await expect(source.getConnection("google-mailbox")).resolves.toMatchObject({
       mailboxAddress: "owner@example.invalid",
       username: "owner@example.invalid",
