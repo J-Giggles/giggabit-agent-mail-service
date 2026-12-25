@@ -33,6 +33,9 @@ notes.
   test, reconnect password accounts, and add new ones. A login is saved only after
   reading and sending both worked. A new account is closed to agents until the
   operator opens it. The page is off until `page-setup`. See `docs/account-page.md`;
+- `add-password`, `add-google`, and `add-microsoft` add new accounts closed to agents,
+  too. Open one with `allow-agents`. Signing in again to an existing account keeps it
+  open or closed, as it was;
 - run the service under its own system account, `giggabit-mail`. An upgrade
   creates the account and hands the stored data over, and `upgrade.sh --rollback`
   hands it back. The `acl` package is a new requirement;

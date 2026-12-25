@@ -13,7 +13,7 @@ const actions = {
     label: z.string().max(60), address: z.string().max(254), username: z.string().max(254).optional(), imap: mailServer, smtp: mailServer, password: z.string().max(1_024),
   }).strict(),
   "accounts/agents": z.object({ account, allowed: z.boolean() }).strict(),
-  "reconnect/password": z.object({ account, imap: mailServer, smtp: mailServer, password: z.string().max(1_024) }).strict(),
+  "reconnect/password": z.object({ account, username: z.string().max(254).optional(), imap: mailServer, smtp: mailServer, password: z.string().max(1_024) }).strict(),
 };
 export type ActionName = keyof typeof actions;
 

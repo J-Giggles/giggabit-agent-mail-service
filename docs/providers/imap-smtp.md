@@ -30,7 +30,8 @@ Before running the admin verification command, provision one selectable
 folder named `Agent Gateway Test` in the provider and make Drafts and Trash
 available. Verification uses their existing mailboxes and reports folder
 creation as `unsupported (unpinned namespace)`. Restart the service after
-verification.
+verification. No agent may use a new account until you run
+`giggabit-agent-mail-service-admin allow-agents primary-mail`.
 
 Provider-specific passwords, app-password policy, quotas, and account recovery
 remain the operator's responsibility.

@@ -221,19 +221,43 @@ export async function googleAuthorization(
   return token.refresh_token;
 }
 
-/** Replaces the login of an account that is there already. It stays closed to agents if it was, and keeps its limits. */
+/** An error whose message helps the operator and holds nothing private. */
+class OperatorError extends Error {}
+
+/** An ID stands for one mailbox. Another one under the same ID would take over whether agents may use it. */
+export function refuseOtherMailbox(vault: CredentialVault, closedVault: CredentialVault, grantId: string, mailboxAddress: string): void {
+  for (const shelf of [vault, closedVault]) {
+    let stored: unknown;
+    try {
+      stored = shelf.get(grantId)?.mailboxAddress;
+    } catch {
+      // Nobody can tell whose damaged login this is, and adding it again repairs it.
+    }
+    if (typeof stored === "string" && stored.toLowerCase() !== mailboxAddress.toLowerCase()) {
+      throw new OperatorError("This ID belongs to another mail address already. Choose another ID. Nothing was changed.");
+    }
+  }
+}
+
+/**
+ * Stores a login. An account that is there already keeps its limits and stays open or closed to agents. A new one is
+ * closed. Returns whether agents may use it.
+ */
 export function store(
   vault: CredentialVault, closedVault: CredentialVault, results: string, details: Awaited<ReturnType<typeof mailboxDetails>>, provider: string,
   auth: MailboxSecret["auth"],
-): void {
-  const target = closedVault.list().some((grant) => grant.grantId === details.grantId) ? closedVault : vault;
+): boolean {
+  refuseOtherMailbox(vault, closedVault, details.grantId, details.mailboxAddress);
+  const target = vault.list().some((grant) => grant.grantId === details.grantId) ? vault : closedVault;
   let outboundLimits = defaultOutboundLimits(provider);
   let smtpUsername: string | undefined;
   try {
     outboundLimits = readOutboundLimits(target, details.grantId) ?? outboundLimits;
     const old = target.get(details.grantId);
-    // iCloud wants another name for sending, and this command does not ask for it.
-    if (old?.username === details.username && typeof old.smtpUsername === "string") smtpUsername = old.smtpUsername;
+    // iCloud wants another name for sending, and this command does not ask for it. It belongs to that server and login name.
+    const sender = (old?.smtp as { host?: unknown } | undefined)?.host;
+    const sameSender = old?.username === details.username && typeof sender === "string" && sender.toLowerCase() === details.smtp.host.toLowerCase();
+    if (sameSender && typeof old?.smtpUsername === "string") smtpUsername = old.smtpUsername;
   } catch {
     // The stored login is damaged, and this repairs it.
   }
@@ -257,6 +281,13 @@ export function store(
     store.forgetCheck(details.grantId);
     store.close();
   }
+  return target === vault;
+}
+
+function sayStored(kind: string, grantId: string, open: boolean): void {
+  output.write(`${kind} stored in the encrypted vault. Restart the gateway to activate it.\n`);
+  if (open) output.write(`Agents may use this account, as before. To stop that, run this when the service runs again: giggabit-agent-mail-service-admin stop-agents ${grantId}\n`);
+  else output.write(`No agent may use this account yet. To let agents use it, run this when the service runs again: giggabit-agent-mail-service-admin allow-agents ${grantId}\n`);
 }
 
 const REVOCATION_MESSAGES = {
@@ -275,9 +306,6 @@ async function main(): Promise<void> {
     release();
   }
 }
-
-/** An error whose message helps the operator and holds nothing private. */
-class OperatorError extends Error {}
 
 function requireReadableLogins(vault: CredentialVault): void {
   const labels = Object.values(vault.checkLogins().labels);
@@ -375,9 +403,10 @@ async function run(stateDirectory: string): Promise<void> {
     }
     if (command === "add-password") {
       const details = await mailboxDetails(undefined, mailboxOverrides);
+      refuseOtherMailbox(vault, closedVault, details.grantId, details.mailboxAddress);
       const password = await askSecret("Mailbox password or app password");
-      store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "imap-smtp", { type: "password", password });
-      output.write("Mailbox grant stored in the encrypted vault. Restart the gateway to activate it.\n");
+      const open = store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "imap-smtp", { type: "password", password });
+      sayStored("Mailbox grant", details.grantId, open);
       return;
     }
     if (command === "add-microsoft") {
@@ -390,16 +419,17 @@ async function run(stateDirectory: string): Promise<void> {
         smtpPort: "587",
         smtpSecure: "no",
       }, mailboxOverrides);
+      refuseOtherMailbox(vault, closedVault, details.grantId, details.mailboxAddress);
       const clientId = await ask("Your Microsoft public-client application ID");
       prompt.close();
       const refreshToken = await microsoftDeviceAuthorization(clientId, tenant);
-      store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "microsoft-oauth", {
+      const open = store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "microsoft-oauth", {
         type: "oauth2",
         tokenEndpoint: `${microsoftOAuthBase(tenant)}/token`,
         clientId,
         refreshToken,
       });
-      output.write("Microsoft mailbox grant stored in the encrypted vault. Restart the gateway to activate it.\n");
+      sayStored("Microsoft mailbox grant", details.grantId, open);
       return;
     }
     if (command === "add-google") {
@@ -411,17 +441,18 @@ async function run(stateDirectory: string): Promise<void> {
         smtpPort: "465",
         smtpSecure: "yes",
       }, mailboxOverrides);
+      refuseOtherMailbox(vault, closedVault, details.grantId, details.mailboxAddress);
       const clientId = await ask("Your Google desktop OAuth client ID");
       const clientSecret = await askSecret("Your Google desktop OAuth client secret");
       const refreshToken = await googleAuthorization(clientId, clientSecret);
-      store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "google-oauth", {
+      const open = store(vault, closedVault, join(stateDirectory, "accounts.sqlite"), details, "google-oauth", {
         type: "oauth2",
         tokenEndpoint: "https://oauth2.googleapis.com/token",
         clientId,
         clientSecret,
         refreshToken,
       });
-      output.write("Google mailbox grant stored in the encrypted vault. Restart the gateway to activate it.\n");
+      sayStored("Google mailbox grant", details.grantId, open);
       return;
     }
     throw new Error("command must be list, check-state, revoke, verify, add-password, add-microsoft, add-google, or reset-circuit");

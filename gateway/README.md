@@ -16,6 +16,9 @@ giggabit-agent-mail-service-admin verify
 giggabit-agent-mail-service-admin reset-circuit
 ```
 
+A new account is closed to agents. Start the service, then open the account with
+`giggabit-agent-mail-service-admin allow-agents ID`.
+
 For repeatable hosted-mail onboarding, non-secret connection metadata may be
 prefilled while the password remains an echo-disabled prompt:
 

@@ -59,7 +59,7 @@ function requiredString(value: JsonValue | undefined, label: string): string {
   return value;
 }
 
-function endpoint(value: JsonValue | undefined, label: string): MailServerEndpoint {
+export function storedEndpoint(value: JsonValue | undefined, label: string): MailServerEndpoint {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`mailbox ${label} is invalid`);
   const host = requiredString(value.host, `${label}.host`);
   const port = value.port;
@@ -105,8 +105,8 @@ export function parseSecret(secret: MailboxSecret): ParsedMailboxSecret {
     mailboxAddress: requiredString(secret.mailboxAddress, "mailboxAddress"),
     username: requiredString(secret.username, "username"),
     ...(secret.smtpUsername === undefined ? {} : { smtpUsername: requiredString(secret.smtpUsername, "smtpUsername") }),
-    imap: endpoint(secret.imap, "imap"),
-    smtp: endpoint(secret.smtp, "smtp"),
+    imap: storedEndpoint(secret.imap, "imap"),
+    smtp: storedEndpoint(secret.smtp, "smtp"),
     auth: parseAuth(secret.auth),
   };
 }

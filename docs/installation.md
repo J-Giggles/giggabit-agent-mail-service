@@ -44,6 +44,12 @@ giggabit-agent-mail-service-admin add-password
 giggabit-agent-mail-service-admin verify
 ```
 
+No agent may use a new account until you open it. With the service running:
+
+```bash
+giggabit-agent-mail-service-admin allow-agents ID
+```
+
 Follow the relevant guide under [`docs/providers/`](providers/). Password and
 app-password input is echo-disabled. OAuth consent and MFA remain in the
 provider page. Never paste those values into chat, issues, logs, or config.

@@ -50,12 +50,20 @@ When one server fails for several accounts, the page says so once.
 This works for accounts with a password (IMAP). Google and Microsoft accounts are
 reconnected with `add-google` and `add-microsoft`, with the same ID as before.
 
-Enter the password, and check the server names and ports. The new login is tested
-first. If reading or sending fails, the old login stays. The account keeps its ID,
+First check the stored mail servers and the login name. If the mailbox has moved to
+another provider, enter the new provider's servers there. Then enter the password. It
+goes only to the servers that you confirmed. The new login is tested first. If reading
+or sending fails, the old login stays. The account keeps its ID,
 its limits, and its permissions, so agents continue with it.
 
 A connection is always encrypted before the password is sent, and the certificate is
-always checked. Neither can be turned off.
+always checked. Neither can be turned off. Only a mail server on this machine itself,
+stored with the `add-password` command as `localhost`, `127.0.0.1`, or `::1`, is used
+without encryption, by agents and by the test. If that mail server is not running, another
+program on this machine could take its port and receive the stored password.
+
+A damaged login cannot be reconnected on the page. Add the account again with the admin
+command and the same ID.
 
 ## Add an account
 
@@ -65,8 +73,13 @@ ends all app-specific passwords, so the account needs a new one then.
 
 A new account starts closed: no agent can use it. **Let agents use it** opens it to
 every agent that may use this service, and **Don't let agents use it** closes it
-again. There are no permissions for single agents. Accounts that you add with the
-`add-password`, `add-google`, and `add-microsoft` commands are open from the start.
+again. There are no permissions for single agents.
+
+The commands `add-password`, `add-google`, and `add-microsoft` add new accounts closed,
+too. They stop the service for a moment. When it runs again, open the account with
+`allow-agents` and its ID. If an account with this ID exists already, an open account
+stays open, and a closed one stays closed. An ID that belongs to another mail address is
+refused.
 
 Closed accounts are stored apart from the others, also encrypted. A version without
 this page does not know them, so going back to one cannot open them. If you add an
@@ -117,7 +130,9 @@ software that controls the browser in which the page is open.
 be real, so the browser would not warn you. Two things help:
 
 - **Look for your word** before you use your passkey or enter anything. If it is missing
-  or wrong, close the page and enter nothing. The right word is a good sign, but no
+  or wrong, close the page and enter nothing. Only before your first device is
+  registered does the page show no word. Enter nothing but the code of `add-device`
+  then. The right word is a good sign, but no
   proof: the page shows it to every program on your own devices, also before you
   sign in, so such a program could have passed it on.
 - **A passkey works only at the real address.** A page at any other address cannot use

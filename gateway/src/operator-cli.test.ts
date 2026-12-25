@@ -10,7 +10,7 @@ import type { PageSettings } from "./operator-access.js";
 import { addAccount, addDevice, describeAccounts, pageFiles, reconnect, removeDevice, socketCall } from "./operator-cli.js";
 
 const account: AccountView = {
-  id: "main", label: "Main \u001b[2J", address: "owner@example.com", provider: "password", state: "needs_you", reason: "signin_refused", text: "The password is no longer accepted.", tested_at: "2026-01-02T03:04:05.000Z", agents: true,
+  id: "main", label: "Main \u001b[2J", address: "owner@example.com", provider: "password", state: "needs_you", reason: "signin_refused", text: "The password is no longer accepted.", tested_at: "2026-01-02T03:04:05.000Z", agents: true, username: "owner",
   servers: { imap: { host: "mail.example.com", port: 993, implicit_tls: true }, smtp: { host: "mail.example.com", port: 587, implicit_tls: false } },
 };
 
@@ -20,6 +20,7 @@ describe("commands of the operator", () => {
   let replies: Record<string, Array<Record<string, unknown>>>;
   let answers: Array<string | undefined>;
   let secrets: string[];
+  let asked: string[];
   let directory: string;
   const settings: PageSettings = { origin: "https://mail.tailnet.example:45874", word: "blue heron", owner: null, passkeys: [] };
   const saved = () => JSON.parse(readFileSync(pageFiles(directory).settingsPath, "utf8")) as PageSettings;
@@ -27,8 +28,8 @@ describe("commands of the operator", () => {
   const tools = {
     call: async (name: string, body: Record<string, unknown> = {}) => { calls.push([name, body]); return replies[name]?.shift() ?? {}; },
     prompt: {
-      ask: async (_label: string, fallback?: string) => { const answer = answers.shift() ?? fallback; if (!answer) throw new Error("no answer"); return answer; },
-      askSecret: async () => secrets.shift()!,
+      ask: async (label: string, fallback?: string) => { asked.push(label); const answer = answers.shift() ?? fallback; if (!answer) throw new Error("no answer"); return answer; },
+      askSecret: async (label: string) => { asked.push(label); return secrets.shift()!; },
       close: () => undefined,
     },
     print: (text: string) => { printed += text; },
@@ -36,6 +37,7 @@ describe("commands of the operator", () => {
   };
 
   beforeEach(() => {
+    asked = [];
     [printed, calls, replies, answers, secrets] = ["", [], { "accounts/list": [{ accounts: [account], notices: [] }] }, [], ["PLANTED-secret"]];
     directory = mkdtempSync(join(tmpdir(), "operator-cli-"));
     writeFileSync(pageFiles(directory).settingsPath, JSON.stringify(settings));
@@ -54,9 +56,23 @@ describe("commands of the operator", () => {
   it("reconnects with the stored servers as suggestions, and never prints the password", async () => {
     replies["reconnect/password"] = [{ connected: false, text: "The server does not accept this login name and password. Nothing was changed." }];
     expect(await reconnect(tools, "main")).toBe(false);
-    expect(calls.at(-1)).toEqual(["reconnect/password", { account: "main", ...account.servers, password: "PLANTED-secret" }]);
+    expect(calls.at(-1)).toEqual(["reconnect/password", { account: "main", username: "owner", ...account.servers, password: "PLANTED-secret" }]);
+    // The question about the servers comes before the one for the password.
+    expect(asked).toEqual(["IMAP server", "IMAP port", "IMAP encrypted from the start, yes or no", "SMTP server", "SMTP port", "SMTP encrypted from the start, yes or no", "Login name", "Password or app password"]);
+    expect(printed).toContain("If this mailbox has moved to another provider");
     expect(printed).toContain("Nothing was changed.");
     expect(printed).not.toContain("PLANTED");
+  });
+
+  it("asks for a server that is not stored, and says what to do with a damaged login", async () => {
+    const empty = { host: "", port: 993, implicit_tls: true };
+    replies["accounts/list"] = [{ accounts: [{ ...account, reason: "no_server", servers: { imap: empty, smtp: { ...empty, port: 465 } } }], notices: [] }];
+    // An empty answer is no server.
+    await expect(reconnect(tools, "main")).rejects.toThrow("no answer");
+    expect(calls.map(([name]) => name)).toEqual(["accounts/list"]);
+    const { servers: _servers, ...damaged } = account;
+    replies["accounts/list"] = [{ accounts: [{ ...damaged, reason: "unreadable", text: "The stored login is damaged." }], notices: [] }];
+    await expect(reconnect(tools, "main")).rejects.toThrow("The stored login is damaged. Its ID is main.");
   });
 
   it("says first that a new password will not help while the server is down", async () => {
@@ -64,7 +80,7 @@ describe("commands of the operator", () => {
     replies["accounts/list"] = [down, down];
     replies["reconnect/password"] = [{ connected: true, text: "Connected again." }];
     await expect(reconnect(tools, "main")).rejects.toThrow("Nothing was changed.");
-    expect(printed).toContain("A new password probably won't help.");
+    expect(printed).toContain("A new password alone probably won't help.");
     expect(calls.map(([name]) => name)).toEqual(["accounts/list"]);
     answers = ["yes"];
     expect(await reconnect(tools, "main")).toBe(true);

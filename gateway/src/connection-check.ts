@@ -4,7 +4,7 @@ import { connect as connectTls } from "node:tls";
 import { ImapFlow } from "imapflow";
 import { createTransport } from "nodemailer";
 
-import type { MailboxConnection } from "./imap-smtp-provider.js";
+import { isLoopbackHost, type MailboxConnection } from "./imap-smtp-provider.js";
 
 /** Every way a test can end. The texts are fixed, because an error of a provider can hold addresses or tokens. */
 export const checkReasons = {
@@ -101,8 +101,8 @@ async function signInToImap(connection: MailboxConnection, timeoutMs: number, to
     host: connection.imap.host,
     port: connection.imap.port,
     secure: connection.imap.secure,
-    // Without this the library would go on in plain text where a server has no TLS.
-    ...(connection.imap.secure ? {} : { doSTARTTLS: true }),
+    // Without this the library would go on in plain text where a server has no TLS. Agents may do that on this machine only.
+    ...(connection.imap.secure ? {} : { doSTARTTLS: !isLoopbackHost(connection.imap.host) }),
     auth: connection.accessToken
       ? { user: connection.username, accessToken: connection.accessToken }
       : { user: connection.username, pass: connection.password ?? "" },
@@ -143,7 +143,7 @@ async function signInToSmtp(connection: MailboxConnection, timeoutMs: number, to
     host: connection.smtp.host,
     port: connection.smtp.port,
     secure: implicitTls,
-    requireTLS: !implicitTls,
+    requireTLS: !implicitTls && !isLoopbackHost(connection.smtp.host),
     // Otherwise a server that asks for no login counts as one that accepted it.
     forceAuth: true,
     auth: connection.accessToken

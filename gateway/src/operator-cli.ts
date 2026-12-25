@@ -106,17 +106,20 @@ export async function reconnect(tools: Tools, id: string | undefined): Promise<b
   const account = await accountOf(tools, id);
   tools.print(`${plain(account.label)}, ${plain(account.address)}\n`);
   if (account.provider !== "password") throw new CliError(`Use add-google or add-microsoft with the ID ${account.id} for this account.`);
-  if (!account.servers) throw new CliError(account.text);
+  if (!account.servers) throw new CliError(`${account.text} Its ID is ${account.id}.`);
+  if (account.local_server) tools.print(`The stored server is on this machine or has no full name. This command needs one with a full name, such as mail.example.com. To keep the stored one, use add-password with the ID ${account.id}.\n`);
   if (account.reason === "unreachable") {
-    tools.print("The server isn't answering at the moment. A new password probably won't help.\n");
+    tools.print("The server isn't answering at the moment. A new password alone probably won't help.\n");
     if (!/^yes$/i.test(await tools.prompt.ask("Go on anyway, yes or no", "no"))) throw new CliError("Nothing was changed.");
   }
+  tools.print("If this mailbox has moved to another provider, enter the new provider's servers now. The password goes only to the servers that you confirm here.\n");
   const imap = await askServer(tools, "IMAP", account.servers.imap);
   const smtp = await askServer(tools, "SMTP", account.servers.smtp);
+  const username = await tools.prompt.ask("Login name", account.username ?? account.address);
   const password = await tools.prompt.askSecret("Password or app password");
   tools.prompt.close();
   tools.print("Testing with the server. Nothing is saved until reading and sending both work.\n");
-  const result = await tools.call("reconnect/password", { account: account.id, imap, smtp, password });
+  const result = await tools.call("reconnect/password", { account: account.id, username, imap, smtp, password });
   tools.print(`${String(result.text)}\n`);
   return result.connected === true;
 }
