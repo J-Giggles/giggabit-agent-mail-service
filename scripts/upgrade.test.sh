@@ -317,6 +317,8 @@ account_cases() {
   # Undo also works when something else than files appears meanwhile.
   reset july active july; run upgrade next; touch "$t/state/extra-link" "$t/state/bad-state"; run rollback
   expect 'a link that appears during a rollback' 'FAIL: The new build cannot read everything' next active july
+  reset next active july; touch "/var/lib/$name/.key-change"; run upgrade later
+  expect 'an unfinished change of the master key' 'FAIL: A change of the master key was cut off. Run this first' next active
   # As after an upgrade with a script from before the account.
   reset next active july; run upgrade later; sed -i '/AgentUser/d' "$(file_of unit)"; run upgrade next
   expect 'a unit that does not name the user of the agents' PASS next active

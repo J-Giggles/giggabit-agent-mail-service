@@ -521,6 +521,8 @@ main() {
   [[ "$user" == "$(user_of "${destinations[unit]}")" ]] ||
     fail "The user of the service is set somewhere else than in its unit file. $unchanged"
   find_agent
+  [[ ! -e "$state_dir/.key-change" && ! -e "/var/lib/.$name-key-change/service-ran" && ! -e "/var/lib/.$name-key-change/record" ]] ||
+    fail "A change of the master key was cut off. Run this first: $name-admin new-key. $unchanged"
   find_node
   [[ -d "$program" && ! -L "$program" ]] || fail "The service is not installed. $unchanged"
   [[ "$(stat -c %d "$program")" == "$(stat -c %d "${work%/*}")" ]] || fail "$program must not be a file system of its own. $unchanged"
