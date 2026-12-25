@@ -10,6 +10,8 @@
 set -euo pipefail
 umask 022
 export PATH=/usr/sbin:/usr/bin LC_ALL=C
+# shellcheck source=gateway/scripts/stored-data.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/stored-data.sh"
 
 readonly name=giggabit-agent-mail-service
 readonly unit=$name.service
@@ -23,6 +25,8 @@ readonly policy=$config_dir/operator.json
 readonly credential=/etc/credstore.encrypted/$name-vault-master
 readonly launcher=/usr/local/bin/$name-agent
 readonly admin_root=/usr/local/libexec/$name-admin-root
+# The service runs under this account. As in install-system-service.sh.
+readonly account=giggabit-mail
 
 # A slot is one complete build: program/, files/ with its launchers and unit, and the digests of both. After the swap,
 # new/ holds the old program. Without a record, new/ and old/ are rubbish. role says whether a saved build is older or
@@ -46,7 +50,8 @@ phase=before
 problem='A step failed.'
 unchanged='Nothing was changed.'
 kind='' record_phase='' service='' old_digest='' new_digest=''
-user='' group='' node='' temporary=''
+# user owns the stored data and runs the installed build. agent is the user whose agents may enroll.
+user='' group='' agent='' node='' temporary=''
 
 # A closed terminal must not stop the run, so failing to print is not an error.
 say() { printf '%s\n' "$*" 2>/dev/null || true; }
@@ -76,7 +81,7 @@ service_state() {
   fi
 }
 # Other users cannot hold up an upgrade with a process that only looks like it.
-admin_is_running() { pgrep -u "root,$user" -f "($admin_root|$program/dist/admin-main\\.js)( |\$)" >/dev/null; }
+admin_is_running() { pgrep -u "root,$(id -u "$user")$(id -u "$account" 2>/dev/null | sed 's/^/,/')" -f "($admin_root|$program/dist/admin-main\\.js)( |\$)" >/dev/null; }
 
 # Writes standard input to a file in one step.
 put() {
@@ -191,13 +196,37 @@ check_service() {
   local tries=15
   while ((tries-- > 0)); do
     if is_running && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' |
-      timeout 10 runuser -u "$user" -- "$launcher" 2>/dev/null |
+      timeout 10 runuser -u "$agent" -- "$launcher" 2>/dev/null |
       jq -es '.[0].result.tools | length > 0' >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
   return 1
+}
+# The user in the unit file of a build.
+user_of() { sed -n 's/^User=//p' "$1" | grep -xE '[a-zA-Z_][a-zA-Z0-9_.-]*'; }
+# Creates the account of the service, unless an older build runs without it. Nobody can sign in with it.
+prepare_account() {
+  [[ "$1" == "$account" ]] || return 0
+  if ! grep -q "^$account:" /etc/passwd; then
+    useradd --system --user-group --no-create-home --home-dir / --shell /usr/sbin/nologin "$account" || return 1
+  fi
+  [[ "$agent" != "$account" && "$(id -gn "$account")" == "$account" ]] &&
+    grep -qE "^$account:.*/(nologin|false)\$" /etc/passwd
+}
+# Gives the stored data and the operator policy to the user of a slot. It can run again at any time.
+hand_over() {
+  local owner owner_group
+  owner="$(user_of "$1/files/unit")" && owner_group="$(id -gn "$owner")" || return 1
+  if [[ "$owner" == "$account" ]]; then
+    give_stored_data "$state_dir" "$owner" "$owner_group" || return 1
+  else
+    # Going back to a build without the account must work whatever is in there, so a leftover draft may stay too.
+    rm -rf --one-file-system -- "$state_dir/.renewed" || true
+    chown -hR "$owner:$owner_group" "$state_dir" || return 1
+  fi
+  [[ ! -e "$config_dir" ]] || chown -hR "root:$owner_group" "$config_dir"
 }
 stop_service() { systemctl stop "$unit" && ! is_running; }
 
@@ -224,6 +253,8 @@ undo() {
   stop_service || return 1
   swap_back || return 1
   place_files "$old" || return 1
+  hand_over "$old" || return 1
+  agent="$(agent_of "$old/files/unit")" || agent=$user
   if [[ "$service" != stopped ]]; then
     systemctl start "$unit" && check_service || checked=no
   fi
@@ -299,6 +330,21 @@ find_user() {
   if [[ -z "$user" || "$user" == root ]] || ! group="$(id -gn "$user" 2>/dev/null)"; then
     fail "The service user is unknown. $unchanged"
   fi
+  # Recovery needs it only where the unit file of the old build names nobody.
+  agent="$(agent_of "${destinations[unit]}")" || agent=$user
+}
+# The user whose agents use a build. One whose service has no account of its own runs as that user.
+agent_of() {
+  local found
+  found="$(sed -n 's/^AgentUser=//p' "$1" 2>/dev/null)" || return 1
+  [[ -n "$found" ]] || found="$(user_of "$1")" || return 1
+  [[ "$found" != "$account" ]] && id -u "$found" >/dev/null 2>&1 && printf '%s\n' "$found"
+}
+find_agent() {
+  # An older version of this script writes a unit file that does not name them. Then the saved build knows, or else the
+  # user who runs this.
+  agent="$(agent_of "${destinations[unit]}" || agent_of "$previous/files/unit" || id -nu "${SUDO_UID:-${PKEXEC_UID:-none}}" 2>/dev/null)" || agent=''
+  [[ -n "$agent" && "$agent" != root && "$agent" != "$account" ]] || fail "The user whose agents use the service is unknown. $unchanged"
 }
 find_node() {
   command -v node >/dev/null || fail "Node.js is not installed. $unchanged"
@@ -313,12 +359,12 @@ safe_node() { [[ -x "$1" && "$(stat -Lc %u "$1")" == 0 && -z "$(find -L "$1" -ma
 
 check_requirements() {
   local command missing=()
-  for command in "$node" openssl systemd-creds systemd-run runuser tailscale bwrap clamscan file jq pgrep flock; do
+  for command in "$node" openssl systemd-creds systemd-run runuser setfacl useradd tailscale bwrap clamscan file jq pgrep flock; do
     command -v "$command" >/dev/null || missing+=("$command")
   done
   if ((${#missing[@]} > 0)); then
-    say 'Arch: pacman -S --needed bubblewrap clamav file jq openssl'
-    say 'Debian and Ubuntu: apt-get install bubblewrap clamav file jq openssl'
+    say 'Arch: pacman -S --needed acl bubblewrap clamav file jq openssl'
+    say 'Debian and Ubuntu: apt-get install acl bubblewrap clamav file jq openssl'
     fail "Missing commands: ${missing[*]}. $unchanged"
   fi
   [[ -n "$(find /var/lib/clamav -maxdepth 1 \( -name '*.cvd' -o -name '*.cld' \) -print -quit 2>/dev/null)" ]] ||
@@ -326,7 +372,7 @@ check_requirements() {
   [[ -e "$credential" ]] || fail "The master key of the stored logins is missing. $unchanged"
 }
 
-render() { sed -e "s#@TAILSCALE_IP@#$address#g" -e "s#@RUNTIME_USER@#$user#g" -e "s#@RUNTIME_GROUP@#$group#g" -e "s#@NODE_BIN@#$node#g" "$1"; }
+render() { sed -e "s#@TAILSCALE_IP@#$address#g" -e "s#@RUNTIME_USER@#$account#g" -e "s#@RUNTIME_GROUP@#$account#g" -e "s#@AGENT_USER@#$agent#g" -e "s#@NODE_BIN@#$node#g" "$1"; }
 # Copies the build into a slot that only root can write, checks it, and fills in the values of this host.
 stage() {
   local payload=$1 expected=$2 slot=$3 needed available link inside
@@ -367,8 +413,11 @@ check_state_space() {
   local needed available
   problem='The size of the stored data could not be read.'
   needed="$(runuser -u "$user" -- du -sk --apparent-size "$state_dir" | cut -f1)"
+  # Links and folders would not get to the new owner. The service itself makes only files.
+  [[ -z "$(runuser -u "$user" -- find "$state_dir" -mindepth 1 ! -type f -print -quit)" ]] ||
+    fail "The stored data contains something else than files. $unchanged"
   available="$(df -Pk "${work%/*}" | awk 'NR == 2 { print $4 }')"
-  ((available > needed * 2 + 20480)) || fail "There is not enough free space for a copy of the stored data. $unchanged"
+  ((available > needed * 3 + 20480)) || fail "There is not enough free space for a copy of the stored data. $unchanged"
 }
 
 # Loads the program once as the service user, without starting anything, because an old build may not fit this Node.js.
@@ -383,11 +432,11 @@ check_loads() {
 }
 
 # ---- While the service is stopped ----
-# Runs check-state of one build on the stored data, and requires that the target build can read every login.
+# Runs check-state of one build on the stored data as its new owner, and requires that the target build can read every login.
 check_state() {
-  local checker=$1 target_labels=$2 report allowed
-  shift 2
-  report="$(systemd-run --quiet --wait --collect --pipe --unit="$check_unit" -p "User=$user" -p "Group=$group" \
+  local checker=$1 target_labels=$2 owner=$3 report allowed
+  shift 3
+  report="$(systemd-run --quiet --wait --collect --pipe --unit="$check_unit" -p "User=$owner" -p "Group=$(id -gn "$owner")" \
     -p "LoadCredentialEncrypted=mail-vault-master:$credential" -p PrivateNetwork=yes -p NoNewPrivileges=yes -p PrivateTmp=yes \
     -p ProtectSystem=strict -p ProtectHome=yes -p "ReadWritePaths=$state_dir" -p LimitCORE=0 -p RuntimeMaxSec=120 \
     "$node" "$checker/dist/admin-main.js" check-state "$@" --state-dir "$state_dir" --operator-config "$policy" </dev/null)" || {
@@ -454,6 +503,11 @@ main() {
   [[ "$action" == check ]] || remove_drafts
   # Putting an old build back needs nothing else from this host.
   recover
+  # Recovery may have put another build in place.
+  find_user
+  [[ "$user" == "$(user_of "${destinations[unit]}")" ]] ||
+    fail "The user of the service is set somewhere else than in its unit file. $unchanged"
+  find_agent
   find_node
   [[ -d "$program" && ! -L "$program" ]] || fail "The service is not installed. $unchanged"
   [[ "$(stat -c %d "$program")" == "$(stat -c %d "${work%/*}")" ]] || fail "$program must not be a file system of its own. $unchanged"
@@ -484,6 +538,7 @@ main() {
       [[ "$(digest "$program")" != "$(head -n 1 "$temporary/new/digests")" ]] || pass "This build is already installed. $unchanged"
       can_exchange || say 'This system cannot exchange directories in one step. If the power fails at the wrong moment, the service stays stopped until you run the upgrade again.'
       check_state_space
+      [[ "$user" == "$account" ]] || say "The upgrade gives the service an account of its own: $account."
       [[ -e "$policy" ]] || say "The upgrade creates $policy with magic links turned off."
       pass "Ready to upgrade. The stored logins are checked during the upgrade, once the service has stopped. $unchanged"
     fi
@@ -534,17 +589,21 @@ main() {
   service="$(service_state)"
   write_record
 
+  problem='The account of the service could not be prepared.'
+  prepare_account "$(user_of "$new/files/unit")"
   problem='The service did not stop.'
   stop_service
   problem='The stored data could not be copied.'
   copy_state
   problem='The operator policy could not be created.'
   create_policy
+  problem='The stored data could not be handed over.'
+  hand_over "$new"
   problem='The new build cannot read everything that is stored.'
   checker=''
   if can_check_state "$new/program"; then checker=$new/program; elif can_check_state "$program"; then checker=$program; fi
   [[ "$to$from" != bothjuly ]] || options=(--adopt-july)
-  [[ -z "$checker" ]] || check_state "$checker" "$to" "${options[@]}"
+  [[ -z "$checker" ]] || check_state "$checker" "$to" "$(user_of "$new/files/unit")" "${options[@]}"
   # Only data that passed the check replaces the last good copy.
   mv -T -- "$work/state.new" "$work/state.tar"
 

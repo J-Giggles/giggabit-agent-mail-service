@@ -37,6 +37,13 @@ stored login. Stored data is never put back from a copy, because an old
 copy has forgotten which messages were sent since, and may hold tokens that a
 provider no longer accepts.
 
+The service runs under its own system account, `giggabit-mail`. The first upgrade to
+a version with this account creates it, and gives it the stored data and the
+operator policy. Going back to a version without it returns both to the user that
+the service ran as before. The unused account stays, and nobody can sign in with
+it. Agents of the user who installed the service keep their access. Always run the
+`upgrade.sh` of the newest version, also to go back: only it knows both owners.
+
 An upgrade installs no system packages. It names missing ones and stops. It keeps
 the operator policy, and creates one with magic links turned off if there is none.
 Installations made from builds older than 0.1.0 can be upgraded and rolled back in
@@ -62,7 +69,7 @@ and adding logins. Everything goes back to the time of the copy:
   and logins revoked since return.
 - Audit records since then are missing.
 
-As root, with `USER` and `GROUP` from the service unit. The steps are joined, so
+As root, with `USER` and `GROUP` from the service unit in place now. The steps are joined, so
 that nothing continues after one that failed. Use one shell for all of them:
 
 ```bash

@@ -15,7 +15,8 @@ agent runs inside that Administrative Trust Domain may use connected grants.
 The service does not provide per-agent grant authorization and is not
 multi-tenant.
 
-Trusted components are the root-owned installation, systemd, the local
+Trusted components are the root-owned installation, the service's own system
+account, systemd, the local
 enrollment socket, Tailscale node verification, the gateway, and operator-owned
 provider configuration. Mail content, MCP arguments, provider responses, and
 attachments are untrusted.
@@ -24,7 +25,9 @@ attachments are untrusted.
 
 - Tailnet reachability and short-lived Agent Mail Identity are independent
   gates; every request also proves possession of an ephemeral private key.
-- Identity enrollment is node-local and never exposed on HTTP.
+- Identity enrollment is node-local, open to one local user, and never exposed on
+  HTTP.
+- The service and its stored data belong to a system account of their own.
 - Credentials are encrypted at rest and never supplied through agent-visible
   arguments or environment variables.
 - HTML is sanitized; remote content is not loaded; links are not opened

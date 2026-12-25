@@ -11,6 +11,8 @@ export interface LocalIdentityHandler {
 export interface IdentityUnixServerOptions {
   handler: LocalIdentityHandler;
   socketPath: string;
+  /** The directory decides who can reach the socket, so the socket itself is open. */
+  protectedByDirectory?: boolean;
 }
 
 async function readBody(request: IncomingMessage): Promise<Buffer> {
@@ -33,6 +35,7 @@ async function writeResponse(response: Response, target: ServerResponse): Promis
 
 export class IdentityUnixServer {
   readonly #handler: LocalIdentityHandler;
+  readonly #mode: number;
   readonly #socketPath: string;
   #server: Server | undefined;
 
@@ -40,6 +43,7 @@ export class IdentityUnixServer {
     if (!isAbsolute(options.socketPath)) throw new Error("identity socket path must be absolute");
     this.#handler = options.handler;
     this.#socketPath = options.socketPath;
+    this.#mode = options.protectedByDirectory ? 0o666 : 0o600;
   }
 
   async start(): Promise<void> {
@@ -56,7 +60,7 @@ export class IdentityUnixServer {
       this.#server?.once("error", reject);
       this.#server?.listen(this.#socketPath, resolve);
     });
-    await chmod(this.#socketPath, 0o600);
+    await chmod(this.#socketPath, this.#mode);
   }
 
   async stop(): Promise<void> {

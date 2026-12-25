@@ -12,9 +12,13 @@ UMask=0077
 StateDirectory=giggabit-agent-mail-service
 StateDirectoryMode=0700
 RuntimeDirectory=giggabit-agent-mail-service
-RuntimeDirectoryMode=0700
+# systemd sets this mode again after the access rule below, and a smaller one would cancel the rule. The group is the
+# service's own.
+RuntimeDirectoryMode=0710
 LoadCredentialEncrypted=mail-vault-master:/etc/credstore.encrypted/giggabit-agent-mail-service-vault-master
-ExecStart=/opt/giggabit-agent-mail-service/bin/giggabit-agent-mail-service --state-dir /var/lib/giggabit-agent-mail-service --runtime-dir /run/giggabit-agent-mail-service --host @TAILSCALE_IP@ --port 45873 --operator-config /etc/giggabit-agent-mail-service/operator.json
+# Only this user can reach the enrollment socket in the runtime directory. The rest of it stays closed.
+ExecStartPre=+/usr/bin/setfacl -m u:@AGENT_USER@:--x /run/giggabit-agent-mail-service
+ExecStart=/opt/giggabit-agent-mail-service/bin/giggabit-agent-mail-service --enrollment-by-directory --state-dir /var/lib/giggabit-agent-mail-service --runtime-dir /run/giggabit-agent-mail-service --host @TAILSCALE_IP@ --port 45873 --operator-config /etc/giggabit-agent-mail-service/operator.json
 Restart=on-failure
 RestartSec=5s
 LimitCORE=0
@@ -26,6 +30,10 @@ ProtectHome=yes
 ReadWritePaths=/var/lib/giggabit-agent-mail-service /run/giggabit-agent-mail-service
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
+
+# For the upgrade. systemd ignores this section.
+[X-Giggabit]
+AgentUser=@AGENT_USER@
 
 [Install]
 WantedBy=multi-user.target

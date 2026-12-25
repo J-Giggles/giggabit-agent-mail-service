@@ -31,6 +31,8 @@ if [ "$MODE" = purge ]; then
   rm -rf "$STATE_DIR" "/run/$SERVICE_NAME"
   rm -f "$CREDENTIAL"
   rm -rf "$CONFIG_DIR"
+  # Without the stored data, nothing belongs to the account of the service any more.
+  if grep -qE '^giggabit-mail:.*/(nologin|false)$' /etc/passwd; then userdel giggabit-mail; fi
 fi
 
 echo "Giggabit Agent Mail Service uninstalled; state mode=$MODE"

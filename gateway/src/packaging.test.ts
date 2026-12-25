@@ -63,6 +63,31 @@ describe("system package templates", () => {
     expect(installer).not.toMatch(/password.*(?:argument|environment)/i);
   });
 
+  it("runs the service under its own account, and lets only the agents' user enroll", async () => {
+    const [unit, installer, upgrade, uninstaller, admin] = await Promise.all([
+      readFile(join(packageRoot, "systemd", "giggabit-agent-mail-service.service.in"), "utf8"),
+      ...["install-system-service.sh", "upgrade-root.sh", "uninstall-system-service.sh"].map((name) =>
+        readFile(join(packageRoot, "scripts", name), "utf8")),
+      readFile(join(packageRoot, "bin", "giggabit-agent-mail-service-admin-root.in"), "utf8"),
+    ]) as [string, string, string, string, string];
+
+    expect(unit).toContain("User=@RUNTIME_USER@\nGroup=@RUNTIME_GROUP@\n");
+    // The socket is open, so these two lines belong together: the directory is closed except for one user. systemd sets
+    // the mode again after the rule, and with 0700 the rule would have no effect.
+    expect(unit).toContain("RuntimeDirectoryMode=0710\n");
+    expect(unit).toContain("ExecStartPre=+/usr/bin/setfacl -m u:@AGENT_USER@:--x /run/giggabit-agent-mail-service\n");
+    expect(unit).toMatch(/^ExecStart=.* --enrollment-by-directory /m);
+    expect(unit).toContain("[X-Giggabit]\nAgentUser=@AGENT_USER@\n");
+    expect(admin).toContain('-p "User=@RUNTIME_USER@"');
+
+    expect(installer).toContain("RUNTIME_USER=giggabit-mail\n");
+    expect(upgrade).toContain("readonly account=giggabit-mail\n");
+    expect(uninstaller).toContain("userdel giggabit-mail");
+    for (const script of [installer, upgrade]) {
+      expect(script).toContain("useradd --system --user-group --no-create-home --home-dir / --shell /usr/sbin/nologin");
+    }
+  });
+
   it("requires operator-owned provider registrations", async () => {
     const skill = await readFile(
       join(packageRoot, "..", "plugin", "skills", "onboard-mailboxes", "SKILL.md"),

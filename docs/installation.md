@@ -6,7 +6,7 @@
 - systemd 250 or newer on persistent storage;
 - Tailscale connected and authenticated;
 - Bun 1.3+, a root-owned Node.js 24.18+ installation, jq, OpenSSL, ClamAV,
-  bubblewrap, and `file`; and
+  bubblewrap, `acl`, and `file`; and
 - an interactive local terminal with `pkexec` or root access.
 
 The installer detects the package family, validates prerequisites, and prints
@@ -19,6 +19,9 @@ cd giggabit-agent-mail-service
 ./scripts/install.sh
 ./scripts/doctor.sh
 ```
+
+Run the installation as the user whose agents will use the service. The service
+itself runs as `giggabit-mail`, a system account that the installation creates.
 
 Installation builds as the invoking user, installs root-owned code under
 `/opt/giggabit-agent-mail-service`, creates protected state and runtime
