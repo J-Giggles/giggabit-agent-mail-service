@@ -30,6 +30,7 @@ fi
 echo 'Uninstall plan'
 echo '- stop and disable giggabit-agent-mail-service.service'
 echo '- remove installed program files, launchers, and service unit'
+echo '- turn the account page off and forget its registered devices'
 echo '- remove what the last upgrade saved: the earlier build, and the copy of the stored data'
 if [[ "$purge" == yes ]]; then
   echo '- permanently delete encrypted provider state, audit state, the encrypted vault credential, and the account of the service'

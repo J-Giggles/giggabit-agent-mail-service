@@ -52,6 +52,8 @@ unchanged='Nothing was changed.'
 kind='' record_phase='' service='' old_digest='' new_digest=''
 # user owns the stored data and runs the installed build. agent is the user whose agents may enroll.
 user='' group='' agent='' node='' temporary=''
+# The user who has the stored data back from the account of the service.
+returned_to=''
 
 # A closed terminal must not stop the run, so failing to print is not an error.
 say() { printf '%s\n' "$*" 2>/dev/null || true; }
@@ -59,6 +61,7 @@ say() { printf '%s\n' "$*" 2>/dev/null || true; }
 result() {
   phase='done'
   [[ -z "$temporary" ]] || rm -rf -- "$temporary" || true
+  [[ -z "$returned_to" ]] || say "The stored data belongs to the user $returned_to again."
   say "$1: $2"
   case "$1" in PASS) exit 10 ;; FAIL) exit 11 ;; *) exit 13 ;; esac
 }
@@ -81,7 +84,7 @@ service_state() {
   fi
 }
 # Other users cannot hold up an upgrade with a process that only looks like it.
-admin_is_running() { pgrep -u "root,$(id -u "$user")$(id -u "$account" 2>/dev/null | sed 's/^/,/')" -f "($admin_root|$program/dist/admin-main\\.js)( |\$)" >/dev/null; }
+admin_is_running() { pgrep -u "root,$(id -u "$user")$(id -u "$account" 2>/dev/null | sed 's/^/,/')" -f "($admin_root|$program/dist/(admin-main|operator-cli)\\.js)( |\$)" >/dev/null; }
 
 # Writes standard input to a file in one step.
 put() {
@@ -221,12 +224,29 @@ hand_over() {
   owner="$(user_of "$1/files/unit")" && owner_group="$(id -gn "$owner")" || return 1
   if [[ "$owner" == "$account" ]]; then
     give_stored_data "$state_dir" "$owner" "$owner_group" || return 1
+    returned_to=''
   else
     # Going back to a build without the account must work whatever is in there, so a leftover draft may stay too.
     rm -rf --one-file-system -- "$state_dir/.renewed" || true
+    [[ "$(stat -c %U "$state_dir")" == "$owner" ]] || returned_to=$owner
     chown -hR "$owner:$owner_group" "$state_dir" || return 1
   fi
-  [[ ! -e "$config_dir" ]] || chown -hR "root:$owner_group" "$config_dir"
+  [[ -e "$config_dir" ]] || return 0
+  local file
+  if [[ "$owner" != "$account" ]]; then
+    # Such a build has no account page, and its user must not read the settings or the key of the page.
+    for file in operator-page.json page-certificate.pem page-key.pem; do
+      [[ ! -e "$config_dir/$file" ]] || chmod 600 "$config_dir/$file" || return 1
+    done
+    chown -hR "root:$owner_group" "$config_dir"
+  else
+    # The folder first. After a power cut in between, an earlier build that needs no policy then sees none, and starts.
+    chown -h "root:$owner_group" "$config_dir" && chmod 750 "$config_dir" || return 1
+    chown -hR "root:$owner_group" "$config_dir" || return 1
+    for file in operator-page.json page-certificate.pem page-key.pem; do
+      [[ ! -e "$config_dir/$file" ]] || chmod 640 "$config_dir/$file" || return 1
+    done
+  fi
 }
 stop_service() { systemctl stop "$unit" && ! is_running; }
 
@@ -245,6 +265,8 @@ undo() {
   local checked=yes
   # A check that outlived a killed run looks like an admin command.
   systemctl stop "$check_unit" 2>/dev/null || true
+  # The weekly renewal looks like one too.
+  systemctl stop "$name-certificate.service" 2>/dev/null || true
   ! admin_is_running || return 1
   # A commit that failed half way must not count as one if this is cut off too.
   record_phase=started
@@ -410,14 +432,19 @@ digests() { printf '%s\n%s\n%s\n' "$(digest "$2")" "$(digest "$1/files")" "$(rol
 
 # The stored data is copied while the service is stopped, so its space is checked before.
 check_state_space() {
-  local needed available
+  local needed available found place
   problem='The size of the stored data could not be read.'
   needed="$(runuser -u "$user" -- du -sk --apparent-size "$state_dir" | cut -f1)"
   # Links and folders would not get to the new owner. The service itself makes only files.
-  [[ -z "$(runuser -u "$user" -- find "$state_dir" -mindepth 1 ! -type f -print -quit)" ]] ||
-    fail "The stored data contains something else than files. $unchanged"
-  available="$(df -Pk "${work%/*}" | awk 'NR == 2 { print $4 }')"
-  ((available > needed * 3 + 20480)) || fail "There is not enough free space for a copy of the stored data. $unchanged"
+  problem='The stored data could not be looked through.'
+  found="$(runuser -u "$user" -- find "$state_dir" -mindepth 1 ! -type f -print -quit)"
+  [[ -z "$found" ]] || fail "The stored data contains something else than files. $unchanged"
+  # One copy is saved with the builds, and the new owner gets fresh files where the data is. Going back needs room too.
+  for place in "${work%/*}" "$state_dir"; do
+    problem="The free space in $place could not be read."
+    available="$(df -Pk "$place" | awk 'NR == 2 { print $4 }')"
+    ((available > needed * 3 + 20480)) || fail "There is not enough free space in $place for a copy of the stored data. $unchanged"
+  done
 }
 
 # Loads the program once as the service user, without starting anything, because an old build may not fit this Node.js.
@@ -459,6 +486,8 @@ explain_logins() {
     say 'If the key is right, the logins are damaged. Revoke them, add them again with the installed admin command, and run this again.'
   elif jq -e '.logins.unreadable > 0' <<< "$1" >/dev/null 2>&1; then
     say 'A stored login is damaged. Add the same mailbox grant again with the installed admin command, and run this again.'
+  elif jq -e '.closed_accounts.unreadable > 0' <<< "$1" >/dev/null 2>&1; then
+    say 'An account that is closed to agents has a damaged login. Add it again with the same ID, or revoke it, with the installed admin command. Then run this again.'
   fi
 }
 copy_state() {
@@ -521,6 +550,7 @@ main() {
     [[ "$(role_of "$previous")" != none && "$(< "$previous/digests")" == "$(digests "$previous" "$previous/program")" ]] ||
       fail "The other build is damaged, or was saved by an earlier version of this script. $unchanged"
     if [[ "$action$(role_of "$previous")" == rollbacknewer ]]; then
+      [[ "$user" == "$account" ]] || returned_to=$user
       pass "The earlier build is back already. The service is $(state_word). To go forward again: ./scripts/upgrade.sh --forward"
     elif [[ "$action$(role_of "$previous")" == forwardolder ]]; then
       pass "The newer build is in place already. The service is $(state_word). To go back: ./scripts/upgrade.sh --rollback"

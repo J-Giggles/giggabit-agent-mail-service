@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -86,6 +86,22 @@ describe("system package templates", () => {
     for (const script of [installer, upgrade]) {
       expect(script).toContain("useradd --system --user-group --no-create-home --home-dir / --shell /usr/sbin/nologin");
     }
+  });
+
+  it("uses nothing that the rules of the unit forbid", async () => {
+    const unit = await readFile(join(packageRoot, "systemd", "giggabit-agent-mail-service.service.in"), "utf8");
+    // Without AF_NETLINK, a list of the interfaces fails. No other test runs under these rules.
+    expect(unit).toContain("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n");
+    for (const name of await readdir(join(packageRoot, "src"))) {
+      if (name.includes(".test.") || !name.endsWith(".ts")) continue;
+      expect(await readFile(join(packageRoot, "src", name), "utf8"), name).not.toContain("networkInterfaces");
+    }
+  });
+
+  it("turns the account page off when it is uninstalled, also where the stored data stays", async () => {
+    const script = await readFile(join(packageRoot, "scripts", "uninstall-system-service.sh"), "utf8");
+    const always = script.slice(0, script.indexOf('if [ "$MODE" = purge ]'));
+    for (const file of ["operator-page.json", "page-certificate.pem", "page-key.pem", "$SERVICE_NAME-certificate.timer"]) expect(always).toContain(file);
   });
 
   it("requires operator-owned provider registrations", async () => {
