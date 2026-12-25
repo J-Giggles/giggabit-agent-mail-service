@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# shellcheck source=gateway/scripts/stored-data.sh
+. "$(dirname -- "$0")/stored-data.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Run this installer through pkexec." >&2
@@ -7,14 +9,18 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SOURCE_DIR=${1:?source package directory is required}
-RUNTIME_USER=${2:?runtime user is required}
+AGENT_USER=${2:?the user whose agents use the service is required}
 TAILSCALE_IP=${3:?Tailscale IPv4 address is required}
 case "$TAILSCALE_IP" in
   100.*) ;;
   *) echo "A Tailscale IPv4 address is required." >&2; exit 1 ;;
 esac
 
-RUNTIME_GROUP=$(id -gn "$RUNTIME_USER")
+# The service runs under this account. As in upgrade-root.sh.
+RUNTIME_USER=giggabit-mail
+RUNTIME_GROUP=giggabit-mail
+id -u "$AGENT_USER" >/dev/null
+[ "$AGENT_USER" != "$RUNTIME_USER" ] || { echo "Run the installation as the user whose agents use the service." >&2; exit 1; }
 SERVICE_NAME=giggabit-agent-mail-service
 INSTALL_DIR=/opt/$SERVICE_NAME
 STATE_DIR=/var/lib/$SERVICE_NAME
@@ -34,17 +40,17 @@ if [ "$systemd_version" -lt 250 ]; then
 fi
 
 if command -v pacman >/dev/null 2>&1; then
-  pacman -S --needed --noconfirm bubblewrap clamav file polkit
+  pacman -S --needed --noconfirm acl bubblewrap clamav file polkit
 elif command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y --no-install-recommends bubblewrap clamav file policykit-1
+  apt-get install -y --no-install-recommends acl bubblewrap clamav file policykit-1
 else
   echo "A supported Arch or Debian-family package manager is required." >&2
   exit 1
 fi
 
-for command in node openssl systemd-creds tailscale bwrap clamscan file; do
+for command in node openssl systemd-creds tailscale setfacl useradd bwrap clamscan file; do
   command -v "$command" >/dev/null 2>&1 || {
     echo "A required runtime command is unavailable: $command" >&2
     exit 1
@@ -58,6 +64,14 @@ if [ "$(stat -c %U "$NODE_BIN")" != root ] || printf '%s' "$NODE_WRITES" | grep 
   exit 1
 fi
 node "$SOURCE_DIR/../scripts/version-policy.mjs" at-least "$(node -p 'process.versions.node')" 24.18.0
+
+if ! grep -q "^$RUNTIME_USER:" /etc/passwd; then
+  useradd --system --user-group --no-create-home --home-dir / --shell /usr/sbin/nologin "$RUNTIME_USER"
+fi
+if ! grep -qE "^$RUNTIME_USER:.*/(nologin|false)\$" /etc/passwd || [ "$(id -gn "$RUNTIME_USER")" != "$RUNTIME_GROUP" ]; then
+  echo "An account named $RUNTIME_USER exists already and is not one for a service." >&2
+  exit 1
+fi
 
 freshclam --stdout
 
@@ -101,13 +115,16 @@ install -d -m 750 -o root -g "$RUNTIME_GROUP" "$CONFIG_DIR"
 if [ ! -e "$OPERATOR_CONFIG" ]; then
   printf '%s\n' '{"magic_link":{"enabled":false}}' > "$OPERATOR_CONFIG"
 fi
-chown root:"$RUNTIME_GROUP" "$OPERATOR_CONFIG"
+# An earlier installation may have left files of another user.
+chown -hR root:"$RUNTIME_GROUP" "$CONFIG_DIR"
 chmod 640 "$OPERATOR_CONFIG"
 
-install -d -o "$RUNTIME_USER" -g "$RUNTIME_GROUP" -m 700 "$STATE_DIR"
+[ -d "$STATE_DIR" ] || install -d -o "$RUNTIME_USER" -g "$RUNTIME_GROUP" -m 700 "$STATE_DIR"
+# An earlier installation may have run as another user.
+give_stored_data "$STATE_DIR" "$RUNTIME_USER" "$RUNTIME_GROUP"
 
 sed -e "s/@TAILSCALE_IP@/$TAILSCALE_IP/g" -e "s/@RUNTIME_USER@/$RUNTIME_USER/g" \
-  -e "s/@RUNTIME_GROUP@/$RUNTIME_GROUP/g" "$SOURCE_DIR/systemd/giggabit-agent-mail-service.service.in" \
+  -e "s/@RUNTIME_GROUP@/$RUNTIME_GROUP/g" -e "s/@AGENT_USER@/$AGENT_USER/g" "$SOURCE_DIR/systemd/giggabit-agent-mail-service.service.in" \
   > "/etc/systemd/system/.$SERVICE_NAME.service.new"
 chmod 644 "/etc/systemd/system/.$SERVICE_NAME.service.new"
 # With it in place, install.sh counts this as installed, and upgrade.sh takes over.

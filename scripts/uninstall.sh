@@ -32,7 +32,7 @@ echo '- stop and disable giggabit-agent-mail-service.service'
 echo '- remove installed program files, launchers, and service unit'
 echo '- remove what the last upgrade saved: the earlier build, and the copy of the stored data'
 if [[ "$purge" == yes ]]; then
-  echo '- permanently delete encrypted provider state, audit state, and the encrypted vault credential'
+  echo '- permanently delete encrypted provider state, audit state, the encrypted vault credential, and the account of the service'
 else
   echo '- preserve encrypted provider state, audit state, and the encrypted vault credential'
 fi

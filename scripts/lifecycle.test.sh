@@ -26,9 +26,9 @@ grep -q 'permanently delete encrypted provider state' <<<"$purge_plan"
 doctor_status=0
 doctor_report="$("$repo_root"/scripts/doctor.sh --json 2>/dev/null)" || doctor_status=$?
 jq -e '
-  keys == ["node_supported", "required_commands", "service_active", "systemd_supported", "tailscale_ready", "values_suppressed"] and
+  keys == ["node_supported", "required_commands", "service_account", "service_active", "systemd_supported", "tailscale_ready", "values_suppressed"] and
   .values_suppressed == true and
-  ([.node_supported,.required_commands,.service_active,.systemd_supported,.tailscale_ready] | all(type == "boolean"))
+  ([.node_supported,.required_commands,.service_account,.service_active,.systemd_supported,.tailscale_ready] | all(type == "boolean"))
 ' <<<"$doctor_report" >/dev/null
 if grep -Eq '(/home/|/Users/|100\.[0-9]|@|\.sqlite|\.log)' <<<"$doctor_report"; then
   echo 'Diagnostic Report exposed a sensitive value shape' >&2
@@ -82,6 +82,27 @@ touch "$sandbox/state/vault.sqlite"
 expect_refusal 'master key'
 touch "$sandbox/credential"
 check_installation "$sandbox/state" "$sandbox/credential"
+ln -s /etc/passwd "$sandbox/state/audit.sqlite"
+expect_refusal 'something else than files'
+rm "$sandbox/state/audit.sqlite"
+
+# Giving the stored data away replaces every file, whatever its name is and whoever owns it, and drops everything else.
+chown() { :; }
+setfacl() { :; }
+# shellcheck source=gateway/scripts/stored-data.sh
+source "$repo_root/gateway/scripts/stored-data.sh"
+long="$(printf 'x%.0s' {1..250})"
+for file in one .two ..three "$long"; do echo "$file" > "$sandbox/state/$file"; done
+ln -s /etc/passwd "$sandbox/state/link"
+mkdir -p "$sandbox/state/folder/deep"
+echo left > "$sandbox/state/.renewed"
+exec 7< "$sandbox/state/one"
+give_stored_data "$sandbox/state" somebody somebody
+[[ ! /dev/fd/7 -ef "$sandbox/state/one" ]] || { echo 'the new owner did not get a file of its own' >&2; exit 1; }
+exec 7<&-
+for file in one .two ..three "$long"; do [[ "$(cat "$sandbox/state/$file")" == "$file" ]] || { echo "lost: $file" >&2; exit 1; }; done
+[[ "$(find "$sandbox/state" -mindepth 1 | wc -l)" == 5 ]] || { echo 'something else than the files is left' >&2; exit 1; }
+unset -f chown setfacl
 
 if "$repo_root/scripts/upgrade.sh" --unknown >/dev/null 2>&1 || "$repo_root/scripts/upgrade.sh" --check --rollback >/dev/null 2>&1; then
   echo 'an unknown or doubled upgrade option unexpectedly passed' >&2

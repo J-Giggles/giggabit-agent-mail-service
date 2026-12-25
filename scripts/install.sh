@@ -32,6 +32,7 @@ Installation plan
 - build and test as the invoking user
 - install required OS packages using the native package manager
 - install root-owned service code and launchers
+- create giggabit-mail, the account that the service runs under
 - create or preserve the encrypted vault credential and protected state
 - bind the service only to this host's Tailscale IPv4 address
 - enable and start giggabit-agent-mail-service.service
@@ -68,5 +69,5 @@ if [[ ! "$tailscale_ip" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
   exit 1
 fi
 
-runtime_user="$(id -un)"
-exec pkexec "$repo_root/gateway/scripts/install-system-service.sh" "$repo_root/gateway" "$runtime_user" "$tailscale_ip"
+agent_user="$(id -un)"
+exec pkexec "$repo_root/gateway/scripts/install-system-service.sh" "$repo_root/gateway" "$agent_user" "$tailscale_ip"

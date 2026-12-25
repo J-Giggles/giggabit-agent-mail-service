@@ -82,6 +82,7 @@ async function main(): Promise<void> {
   const identityServer = new IdentityUnixServer({
     socketPath: join(runtimeDirectory, "identity.sock"),
     handler: new AgentIdentityRegistrationHandler({ authority, nodeIdentity: tailnet }),
+    protectedByDirectory: process.argv.includes("--enrollment-by-directory"),
   });
   await identityServer.start();
   const server = new GatewayHttpServer({
