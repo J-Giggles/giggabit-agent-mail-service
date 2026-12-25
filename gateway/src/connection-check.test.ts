@@ -1,4 +1,6 @@
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import dns from "node:dns";
+
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { checkConnection, checkReasons, reasonOf } from "./connection-check.js";
 import { imapServer, smtpServer, testCertificate, type MailServerOptions, type TestCertificate, type TestMailServer } from "./testing-mail-servers.js";
@@ -7,19 +9,26 @@ const USER = "owner@example.com";
 const PASSWORD = "PLANTED-password";
 
 describe("testing a connection", () => {
+  /** A name that leads to the made-up servers. Other rules apply to this machine's own names. */
+  const HOST = "mail.example.com";
   let certificate: TestCertificate;
   const running: TestMailServer[] = [];
-  beforeAll(() => { certificate = testCertificate(); });
+  beforeAll(() => {
+    certificate = testCertificate(HOST);
+    const real = dns.lookup;
+    vi.spyOn(dns, "lookup").mockImplementation(((host: string, ...others: unknown[]) => (real as unknown as (...values: unknown[]) => void)(host === HOST ? "localhost" : host, ...others)) as typeof dns.lookup);
+  });
+  afterAll(() => { vi.restoreAllMocks(); });
   afterEach(async () => { await Promise.all(running.splice(0).map((server) => server.stop())); });
 
-  async function check(imap: Partial<MailServerOptions> = {}, smtp: Partial<MailServerOptions> = {}, login: { password?: string; accessToken?: string } = { password: PASSWORD }, ca: string | null = certificate.cert, totalMs = 5_000) {
+  async function check(imap: Partial<MailServerOptions> = {}, smtp: Partial<MailServerOptions> = {}, login: { password?: string; accessToken?: string } = { password: PASSWORD }, ca: string | null = certificate.cert, totalMs = 5_000, host = HOST) {
     const defaults: MailServerOptions = { certificate, tls: "implicit", accept: (user, secret) => user === USER && secret === (login.accessToken ?? PASSWORD) };
     const servers = await Promise.all([imapServer({ ...defaults, ...imap }), smtpServer({ ...defaults, ...smtp })]);
     running.push(...servers);
     const reason = await checkConnection({
       mailboxAddress: USER, username: USER, ...login,
-      imap: { host: "localhost", port: servers[0].port, secure: (imap.tls ?? "implicit") !== "starttls" && imap.tls !== "none" },
-      smtp: { host: "localhost", port: servers[1].port, secure: (smtp.tls ?? "implicit") !== "starttls" && smtp.tls !== "none" },
+      imap: { host, port: servers[0].port, secure: (imap.tls ?? "implicit") !== "starttls" && imap.tls !== "none" },
+      smtp: { host, port: servers[1].port, secure: (smtp.tls ?? "implicit") !== "starttls" && smtp.tls !== "none" },
     }, { timeoutMs: 700, totalMs, ...(ca ? { ca } : {}) });
     return { reason, imap: servers[0], smtp: servers[1] };
   }
@@ -69,12 +78,19 @@ describe("testing a connection", () => {
     }
   });
 
+  it("needs no encryption for a mail server on this machine, as agents need none there", async () => {
+    const plain = { tls: "none" } as const;
+    const { reason, imap, smtp } = await check(plain, plain, { password: PASSWORD }, certificate.cert, 5_000, "localhost");
+    expect([reason, imap.signIns, smtp.signIns]).toEqual(["works", 1, 1]);
+    expect((await check(plain, plain)).reason).toBe("not_encrypted");
+  });
+
   it("tells a silent, a closed, and an unknown server apart from a wrong password", async () => {
     expect((await check({ tls: "silent" })).reason).toBe("unreachable");
     const closed = await imapServer({ certificate, tls: "implicit", accept: () => true });
     await closed.stop();
     const at = (host: string) => checkConnection({ mailboxAddress: USER, username: USER, password: PASSWORD, imap: { host, port: closed.port, secure: true }, smtp: { host, port: closed.port, secure: true } }, { timeoutMs: 700 });
-    expect(await at("localhost")).toBe("unreachable");
+    expect(await at(HOST)).toBe("unreachable");
     expect(reasonOf(Object.assign(new Error("PLANTED"), { code: "ENOTFOUND" }), "signin_refused")).toBe("no_such_server");
     expect(reasonOf(new Error("PLANTED"), "signin_refused")).toBe("other");
   });

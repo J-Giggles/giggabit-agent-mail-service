@@ -126,6 +126,14 @@ describe("Secrets typed into the admin command", () => {
     }
   });
 
+  it("refuses the ID of another mailbox before it asks for a password", async () => {
+    const { state } = await type(["add-password", ...MAILBOX], [[PASSWORD_PROMPT, `${SECRET}\r`]]);
+    const { screen, status } = await type(["add-password", ...MAILBOX.map((value) => (value === "a@mail.example" ? "b@mail.example" : value))], [], { state });
+    expect(status).toBe(1);
+    expect(screen).toContain("This ID belongs to another mail address already.");
+    expect(screen).not.toContain(PASSWORD_PROMPT);
+  });
+
   it("shows nothing when the output goes through another program", async () => {
     const { screen, stored } = await type(["add-password", ...MAILBOX], [[PASSWORD_PROMPT, `${SECRET}\r`]], { after: "| cat" });
     expect(stored).toBe(true);

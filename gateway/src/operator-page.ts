@@ -173,7 +173,7 @@ async function welcome(message) {
     info.passkeys ? signIn : el("p", { textContent: "No device is registered yet. Run the command add-device on the server first." }),
     problem,
     el("div", { className: "row" },
-      info.passkeys ? el("button", { type: "button", className: "plain", textContent: "Use a code from the server", on: codeForm }) : null,
+      el("button", { type: "button", className: "plain", textContent: "Use a code from the server", on: codeForm }),
       el("button", { type: "button", className: "plain", textContent: "Register this device", on: registerForm }))));
 }
 
@@ -292,16 +292,18 @@ async function finished(result) {
   say(result.text);
 }
 function reconnectDialog(account) {
-  if (account.provider === "password" && account.reason === "unreachable") {
-    openDialog("Reconnect " + account.label,
-      el("p", { textContent: "The server isn't answering at the moment. A new password probably won't help." }),
-      el("div", { className: "row" }, el("button", { type: "button", textContent: "Go on anyway", on: () => passwordDialog(account) }), cancel({ autofocus: true })));
-    return;
+  if (account.provider === "password") {
+    /* Nobody knows the address of a damaged login, so it cannot be tested here. */
+    if (!account.servers) return openDialog("Reconnect " + account.label, el("p", { textContent: account.text }), el("p", { textContent: "Run add-password on the server and use this ID: " + account.id }), cancel());
+    if (account.reason !== "unreachable") return serversDialog(account, account);
+    return openDialog("Reconnect " + account.label,
+      el("p", { textContent: "The server isn't answering at the moment. A new password alone probably won't help." }), el("p", { textContent: moved }),
+      el("div", { className: "row" }, el("button", { type: "button", textContent: "Go on anyway", on: () => serversDialog(account, account) }), cancel({ autofocus: true })));
   }
-  if (account.provider === "password") return passwordDialog(account);
   openDialog("Reconnect " + account.label, el("p", { textContent: "Google and Microsoft accounts are still reconnected on the server. Use the admin command add-google or add-microsoft with this account's ID: " + account.id }), cancel());
 }
 
+const moved = "If this mailbox has moved to another provider, enter the new provider's servers first.";
 function serverFields(title, value) {
   const host = el("input", { value: value.host, required: true, autocomplete: "off", autocapitalize: "none", spellcheck: false, inputMode: "url" });
   const port = el("input", { value: String(value.port), required: true, inputMode: "numeric", pattern: "[0-9]{1,5}", autocomplete: "off" });
@@ -313,23 +315,36 @@ function serverFields(title, value) {
     read: () => ({ host: host.value, port: Number(port.value), implicit_tls: tls.checked }),
   };
 }
-function passwordDialog(account) {
+/* The servers come first. The password goes only to those that were confirmed here. */
+function serversDialog(account, now) {
+  const imap = serverFields("Reading (IMAP)", now.servers.imap);
+  const smtp = serverFields("Sending (SMTP)", now.servers.smtp);
+  const username = el("input", { value: now.username, required: true, maxLength: 254, autocomplete: "off", autocapitalize: "none", spellcheck: false });
+  openDialog("Reconnect " + account.label,
+    el("p", { className: "address", textContent: account.address }),
+    el("p", { textContent: "Is this still the right mail server? " + moved }),
+    account.local_server ? el("p", { textContent: "The stored server is on the machine of the mail service or has no full name. This page needs one with a full name, such as mail.example.com. To keep the stored one, run add-password on the server and use this ID: " + account.id }) : null,
+    el("form", { className: "stack", on: (event) => { event.preventDefault(); passwordDialog(account, { servers: { imap: imap.read(), smtp: smtp.read() }, username: username.value }); } },
+      imap.node, smtp.node, el("label", {}, "Login name", username),
+      el("p", { className: "hint", textContent: "Without the box, the connection still switches to encryption before the password is sent." }),
+      el("div", { className: "row" }, el("button", { type: "submit", className: "main", textContent: "Use these servers" }), cancel())));
+}
+function passwordDialog(account, chosen) {
   const problem = el("p", { className: "problem", role: "alert" });
   const password = el("input", { type: "password", required: true, autocomplete: "off", maxLength: 1024, "data-1p-ignore": "", "data-lpignore": "true" });
-  const imap = serverFields("Reading (IMAP)", account.servers.imap);
-  const smtp = serverFields("Sending (SMTP)", account.servers.smtp);
+  const { imap, smtp } = chosen.servers;
   const button = el("button", { type: "submit", className: "main", textContent: "Test and save" });
   openDialog("Reconnect " + account.label,
     el("p", { className: "address", textContent: account.address }),
+    el("p", { textContent: "The password goes to " + [...new Set([imap.host, smtp.host])].join(" and ") + "." }),
     el("form", { className: "stack", on: (event) => { event.preventDefault(); run(button, problem, "Testing with the server…", async () => {
-      const input = { account: account.id, imap: imap.read(), smtp: smtp.read(), password: password.value };
+      const input = { account: account.id, username: chosen.username, imap, smtp, password: password.value };
       password.value = "";
       await finished(await confirmed("reconnect/password", input));
     }); } },
       el("label", {}, "Password or app password", password),
-      imap.node, smtp.node,
-      el("p", { className: "hint", textContent: "Nothing is saved until reading and sending both work. Without the box above, the connection still switches to encryption before the password is sent." }),
-      problem, el("div", { className: "row" }, button, cancel())));
+      el("p", { className: "hint", textContent: "Nothing is saved until reading and sending both work. The connection is always encrypted before the password is sent." }),
+      problem, el("div", { className: "row" }, button, el("button", { type: "button", textContent: "Change the servers", on: () => serversDialog(account, chosen) }), cancel())));
   password.focus();
 }
 function agentsDialog(account) {

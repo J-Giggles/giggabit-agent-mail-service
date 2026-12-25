@@ -34,6 +34,8 @@ systemctl reset-failed "$SERVICE_NAME.service" >/dev/null 2>&1 || true
 if [ "$MODE" = purge ]; then
   rm -rf "$STATE_DIR" "/run/$SERVICE_NAME"
   rm -f "$CREDENTIAL"
+  rm -rf "/var/lib/.$SERVICE_NAME-key-change"
+  rm -f "$CREDENTIAL.old" "$CREDENTIAL.next" "$CREDENTIAL.next-worker"
   rm -rf "$CONFIG_DIR"
   # Without the stored data, nothing belongs to the account of the service any more.
   if grep -qE '^giggabit-mail:.*/(nologin|false)$' /etc/passwd; then userdel giggabit-mail; fi

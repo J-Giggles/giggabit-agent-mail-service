@@ -35,9 +35,8 @@ attachments are untrusted.
   passkey that root registered, and asks for it again before each change. A one-time
   code of a root command opens it without a passkey, for 15 minutes. Its limits
   are in [the account page guide](account-page.md).
-- An account that was added on the account page, or with `add-account`, is closed to
-  agents until the operator opens it. The `add-password`, `add-google`, and
-  `add-microsoft` commands add open accounts.
+- A new account is closed to agents until the operator opens it, however it was added.
+  Signing in again to an existing account does not change whether agents may use it.
 - HTML is sanitized; remote content is not loaded; links are not opened
   automatically; attachments fail closed through ClamAV and bubblewrap.
 - Messages are parsed in child processes with size, time, memory, and concurrency

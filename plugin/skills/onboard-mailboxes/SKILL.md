@@ -32,6 +32,8 @@ secret-free verification.
    requests identity proof, password, MFA, consent, or account selection.
 6. After the command succeeds, restart the service and run the admin
    verification command.
+   A new account is closed to agents. Only the operator opens it, with
+   `giggabit-agent-mail-service-admin allow-agents ID`.
 7. Report only provider type, grant ID, success/failure, and a redacted blocker
    category.
 8. On a wrong-account or ambiguous grant, revoke it before retrying.

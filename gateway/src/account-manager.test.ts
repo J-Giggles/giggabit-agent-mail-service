@@ -98,7 +98,7 @@ describe("accounts of the operator", () => {
   it("reports one broken server once, instead of asking for every password", async () => {
     result = "unreachable";
     await manager.testAll(OPERATOR);
-    expect(manager.list().notices).toEqual([`The server ${HOST} isn't answering. 2 accounts are affected. Their passwords are probably fine.`]);
+    expect(manager.list().notices).toEqual([`The server ${HOST} isn't answering. 2 accounts are affected. Their passwords are probably fine. If the mailboxes have moved to another provider, reconnect them with its servers.`]);
     // A fault of the server for sending is not one of the server for reading, whose name the notice has.
     result = "sending_certificate";
     time += 60_000;
@@ -140,6 +140,55 @@ describe("accounts of the operator", () => {
       expect(await manager.reconnectPassword("one", login(), OPERATOR)).toMatchObject({ connected: false, text: expect.stringContaining("Nothing was changed.") });
       expect(vault.get("one")).toEqual(passwordSecret("one"));
     }
+  });
+
+  it("sends the password only to the servers that the operator confirmed, and keeps them", async () => {
+    const moved = (username?: string): PasswordLogin => ({ ...login("PLANTED-new", "mail.new.example"), ...(username ? { username } : {}) });
+    expect(view("one")).toMatchObject({ servers: { imap: { host: HOST }, smtp: { host: HOST } }, username: "one@example.com" });
+    result = (connection) => (connection.username === "box-1" ? "works" : "signin_refused");
+    expect(await manager.reconnectPassword("one", moved(), OPERATOR)).toMatchObject({ connected: false });
+    expect(vault.get("one")).toEqual(passwordSecret("one"));
+    time += 60_000;
+    expect(await manager.reconnectPassword("one", moved(" box-1 "), OPERATOR)).toMatchObject({ connected: true });
+    expect(tried.flatMap(({ imap, smtp }) => [imap.host, smtp.host])).toEqual(Array(4).fill("mail.new.example"));
+    expect(vault.get("one")).toMatchObject({ mailboxAddress: "one@example.com", username: "box-1", imap: { host: "mail.new.example" }, smtp: { host: "mail.new.example" }, outboundLimits: LIMITS });
+    for (const name of [" ", "a\nb", "x".repeat(255)]) expect(await problem(() => manager.reconnectPassword("one", { ...moved(), username: name }, OPERATOR)), name).toBe("invalid_username");
+  });
+
+  it("keeps the other name for sending only with the same server and login name", async () => {
+    const sender = () => vault.get("one")!.smtpUsername;
+    for (const [change, expected] of [[login(), "for-sending"], [login("PLANTED-new", "mail.new.example"), undefined], [{ ...login(), username: "another" }, undefined]] as const) {
+      vault.put({ grantId: "one", label: "First", provider: "imap-smtp", secret: { ...passwordSecret("one"), smtpUsername: "for-sending" } });
+      expect(await manager.reconnectPassword("one", change, OPERATOR)).toMatchObject({ connected: true });
+      expect([sender(), tried.at(-1)!.smtpUsername]).toEqual([expected, expected]);
+      time += 60_000;
+    }
+  });
+
+  it("asks for a server that is not stored, and never guesses one", async () => {
+    const { smtp: _smtp, ...withoutSending } = passwordSecret("one");
+    vault.put({ grantId: "one", label: "First", provider: "imap-smtp", secret: withoutSending });
+    expect(view("one")).toMatchObject({
+      state: "needs_you", reason: "no_server", text: expect.stringContaining("is not stored"), address: "one@example.com",
+      servers: { imap: { host: HOST, port: 993, implicit_tls: true }, smtp: { host: "" } },
+    });
+    expect(await problem(() => manager.test("one", OPERATOR))).toBe("no_server");
+    expect(await problem(() => manager.reconnectPassword("one", { ...login(), smtp: { host: "", port: 465, implicit_tls: true } }, OPERATOR))).toBe("invalid_server");
+    expect(tried).toEqual([]);
+    expect(await manager.reconnectPassword("one", login(), OPERATOR)).toMatchObject({ connected: true });
+    expect(view("one")).toMatchObject({ state: "works", servers: { smtp: { host: HOST } } });
+    vault.put({ grantId: "two", label: "Second", provider: "imap-smtp", secret: { mailboxAddress: "two@example.com" } });
+    expect(view("two")).toMatchObject({ reason: "unreadable" });
+    expect(view("two")).not.toHaveProperty("servers");
+  });
+
+  it("marks an account whose stored server only the admin command accepts", () => {
+    for (const host of ["localhost", "127.0.0.1", "203.0.113.7"]) {
+      vault.put({ grantId: "one", label: "First", provider: "imap-smtp", secret: passwordSecret("one", host) });
+      expect(view("one"), host).toMatchObject({ local_server: true, servers: { imap: { host } } });
+    }
+    expect(view("two")).not.toHaveProperty("local_server");
+    expect(view("goo")).not.toHaveProperty("local_server");
   });
 
   it("refuses servers on this machine and incomplete forms, before anything is sent", async () => {

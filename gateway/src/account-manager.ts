@@ -7,7 +7,7 @@ import type { AccountStore } from "./account-store.js";
 import { checkConnection, checkReasons, reasonOf, serverReasons, type CheckReason } from "./connection-check.js";
 import type { GatewayAuditEvent } from "./gateway.js";
 import type { MailboxConnection } from "./imap-smtp-provider.js";
-import { parseSecret, type ParsedMailboxSecret, type VaultMailboxConnectionSource } from "./oauth-connection-source.js";
+import { parseSecret, storedEndpoint, type ParsedMailboxSecret, type VaultMailboxConnectionSource } from "./oauth-connection-source.js";
 import { defaultOutboundLimits } from "./outbound-limits.js";
 import type { CredentialVault, MailboxGrantSummary, MailboxSecret } from "./vault.js";
 
@@ -17,6 +17,8 @@ export interface Operator {
   nodeId: string;
 }
 
+const MOVED = "If the mailboxes have moved to another provider, reconnect them with its servers.";
+const NO_SERVER = "The mail server of this account is not stored. Choose Reconnect and enter it.";
 const problems = {
   unknown_account: "This account does not exist.",
   wrong_kind: "This account signs in another way.",
@@ -24,6 +26,8 @@ const problems = {
   password_missing: "Enter the password.",
   too_soon: "This account was tested a moment ago. Wait a little, so that the provider does not lock it.",
   too_many: "There were too many sign-ins. Wait 15 minutes, so that the provider does not lock the account.",
+  invalid_username: "Enter the login name of this account.",
+  no_server: NO_SERVER,
   invalid_address: "Enter the whole mail address, such as name@example.com, and a name for the account.",
   exists: "This address is connected already. Look for it in the list and reconnect it there.",
   unreadable: checkReasons.unreadable.text,
@@ -44,12 +48,17 @@ export interface AccountView {
   address: string;
   provider: "google" | "microsoft" | "password";
   state: "works" | "needs_you" | "unknown";
-  reason: CheckReason | "not_tested";
+  reason: CheckReason | "not_tested" | "no_server";
   text: string;
   tested_at: string | null;
   /** Whether agents may use this account. It is all of them or none. */
   agents: boolean;
+  /** Only for accounts with a password. The host of a server that is not stored is empty. */
   servers?: { imap: MailServer; smtp: MailServer };
+  /** The login name, for accounts with a password. */
+  username?: string;
+  /** The stored server is one that only the admin command accepts. */
+  local_server?: true;
 }
 export interface MailServer {
   host: string;
@@ -61,12 +70,12 @@ export interface PasswordLogin {
   imap: MailServer;
   smtp: MailServer;
   password: string;
+  /** Without one, a reconnected account keeps its login name, and a new one uses its address. */
+  username?: string | undefined;
 }
 export interface NewAccount extends PasswordLogin {
   label: string;
   address: string;
-  /** Where it differs from the address. */
-  username?: string | undefined;
 }
 export interface ReconnectResult {
   connected: boolean;
@@ -116,6 +125,28 @@ export function settleAccounts(vault: CredentialVault, closed: CredentialVault):
   }
 }
 
+function accepted(value: MailServer): boolean {
+  try {
+    endpoint(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The servers of a readable login that lacks one. A missing one stays empty, because nobody but the operator knows it. */
+function incompleteServers(secret: MailboxSecret): AccountView["servers"] {
+  if (![secret.mailboxAddress, secret.username].every((value) => typeof value === "string" && value)) return undefined;
+  const found = (["imap", "smtp"] as const).map((name) => {
+    try {
+      return server(storedEndpoint(secret[name], name));
+    } catch {
+      return { host: "", port: name === "imap" ? 993 : 465, implicit_tls: true };
+    }
+  }) as [MailServer, MailServer];
+  return found.every(({ host }) => host) ? undefined : { imap: found[0], smtp: found[1] };
+}
+
 export class AccountManager {
   readonly #options: AccountManagerOptions;
   readonly #check: NonNullable<AccountManagerOptions["check"]>;
@@ -140,9 +171,18 @@ export class AccountManager {
       const agents = shelf !== this.#options.closed;
       const provider = PROVIDERS[grant.provider] ?? "password";
       let secret: ParsedMailboxSecret | undefined;
+      let stored: MailboxSecret = {};
       try {
-        secret = parseSecret(shelf.vault.get(grant.grantId) ?? {});
+        stored = shelf.vault.get(grant.grantId) ?? {};
+        secret = parseSecret(stored);
       } catch {
+        const servers = provider === "password" ? incompleteServers(stored) : undefined;
+        if (servers) {
+          return {
+            id: grant.grantId, label: grant.label, address: String(stored.mailboxAddress), username: String(stored.username), provider,
+            state: "needs_you" as const, reason: "no_server" as const, text: NO_SERVER, tested_at: null, agents, servers,
+          };
+        }
         return { id: grant.grantId, label: grant.label, address: "", provider, ...view("unreadable"), tested_at: null, agents };
       }
       const check = this.#options.store.check(grant.grantId);
@@ -159,7 +199,8 @@ export class AccountManager {
         ...(check ? view(check.reason) : { state: "unknown" as const, reason: "not_tested" as const, text: "This account was not tested yet." }),
         tested_at: check?.testedAt ?? null,
         agents,
-        ...(provider === "password" ? { servers: { imap: server(secret.imap), smtp: server(secret.smtp) } } : {}),
+        ...(provider === "password" ? { servers: { imap: server(secret.imap), smtp: server(secret.smtp) }, username: secret.username } : {}),
+        ...(provider === "password" && [secret.imap, secret.smtp].some((stored) => !accepted(server(stored))) ? { local_server: true as const } : {}),
       };
     });
     const notices: string[] = [];
@@ -167,11 +208,11 @@ export class AccountManager {
       // One broken server is one problem, not one for each account.
       for (const reason of serverReasons) {
         const count = reasons.filter((item) => item === reason).length;
-        if (count > 1) notices.push(`${serverNotice(host, reason)} ${count} accounts are affected. Their passwords are probably fine.`);
+        if (count > 1) notices.push(`${serverNotice(host, reason)} ${count} accounts are affected. Their passwords are probably fine. ${MOVED}`);
       }
       const refused = reasons.filter((reason) => reason === "signin_refused").length;
       if (refused > 1) {
-        notices.push(`${host} refuses the password of ${refused} accounts. The host may have changed something, so try one password on its website first.`);
+        notices.push(`${host} refuses the password of ${refused} accounts. The host may have changed something, so try one password on its website first. ${MOVED}`);
       }
     }
     return { accounts, notices };
@@ -208,10 +249,25 @@ export class AccountManager {
   }
 
   async reconnectPassword(grantId: string, login: PasswordLogin, operator: Operator): Promise<ReconnectResult> {
-    const { secret, parsed } = this.#stored(grantId, "password");
+    const { grant, shelf } = this.#find(grantId);
+    if (PROVIDERS[grant.provider] !== "password") throw new ManagerError("wrong_kind");
     const imap = endpoint(login.imap);
     const smtp = endpoint(login.smtp);
     if (typeof login.password !== "string" || !login.password || login.password.length > 1_024) throw new ManagerError("password_missing");
+    const secret = this.#read(shelf, grantId);
+    const username = login.username === undefined ? secret.username : login.username.trim();
+    if (typeof username !== "string" || !username || username.length > 254 || /[\p{Cc}\p{Cf}]/u.test(username)) throw new ManagerError("invalid_username");
+    // Another name for sending belongs to the login name and the server that it was stored with.
+    const sameSender = username === secret.username && String((secret.smtp as { host?: unknown } | undefined)?.host).toLowerCase() === smtp.host;
+    const smtpUsername = sameSender ? secret.smtpUsername : undefined;
+    const changes: MailboxSecret = { username, imap: { ...imap }, smtp: { ...smtp }, auth: { type: "password", password: login.password } };
+    let parsed: ParsedMailboxSecret;
+    try {
+      const { smtpUsername: _old, ...others } = secret;
+      parsed = parseSecret({ ...others, ...(smtpUsername === undefined ? {} : { smtpUsername }), ...changes });
+    } catch {
+      throw new ManagerError("unreadable");
+    }
     return this.#alone(grantId, async () => {
       await this.#refuseOwnMachine(imap.host, smtp.host);
       this.#allow(grantId, imap.host);
@@ -219,7 +275,7 @@ export class AccountManager {
         mailboxAddress: parsed.mailboxAddress, username: parsed.username, ...(parsed.smtpUsername ? { smtpUsername: parsed.smtpUsername } : {}),
         password: login.password, imap, smtp,
       });
-      return this.#settle(grantId, imap.host, reason, operator, secret, { imap: { ...imap }, smtp: { ...smtp }, auth: { type: "password", password: login.password } });
+      return this.#settle(grantId, imap.host, reason, operator, secret, changes, smtpUsername === undefined);
     });
   }
 
@@ -298,7 +354,7 @@ export class AccountManager {
 
   /** Saves the login only if it works. Everything that is not named here stays: ID, label, provider, address, and limits. */
   #settle(
-    grantId: string, host: string, reason: CheckReason, operator: Operator, before: MailboxSecret, changes: MailboxSecret,
+    grantId: string, host: string, reason: CheckReason, operator: Operator, before: MailboxSecret, changes: MailboxSecret, dropSender: boolean,
   ): ReconnectResult {
     this.#countRefusal(host, reason);
     if (reason !== "works") {
@@ -313,7 +369,9 @@ export class AccountManager {
     }
     // Recorded first, because a change without a record must not happen.
     this.#record(operator, grantId, "accounts.reconnect.saved");
-    shelf.vault.put({ grantId, label: grant.label, provider: grant.provider, secret: { ...now, ...changes } });
+    const next: MailboxSecret = { ...now, ...changes };
+    if (dropSender) delete next.smtpUsername;
+    shelf.vault.put({ grantId, label: grant.label, provider: grant.provider, secret: next });
     shelf.connections.forget(grantId);
     this.#options.store.saveCheck(grantId, { reason: "works", testedAt: new Date(this.#now()).toISOString() });
     return { connected: true, text: "Connected again. Reading and sending both work." };
@@ -343,22 +401,12 @@ export class AccountManager {
     return `${name}-${randomBytes(3).toString("hex")}`;
   }
 
-  #stored(grantId: string, provider: AccountView["provider"]): { secret: MailboxSecret; parsed: ParsedMailboxSecret } {
-    const { grant, shelf } = this.#find(grantId);
-    if (PROVIDERS[grant.provider] !== provider) throw new ManagerError("wrong_kind");
-    try {
-      const secret = this.#read(shelf, grantId);
-      return { secret, parsed: parseSecret(secret) };
-    } catch {
-      throw new ManagerError("unreadable");
-    }
-  }
-
   #hostOf(grantId: string): string {
+    const secret = this.#read(this.#find(grantId).shelf, grantId);
     try {
-      return parseSecret(this.#read(this.#find(grantId).shelf, grantId)).imap.host;
+      return parseSecret(secret).imap.host;
     } catch {
-      throw new ManagerError("unreadable");
+      throw new ManagerError(incompleteServers(secret) ? "no_server" : "unreadable");
     }
   }
 

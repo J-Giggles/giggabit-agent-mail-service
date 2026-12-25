@@ -168,7 +168,8 @@ function searchCriteria(query: string): SearchObject {
   return { text: trimmed };
 }
 
-function isLoopbackHost(host: string): boolean {
+/** A mail server on this machine may be used without encryption. */
+export function isLoopbackHost(host: string): boolean {
   return host === "localhost" || host === "127.0.0.1" || host === "::1";
 }
 
