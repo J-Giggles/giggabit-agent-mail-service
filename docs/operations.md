@@ -123,6 +123,48 @@ When a stored login can no longer be read, `revoke` deletes it. Remove its acces
 in the provider account too, because the gateway no longer has the token to do so.
 When no stored login can be read, revoke them all before you add one again.
 
+## A new master key
+
+The master key encrypts all stored logins. To replace it:
+
+```bash
+giggabit-agent-mail-service-admin new-key
+```
+
+The command stops the service for a few seconds. It writes every login again with a
+new key, reads each one back, and only then switches. If something fails before the
+service starts again, the old key and the old logins stay in use. Once the service has
+run with the new key, nothing goes back, because logins may have changed since.
+
+After a crash or a power cut, run the command again: it finishes or undoes what was cut
+off. If the cut came in the middle of the switch, the mail service stays off until you
+do. Its log says so, and an upgrade refuses to run. The audit log goes on, but the same
+message gets another hash in it than before.
+
+The old key and the logins written with it are kept. When everything works, delete them
+for good:
+
+```bash
+giggabit-agent-mail-service-admin remove-old-key
+```
+
+This also deletes the copy of the stored data that the last upgrade saved, because the
+old key can read it. The next upgrade or rollback saves a new one.
+
+It cannot reach copies that this program did not make. A backup or a file system
+snapshot that has both the stored data and `/etc/credstore.encrypted` can still be read
+on this host, and so can every old copy by someone who has the old key itself. Delete
+such backups and snapshots yourself.
+
+`upgrade.sh --rollback` works with the new key, also after `remove-old-key`: it uses the
+earlier version of the program and the current stored data, not the saved copy. An
+earlier version reads whichever key is installed, and the format of the stored logins
+does not change. If it does not have the command `remove-old-key`, the old key stays
+until you go forward again.
+
+A new key does not change the logins themselves. Change passwords and sign in again
+at Google and Microsoft after the new key is in use, not before.
+
 ## Revocation and recovery
 
 Use `giggabit-agent-mail-service-admin revoke` to remove a Mailbox Grant and

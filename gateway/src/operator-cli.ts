@@ -4,12 +4,14 @@
 import { execFile, execFileSync } from "node:child_process";
 import { chmodSync, chownSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import type { AccountView, MailServer } from "./account-manager.js";
+import type { LoginCount } from "./key-worker.js";
 import { checkPageSettings, readPageSettings, type PageSettings, type Passkey } from "./operator-access.js";
+import { newKey, NewKeyError, removeOldKey, type KeyTools } from "./new-key.js";
 import { PromptCancelled, TerminalPrompt } from "./terminal-prompt.js";
 
 const NAME = "giggabit-agent-mail-service";
@@ -277,9 +279,46 @@ function pageOff(tools: Tools, directory: string): void {
   tools.print("The account page is off, and all registered devices were removed.\n");
 }
 
+function keyTools(tools: Tools): KeyTools {
+  const unit = `${NAME}.service`;
+  const state = `/var/lib/${NAME}`;
+  const credential = `/etc/credstore.encrypted/${NAME}-vault-master`;
+  const account = "giggabit-mail";
+  // Root never opens the files of the service account. The same limits as for the check of an upgrade.
+  const worker = (mode: string, next?: string): LoginCount => JSON.parse(execFileSync("systemd-run", [
+    "--quiet", "--wait", "--collect", "--pipe", "-p", `User=${account}`, "-p", `Group=${account}`,
+    "-p", `LoadCredentialEncrypted=mail-vault-master:${credential}`, ...(next ? ["-p", `LoadCredentialEncrypted=mail-vault-master-next:${next}`] : []),
+    "-p", "PrivateNetwork=yes", "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "ProtectSystem=strict", "-p", "ProtectHome=yes",
+    "-p", `ReadWritePaths=${state}`, "-p", "UMask=0077", "-p", "LimitCORE=0", "-p", "RuntimeMaxSec=120",
+    process.execPath, join(dirname(fileURLToPath(import.meta.url)), "key-worker.js"), mode, "--state-dir", state,
+  ], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })) as LoginCount;
+  return {
+    state, credential, notes: `/var/lib/.${NAME}-key-change`, savedCopies: [`/opt/.${NAME}-upgrade/state.tar`, `/opt/.${NAME}-upgrade/state.new`],
+    encrypt: (key, path, name) => { execFileSync("systemd-creds", ["encrypt", "--with-key=auto", `--name=${name}`, "-", path], { input: key, stdio: ["pipe", "ignore", "ignore"] }); },
+    decrypt: (path) => execFileSync("systemd-creds", ["decrypt", "--name=mail-vault-master", path, "-"], { stdio: ["ignore", "pipe", "ignore"] }),
+    hostOnly: () => execFileSync("systemd-creds", ["encrypt", "--with-key=host", "--name=probe", "-", "-"], { input: "probe", stdio: ["pipe", "pipe", "ignore"] }),
+    countLogins: (options) => worker(options?.alone ? "check-alone" : "check"),
+    writeWithNextKey: (next) => worker("write", next),
+    isRunning: () => /^(active|activating|reloading|deactivating)$/.test(execFileSync("systemctl", ["show", unit, "-p", "ActiveState", "--value"], { encoding: "utf8" }).trim()),
+    stop: () => { execFileSync("systemctl", ["stop", unit]); },
+    start: () => { execFileSync("systemctl", ["start", unit]); },
+    check: async () => {
+      for (let tries = 0; tries < 20; tries += 1) {
+        const answered = await tools.call("accounts/list").then(() => true, () => false);
+        if (answered) return true;
+        await new Promise((done) => setTimeout(done, 1_000));
+      }
+      return false;
+    },
+    print: tools.print,
+  };
+}
+
 async function main(): Promise<void> {
   const [command, id, ...rest] = process.argv.slice(2);
   const directory = `/etc/${NAME}`;
+  // A closed terminal must not stop a command half way.
+  process.stdout.on("error", () => undefined);
   const prompt = new TerminalPrompt();
   const tools: Tools = { call: socketCall(`/run/${NAME}/operator.sock`), prompt, print: (text) => void process.stdout.write(text) };
   if (rest.length > 0) throw new CliError("There are too many words in this command. A password is never part of it.");
@@ -297,6 +336,18 @@ async function main(): Promise<void> {
       case "allow-agents":
       case "stop-agents":
         return tools.print(describeAccounts(await tools.call("accounts/agents", { account: (await accountOf(tools, id)).id, allowed: command === "allow-agents" }) as never));
+      case "new-key":
+        if (existsSync(`/opt/.${NAME}-upgrade/record`)) throw new CliError("An upgrade was cut off. Run the upgrade again first.");
+        return await newKey(keyTools(tools));
+      case "remove-old-key": {
+        if (existsSync(`/opt/.${NAME}-upgrade/record`)) throw new CliError("An upgrade was cut off. Run the upgrade again first.");
+        tools.print("This deletes the old key and everything that only it can read: the logins stored with it, and the copy of the stored data that the last upgrade saved. There is no way to get them back.\n");
+        tools.print("The current logins stay. Going back to the earlier version of this program still works too, with: ./scripts/upgrade.sh --rollback\n");
+        const answer = await prompt.ask("Type remove to go on", "stop");
+        prompt.close();
+        if (answer !== "remove") throw new CliError("The old key is still kept.");
+        return await removeOldKey(keyTools(tools));
+      }
       case "page-setup": return await pageSetup(tools, directory);
       case "page-off": return pageOff(tools, directory);
       case "page-certificate": return await fetchCertificate(directory, new URL(settingsOf(directory).origin).hostname);
@@ -316,7 +367,7 @@ async function main(): Promise<void> {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   void main().catch((error: unknown) => {
-    process.stderr.write(`${error instanceof CliError ? error.message : error instanceof PromptCancelled ? "Cancelled. Nothing was changed." : "The command could not be completed."}\n`);
+    process.stderr.write(`${error instanceof CliError || error instanceof NewKeyError ? error.message : error instanceof PromptCancelled ? "Cancelled. Nothing was changed." : "The command could not be completed."}\n`);
     process.exitCode = 1;
   });
 }
