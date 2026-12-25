@@ -56,6 +56,7 @@ fake runuser <<'FAKE'
 shift 3
 if [[ "$1" == tar && -e @T@/state/no-space ]]; then echo part; exit 1; fi
 [[ "$1" != du || ! -e @T@/state/no-du ]] || exit 1
+[[ "$1" != find || ! -e @T@/state/no-find ]] || exit 1
 exec "$@"
 FAKE
 for command in openssl systemd-creds tailscale bwrap clamscan setfacl; do fake "$command" <<< $'#!/bin/sh\nexit 0'; done
@@ -420,6 +421,15 @@ stored_data_cases() {
   run upgrade next; expect 'too little space for the stored data' 'FAIL: There is not enough free space' july active
   ! grep -qE '^(stop|start)' "$t/state/log" || bad 'too little space for the stored data' 'the service was touched'
   umount /opt; rm "/var/lib/$name/large"
+  # Where the stored data has a file system of its own.
+  reset july active july; mount -t tmpfs -o size=100M tmpfs "/var/lib/$name"
+  echo state > "/var/lib/$name/outbound-state.sqlite"; head -c 60M /dev/zero > "/var/lib/$name/large"
+  run upgrade next; expect 'too little space beside the stored data' "FAIL: There is not enough free space in /var/lib/$name for" july active
+  ! grep -qE '^(stop|start)' "$t/state/log" || bad 'too little space beside the stored data' 'the service was touched'
+  umount "/var/lib/$name"
+  reset july active july; touch "$t/state/no-find"; run upgrade next
+  expect 'stored data that cannot be looked through' 'FAIL: The stored data could not be looked through. Nothing was changed.' july active
+  ! grep -qE '^(stop|start)' "$t/state/log" || bad 'stored data that cannot be looked through' 'the service was touched'
 
   reset july active july
   { closed=0; bash -p -- "$t/script" upgrade "$t/payload-next" "${payload_digests[next]}" 100.64.0.1 2>&1 || closed=$?; echo "$closed" > "$t/code"; } | true

@@ -428,14 +428,19 @@ digests() { printf '%s\n%s\n%s\n' "$(digest "$2")" "$(digest "$1/files")" "$(rol
 
 # The stored data is copied while the service is stopped, so its space is checked before.
 check_state_space() {
-  local needed available
+  local needed available found place
   problem='The size of the stored data could not be read.'
   needed="$(runuser -u "$user" -- du -sk --apparent-size "$state_dir" | cut -f1)"
   # Links and folders would not get to the new owner. The service itself makes only files.
-  [[ -z "$(runuser -u "$user" -- find "$state_dir" -mindepth 1 ! -type f -print -quit)" ]] ||
-    fail "The stored data contains something else than files. $unchanged"
-  available="$(df -Pk "${work%/*}" | awk 'NR == 2 { print $4 }')"
-  ((available > needed * 3 + 20480)) || fail "There is not enough free space for a copy of the stored data. $unchanged"
+  problem='The stored data could not be looked through.'
+  found="$(runuser -u "$user" -- find "$state_dir" -mindepth 1 ! -type f -print -quit)"
+  [[ -z "$found" ]] || fail "The stored data contains something else than files. $unchanged"
+  # One copy is saved with the builds, and the new owner gets fresh files where the data is. Going back needs room too.
+  for place in "${work%/*}" "$state_dir"; do
+    problem="The free space in $place could not be read."
+    available="$(df -Pk "$place" | awk 'NR == 2 { print $4 }')"
+    ((available > needed * 3 + 20480)) || fail "There is not enough free space in $place for a copy of the stored data. $unchanged"
+  done
 }
 
 # Loads the program once as the service user, without starting anything, because an old build may not fit this Node.js.
