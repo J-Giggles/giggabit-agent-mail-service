@@ -211,6 +211,16 @@ export class HostMailGateway {
   readonly #providers: Map<string, MailboxProvider>;
   readonly #quarantine: AttachmentQuarantine | undefined;
 
+  /** Lets agents use a mailbox from now on. */
+  open(provider: MailboxProvider): void {
+    this.#providers.set(provider.grant.grantId, provider);
+  }
+
+  /** Agents get the same answer for this mailbox as for one that does not exist. */
+  close(grantId: string): void {
+    this.#providers.delete(grantId);
+  }
+
   constructor(options: HostMailGatewayOptions) {
     this.#providers = new Map();
     for (const provider of options.providers) {

@@ -308,6 +308,12 @@ account_cases() {
   rm "/var/lib/$name/audit.sqlite" || bad 'stored data with a link' 'the link is gone'
   expect 'stored data with a link' 'FAIL: The stored data contains something else than files. Nothing was changed.' july active
   ! grep -qE '^(stop|start)' "$t/state/log" || bad 'stored data with a link' 'the service was touched'
+  # A build without the account page runs as the user of the agents, who must not read its settings.
+  reset july active july; run upgrade next
+  for file in operator-page.json page-certificate.pem page-key.pem; do echo x > "/etc/$name/$file"; chmod 640 "/etc/$name/$file"; done
+  page_modes() { stat -c %a "/etc/$name"/{operator-page.json,page-certificate.pem,page-key.pem} | sort -u; }
+  run rollback; [[ "$last" == PASS* && "$(page_modes)" == 600 ]] || bad 'the settings of the account page' 'an older build could read them'
+  run forward; [[ "$last" == PASS* && "$(page_modes)" == 640 ]] || bad 'the settings of the account page' 'the service cannot read them again'
   # Undo also works when something else than files appears meanwhile.
   reset july active july; run upgrade next; touch "$t/state/extra-link" "$t/state/bad-state"; run rollback
   expect 'a link that appears during a rollback' 'FAIL: The new build cannot read everything' next active july

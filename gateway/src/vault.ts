@@ -38,6 +38,8 @@ export interface MailboxGrantInput {
   label: string;
   provider: string;
   secret: MailboxSecret;
+  /** The new entry gets a later time than this one, also where the clock went back. */
+  laterThan?: string;
 }
 
 export interface MailboxGrantSummary {
@@ -228,7 +230,7 @@ export class CredentialVault {
     assertNonEmpty("label", input.label);
     assertNonEmpty("provider", input.provider);
     const { ciphertext, iv, authTag } = this.#encrypt(input.secret, this.stateFormat(), input.grantId, input.provider);
-    const now = this.#now().toISOString();
+    const now = new Date(Math.max(this.#now().getTime(), input.laterThan ? Date.parse(input.laterThan) + 1 : 0)).toISOString();
 
     this.#database
       .prepare(`

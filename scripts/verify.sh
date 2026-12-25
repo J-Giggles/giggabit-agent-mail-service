@@ -49,7 +49,7 @@ for file in "${required_files[@]}"; do
   }
 done
 
-"$repo_root/scripts/require-commands.sh" bash bun cp find git grep jq mktemp node rg rm sh
+"$repo_root/scripts/require-commands.sh" bash bun cp find git grep jq mktemp node rg rm script sh stty
 
 if find "$repo_root" -type f \( \
   -name '*.sqlite' -o -name '*.sqlite-*' -o -name '*.db' -o -name '*.db-*' -o \

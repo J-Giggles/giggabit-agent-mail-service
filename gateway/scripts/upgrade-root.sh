@@ -226,7 +226,20 @@ hand_over() {
     rm -rf --one-file-system -- "$state_dir/.renewed" || true
     chown -hR "$owner:$owner_group" "$state_dir" || return 1
   fi
-  [[ ! -e "$config_dir" ]] || chown -hR "root:$owner_group" "$config_dir"
+  [[ -e "$config_dir" ]] || return 0
+  local file
+  if [[ "$owner" != "$account" ]]; then
+    # Such a build has no account page, and its user must not read the settings or the key of the page.
+    for file in operator-page.json page-certificate.pem page-key.pem; do
+      [[ ! -e "$config_dir/$file" ]] || chmod 600 "$config_dir/$file" || return 1
+    done
+    chown -hR "root:$owner_group" "$config_dir"
+  else
+    chown -hR "root:$owner_group" "$config_dir" || return 1
+    for file in operator-page.json page-certificate.pem page-key.pem; do
+      [[ ! -e "$config_dir/$file" ]] || chmod 640 "$config_dir/$file" || return 1
+    done
+  fi
 }
 stop_service() { systemctl stop "$unit" && ! is_running; }
 
