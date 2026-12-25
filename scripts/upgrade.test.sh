@@ -75,6 +75,10 @@ case "${*: -1}" in
   *) exec /usr/bin/chown "$@" ;;
 esac
 FAKE
+fake stat <<'FAKE'
+#!/usr/bin/bash
+if [[ "$*" == '-c %U /var/lib/giggabit-agent-mail-service' ]]; then cat @T@/state/owner; else exec /usr/bin/stat "$@"; fi
+FAKE
 fake id <<'FAKE'
 #!/usr/bin/bash
 # As on a real host, where each of these users has a group of its own.
@@ -308,6 +312,19 @@ account_cases() {
   rm "/var/lib/$name/audit.sqlite" || bad 'stored data with a link' 'the link is gone'
   expect 'stored data with a link' 'FAIL: The stored data contains something else than files. Nothing was changed.' july active
   ! grep -qE '^(stop|start)' "$t/state/log" || bad 'stored data with a link' 'the service was touched'
+  # Whoever goes back has to know whose data it is then.
+  owner_said() { grep -c '^The stored data belongs to the user tester again\.$' <<< "$out" || true; }
+  reset july active july; run upgrade next; [[ "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'it is named after an upgrade'
+  for _ in 1 2; do run rollback; [[ "$last" == PASS* && "$(owner_said)" == 1 ]] || bad 'the owner of the stored data' 'it is not named after going back'; done
+  run forward; [[ "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'it is named after going forward'
+  touch "$t/state/no-start-later"; run upgrade later; [[ "$last" == FAIL* && "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'it is named although nothing changed'
+  reset july active july; touch "$t/state/no-start-next"; run upgrade next; [[ "$last" == FAIL* && "$(owner_said)" == 1 ]] || bad 'the owner of the stored data' 'it is not named after a failed upgrade'
+  reset july active july; touch "$t/state/no-useradd"; run upgrade next
+  [[ "$last" == FAIL* && "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'it is named although the data stayed where it was'
+  # Recovery hands the data back, and then the upgrade goes on.
+  reset july active july; touch "$t/state/kill-between-renames" "$t/state/no-exchange"; run upgrade next
+  [[ "$code" == 137 && "$(cat "$t/state/owner")" == "$account" ]] || bad 'the owner of the stored data' 'the run was not killed after the hand-over'
+  run upgrade next; [[ "$last" == PASS* && "$(owner_said)" == 0 ]] || bad 'the owner of the stored data' 'the former one is named at the end'
   # A build without the account page runs as the user of the agents, who must not read its settings.
   reset july active july; run upgrade next
   for file in operator-page.json page-certificate.pem page-key.pem; do echo x > "/etc/$name/$file"; chmod 640 "/etc/$name/$file"; done

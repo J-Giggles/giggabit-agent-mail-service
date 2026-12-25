@@ -52,6 +52,8 @@ unchanged='Nothing was changed.'
 kind='' record_phase='' service='' old_digest='' new_digest=''
 # user owns the stored data and runs the installed build. agent is the user whose agents may enroll.
 user='' group='' agent='' node='' temporary=''
+# The user who has the stored data back from the account of the service.
+returned_to=''
 
 # A closed terminal must not stop the run, so failing to print is not an error.
 say() { printf '%s\n' "$*" 2>/dev/null || true; }
@@ -59,6 +61,7 @@ say() { printf '%s\n' "$*" 2>/dev/null || true; }
 result() {
   phase='done'
   [[ -z "$temporary" ]] || rm -rf -- "$temporary" || true
+  [[ -z "$returned_to" ]] || say "The stored data belongs to the user $returned_to again."
   say "$1: $2"
   case "$1" in PASS) exit 10 ;; FAIL) exit 11 ;; *) exit 13 ;; esac
 }
@@ -221,9 +224,11 @@ hand_over() {
   owner="$(user_of "$1/files/unit")" && owner_group="$(id -gn "$owner")" || return 1
   if [[ "$owner" == "$account" ]]; then
     give_stored_data "$state_dir" "$owner" "$owner_group" || return 1
+    returned_to=''
   else
     # Going back to a build without the account must work whatever is in there, so a leftover draft may stay too.
     rm -rf --one-file-system -- "$state_dir/.renewed" || true
+    [[ "$(stat -c %U "$state_dir")" == "$owner" ]] || returned_to=$owner
     chown -hR "$owner:$owner_group" "$state_dir" || return 1
   fi
   [[ -e "$config_dir" ]] || return 0
@@ -534,6 +539,7 @@ main() {
     [[ "$(role_of "$previous")" != none && "$(< "$previous/digests")" == "$(digests "$previous" "$previous/program")" ]] ||
       fail "The other build is damaged, or was saved by an earlier version of this script. $unchanged"
     if [[ "$action$(role_of "$previous")" == rollbacknewer ]]; then
+      [[ "$user" == "$account" ]] || returned_to=$user
       pass "The earlier build is back already. The service is $(state_word). To go forward again: ./scripts/upgrade.sh --forward"
     elif [[ "$action$(role_of "$previous")" == forwardolder ]]; then
       pass "The newer build is in place already. The service is $(state_word). To go back: ./scripts/upgrade.sh --rollback"

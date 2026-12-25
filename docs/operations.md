@@ -41,7 +41,8 @@ The service runs under its own system account, `giggabit-mail`. The first upgrad
 a version with this account creates it, and gives it the stored data and the
 operator policy. Going back to a version without it returns both to the user that
 the service ran as before. The unused account stays, and nobody can sign in with
-it. Agents of the user who installed the service keep their access. Always run the
+it. The script names the owner when it goes back. Agents of the user who installed the
+service keep their access. Always run the
 `upgrade.sh` of the newest version, also to go back: only it knows both owners.
 
 An upgrade installs no system packages. It names missing ones and stops. It keeps
