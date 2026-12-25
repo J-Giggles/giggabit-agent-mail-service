@@ -16,6 +16,7 @@ required_files=(
   "gateway/systemd/giggabit-agent-mail-service.service.in"
   "gateway/scripts/install-system-service.sh"
   "gateway/scripts/uninstall-system-service.sh"
+  "gateway/scripts/stored-data.sh"
   "plugin/.codex-plugin/plugin.json"
   "plugin/.mcp.json"
   "plugin/skills/complete-magic-link-auth/SKILL.md"
@@ -101,6 +102,7 @@ grep -q '^RuntimeDirectory=giggabit-agent-mail-service$' \
 
 sh -n "$repo_root/gateway/scripts/install-system-service.sh"
 sh -n "$repo_root/gateway/scripts/uninstall-system-service.sh"
+sh -n "$repo_root/gateway/scripts/stored-data.sh"
 for template in "$repo_root"/gateway/bin/*.in; do
   sh -n "$template"
 done

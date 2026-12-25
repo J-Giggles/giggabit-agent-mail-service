@@ -79,5 +79,6 @@ pkexec ./scripts/install-system-service.sh "$PWD" "$USER" "$(tailscale ip -4 | h
 The guided top-level installer supports Arch and Debian-family Production
 Hosts. It installs ClamAV and bubblewrap, creates a systemd credential bound to
 TPM2 plus the host when available or the protected host key otherwise, installs
-root-owned runtime code under `/opt`, and runs the service as the non-root
-operator account.
+root-owned runtime code under `/opt`, and runs the service under its own system
+account, `giggabit-mail`. The user named in the command is the one whose agents may
+enroll.

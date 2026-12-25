@@ -17,13 +17,17 @@ service_active=false
 if has systemctl && systemctl is-active --quiet giggabit-agent-mail-service.service 2>/dev/null; then
   service_active=true
 fi
+own_account=false
+if has systemctl && [[ "$(systemctl show giggabit-agent-mail-service.service -p User --value 2>/dev/null)" == giggabit-mail ]]; then
+  own_account=true
+fi
 tailscale_ready=false
 if has tailscale && tailscale ip -4 2>/dev/null | head -n 1 | grep -Eq '^100\.'; then
   tailscale_ready=true
 fi
 
 required_ok=true
-for command in node jq openssl tailscale systemd-creds clamscan bwrap file; do
+for command in node jq openssl tailscale systemd-creds setfacl clamscan bwrap file; do
   has "$command" || required_ok=false
 done
 systemd_ok=false
@@ -41,13 +45,15 @@ if [[ "$json" == yes ]]; then
     --argjson node_supported "$node_ok" \
     --argjson tailscale_ready "$tailscale_ready" \
     --argjson service_active "$service_active" \
-    '{required_commands:$required_commands,node_supported:$node_supported,systemd_supported:$systemd_supported,tailscale_ready:$tailscale_ready,service_active:$service_active,values_suppressed:true}'
+    --argjson service_account "$own_account" \
+    '{required_commands:$required_commands,node_supported:$node_supported,systemd_supported:$systemd_supported,tailscale_ready:$tailscale_ready,service_active:$service_active,service_account:$service_account,values_suppressed:true}'
 else
   printf 'required commands: %s\n' "$required_ok"
   printf 'systemd supported: %s\n' "$systemd_ok"
   printf 'Node.js supported: %s\n' "$node_ok"
   printf 'tailscale ready: %s\n' "$tailscale_ready"
   printf 'service active: %s\n' "$service_active"
+  printf 'service has its own account: %s\n' "$own_account"
   echo 'No addresses, identifiers, paths, mailbox data, credentials, or logs were collected.'
 fi
 

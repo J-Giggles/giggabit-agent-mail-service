@@ -10,7 +10,17 @@ if [[ "${1:-}" != inside ]]; then
     echo 'Upgrade tests skipped: this host has no user namespaces.'
     exit 0
   fi
-  [[ "${1:-}" == all ]] || exec "${private[@]}" bash "${BASH_SOURCE[0]}" inside cases
+  if [[ "${1:-}" != all ]]; then
+    # The groups do not depend on each other, so they run side by side.
+    logs="$(mktemp -d)" status=0 pids=()
+    trap 'rm -rf -- "${logs:?}"' EXIT
+    # shellcheck disable=SC2086 # GROUPS_TO_RUN is a list.
+    set -- ${GROUPS_TO_RUN:-july v010 shared failures account checks stored-data builds roles user-part}
+    for group in "$@"; do "${private[@]}" bash "${BASH_SOURCE[0]}" inside cases "$group" > "$logs/$group" 2>&1 & pids+=($!); done
+    for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+    for group in "$@"; do echo "-- $group"; cat "$logs/$group"; done
+    exit "$status"
+  fi
   jobs=${JOBS:-4} status=0 pids=()
   for ((job = 0; job < jobs; job++)); do
     "${private[@]}" bash "${BASH_SOURCE[0]}" inside kills "$job" "$jobs" & pids+=($!)
@@ -22,7 +32,8 @@ fi
 name=giggabit-agent-mail-service unit=$name.service
 program=/opt/$name work=/opt/.$name-upgrade
 t="$(mktemp -d)"
-trap 'umount "$t/node" 2>/dev/null || true; rm -rf --one-file-system -- "${t:?}"' EXIT
+# Lazy, because a process that is just ending can still use it.
+trap 'umount --lazy "$t/node" 2>/dev/null || true; rm -rf --one-file-system -- "${t:?}"' EXIT
 mkdir "$t"/{fake,state,builds}
 # Node.js may be below a directory that is about to be covered.
 touch "$t/node"
@@ -31,8 +42,10 @@ real_node=$t/node
 for directory in /opt /run /etc /var/lib /usr/local; do mount -t tmpfs tmpfs "$directory"; done
 mkdir -p /etc/systemd/system /etc/credstore.encrypted /usr/local/{bin,libexec} /var/lib/clamav "/var/lib/$name"
 echo 'root:x:0:0::/:/bin/sh
-tester:x:0:0::/:/bin/sh' > /etc/passwd
-echo 'root:x:0:' > /etc/group
+tester:x:0:0::/:/bin/sh
+other:x:0:0::/:/bin/sh' > /etc/passwd
+printf '%s:x:0:\n' root tester other giggabit-mail > /etc/group
+cp /etc/passwd "$t/passwd"
 touch /var/lib/clamav/main.cvd "/etc/credstore.encrypted/$name-vault-master"
 echo state > "/var/lib/$name/outbound-state.sqlite"
 
@@ -45,7 +58,28 @@ if [[ "$1" == tar && -e @T@/state/no-space ]]; then echo part; exit 1; fi
 [[ "$1" != du || ! -e @T@/state/no-du ]] || exit 1
 exec "$@"
 FAKE
-for command in openssl systemd-creds tailscale bwrap clamscan; do fake "$command" <<< $'#!/bin/sh\nexit 0'; done
+for command in openssl systemd-creds tailscale bwrap clamscan setfacl; do fake "$command" <<< $'#!/bin/sh\nexit 0'; done
+# There is only one real user in here, so these two note who would own the stored data and the operator policy.
+fake useradd <<'FAKE'
+#!/usr/bin/bash
+[[ ! -e @T@/state/no-useradd ]] || exit 1
+echo "$*" >> @T@/state/useradd
+echo "${*: -1}:x:0:0::/:/usr/sbin/nologin" >> /etc/passwd
+FAKE
+fake chown <<'FAKE'
+#!/usr/bin/bash
+case "${*: -1}" in
+  /var/lib/giggabit-agent-mail-service) [[ ! -e @T@/state/no-chown-${2%%:*} ]] || { [[ ! -e @T@/state/extra-draft ]] || mkdir -p /var/lib/giggabit-agent-mail-service/.renewed/deep; exit 1; }; echo "${2%%:*}" > @T@/state/owner ;;
+  /var/lib/giggabit-agent-mail-service/*) [[ "$(cat @T@/state/owner)" == root ]] || echo 'copy in an open folder' >> @T@/state/unsafe ;;
+  /etc/giggabit-agent-mail-service) [[ "$1" == -hR && "$2" == root:* ]] && echo "${2#*:}" > @T@/state/policy-group ;;
+  *) exec /usr/bin/chown "$@" ;;
+esac
+FAKE
+fake id <<'FAKE'
+#!/usr/bin/bash
+# As on a real host, where each of these users has a group of its own.
+if [[ "$1" == -gn ]]; then grep -q "^$2:" /etc/passwd && echo "$2"; else exec /usr/bin/id "$@"; fi
+FAKE
 fake mv <<'FAKE'
 #!/usr/bin/bash
 # Debian 12 knows neither of these options.
@@ -62,7 +96,7 @@ s=@T@/state name=giggabit-agent-mail-service
 echo "$*" >> $s/log
 case "$1" in
   show) case "$4" in
-      User) echo tester ;; ActiveState) cat $s/active ;; SubState) cat $s/sub 2>/dev/null || echo x ;;
+      User) if [[ -e $s/other-user ]]; then echo other; else sed -n 's/^User=//p' /etc/systemd/system/$name.service; fi ;; ActiveState) cat $s/active ;; SubState) cat $s/sub 2>/dev/null || echo x ;;
       FragmentPath) echo /etc/systemd/system/$name.service ;;
     esac ;;
   is-enabled) [[ ! -e $s/disabled ]] || { echo disabled; exit 1; }; echo enabled ;;
@@ -73,6 +107,8 @@ case "$1" in
     build="$(sed -n "s/.*build = '\(.*\)'.*/\1/p" /opt/$name/dist/gateway.js 2>/dev/null)"
     [[ -n "$build" ]] || exit 1
     [[ ! -e $s/no-start-$build ]] || exit 1
+    # A service cannot read data that belongs to another user.
+    [[ "$(cat $s/owner)" == "$(sed -n 's/^User=//p' /etc/systemd/system/$name.service)" ]] || { echo start >> $s/wrong-owner; exit 1; }
     ! grep -q operator-config /etc/systemd/system/$name.service || [[ -e /etc/$name/operator.json ]] || exit 1
     echo active > $s/active ;;
 esac
@@ -80,12 +116,14 @@ FAKE
 fake systemd-run <<'FAKE'
 #!/usr/bin/bash
 s=@T@/state; echo "$*" >> $s/checks
+[[ "$*" == *"User=$(cat $s/owner) "* ]] || { echo check >> $s/wrong-owner; exit 1; }
 [[ "$(cat $s/active)" != active ]] || { echo running >> $s/unsafe; exit 1; }
 if [[ -e $s/kill-in-check ]]; then
   rm $s/kill-in-check
   (exec -a "node /opt/giggabit-agent-mail-service/dist/admin-main.js check-state" sleep 60) >/dev/null 2>&1 9>&- & echo $! > $s/check-pid
   kill -KILL "$(ps -o ppid= $PPID | tr -d ' ')" $PPID; exit 1
 fi
+[[ ! -e $s/extra-link ]] || { rm $s/extra-link; ln -s /nowhere /var/lib/giggabit-agent-mail-service/audit.sqlite; }
 [[ ! -e $s/all-bad ]] || { echo '{"ok":false,"logins":{"july":0,"public":0,"unreadable":2},"problems":["logins"]}'; exit 1; }
 [[ ! -e $s/bad-state ]] || { echo '{"ok":false,"logins":{"july":1,"public":0,"unreadable":1},"problems":["logins"]}'; exit 1; }
 [[ "$*" != *--adopt-july* ]] || echo july > $s/format
@@ -100,7 +138,7 @@ write_files_digest() {
   tree_digest "$t/plain" > "$1/program/files.digest"
 }
 
-# make_build NAME LABELS CHECKS: a complete slot, as an installation of that build has it.
+# make_build NAME LABELS CHECKS USER: a complete slot, as an installation of that build has it.
 make_build() {
   local b=$t/builds/$1 file
   mkdir -p "$b"/{program/{dist,bin,node_modules/.bin},files}
@@ -115,15 +153,19 @@ make_build() {
   printf '#!/bin/sh\n# %s\n[ "$(cat %s/state/active)" = active ] && [ ! -e %s/state/bad-tools-%s ] && echo '\''{"result":{"tools":[{"name":"send"}]}}'\''\n' "$1" "$t" "$t" "$1" > "$b/files/agent"
   printf '#!/bin/sh\n# %s admin\n' "$1" > "$b/files/admin"
   printf '#!/bin/sh\n# %s root\n' "$1" > "$b/files/admin-root"
-  printf '# %s\n[Service]\nExecStart=x\n' "$1" > "$b/files/unit"
+  printf '# %s\n[Service]\nUser=%s\nExecStart=x\n' "$1" "$4" > "$b/files/unit"
+  [[ "$4" == tester ]] || printf '[X-Giggabit]\nAgentUser=tester\n' >> "$b/files/unit"
   [[ "$1" == july ]] || echo '# --operator-config' >> "$b/files/unit"
   chmod 755 "$b"/files/{agent,admin,admin-root} "$b/program/bin/$name"
   [[ "$3" == none ]] || write_files_digest "$b"
 }
-make_build july host-mail-vault none
-make_build v010 giggabit-agent-mail-service-vault none
-make_build next 'host-mail-vault giggabit-agent-mail-service-vault' check-state
-make_build later 'host-mail-vault giggabit-agent-mail-service-vault' check-state
+account=giggabit-mail
+make_build july host-mail-vault none tester
+make_build v010 giggabit-agent-mail-service-vault none tester
+# Reads both kinds of login, and still runs under the account of the operator.
+make_build shared 'host-mail-vault giggabit-agent-mail-service-vault' check-state tester
+make_build next 'host-mail-vault giggabit-agent-mail-service-vault' check-state $account
+make_build later 'host-mail-vault giggabit-agent-mail-service-vault' check-state $account
 # The same program as next, with another unit.
 cp -R --no-dereference "$t/builds/next" "$t/builds/unit"; echo '# hardened' >> "$t/builds/unit/files/unit"; write_files_digest "$t/builds/unit"
 
@@ -133,7 +175,8 @@ make_payload() {
   mkdir "$p"; cp -R --no-dereference "$b/program" "$p/program"; rm -r "$p/program/bin" "$p/program/files.digest"; mkdir "$p/templates"
   sed "s#$t/fake/node#@NODE_BIN@#" "$b/program/bin/$name" > "$p/templates/$name.in"
   cp "$b/files/agent" "$p/templates/$name-agent.in"; cp "$b/files/admin" "$p/templates/$name-admin.in"
-  cp "$b/files/admin-root" "$p/templates/$name-admin-root.in"; cp "$b/files/unit" "$p/templates/$unit.in"
+  cp "$b/files/admin-root" "$p/templates/$name-admin-root.in"
+  sed "s#=$account\$#=@RUNTIME_USER@#; s#=tester\$#=@AGENT_USER@#" "$b/files/unit" > "$p/templates/$unit.in"
 }
 make_payload next; make_payload later; make_payload unit
 # Kept, so that a long run does not depend on the checkout.
@@ -142,6 +185,7 @@ for build in next later unit; do payload_digests[$build]="$(tree_digest "$t/payl
 
 # The script under test, with the stand-ins first in its path. KILL_AT stops it after that many commands.
 sed "s#^export PATH=#export PATH=$t/fake:#; s#^umask 022#umask 022; . $t/hook#" "$here/../gateway/scripts/upgrade-root.sh" > "$t/script"
+cp "$here/../gateway/scripts/stored-data.sh" "$t/"
 grep -q "$t/hook" "$t/script" && grep -q "PATH=$t/fake" "$t/script"
 cat > "$t/hook" <<'HOOK'
 commands_run=0
@@ -155,9 +199,14 @@ if [[ -n "${COUNT_FILE:-}" ]]; then set -T; trap count_command DEBUG; fi
 HOOK
 
 file_of() { case "$1" in agent) echo "/usr/local/bin/$name-agent" ;; admin) echo "/usr/local/bin/$name-admin" ;; unit) echo "/etc/systemd/system/$unit" ;; *) echo "/usr/local/libexec/$name-admin-root" ;; esac; }
+owner_of() { sed -n 's/^User=//p' "$t/builds/$1/files/unit"; }
 reset() { # BUILD STATE FORMAT
   local file
   rm -rf "$program" "$work" "/etc/${name:?}" "$t"/state/*
+  cp "$t/passwd" /etc/passwd
+  rm -rf "/var/lib/${name:?}"; mkdir "/var/lib/$name"; echo state > "/var/lib/$name/outbound-state.sqlite"
+  owner_of "$1" | tee "$t/state/owner" > "$t/state/policy-group"
+  [[ "$(cat "$t/state/owner")" == tester ]] || echo "$account:x:0:0::/:/usr/sbin/nologin" >> /etc/passwd
   cp -R --no-dereference "$t/builds/$1/program" "$program"
   for file in agent admin unit admin-root; do cp "$t/builds/$1/files/$file" "$(file_of "$file")"; done
   [[ "$1" == july ]] || { mkdir "/etc/$name"; echo '{}' > "/etc/$name/operator.json"; }
@@ -181,6 +230,10 @@ whole() { # CASE BUILD STATE [PREVIOUS]
     [[ "$(stat -c %a "$(file_of "$file")")" == "$(stat -c %a "$t/builds/$2/files/$file")" ]] || { bad "$1" "$file has the wrong mode"; return; }
   done
   [[ "$(cat "$t/state/active")" == "$3" ]] || { bad "$1" "the service is $(cat "$t/state/active"), not $3"; return; }
+  [[ "$(cat "$t/state/owner")" == "$(owner_of "$2")" ]] || { bad "$1" "the stored data belongs to $(cat "$t/state/owner"), not to the user of $2"; return; }
+  [[ ! -e "/etc/$name" || "$(cat "$t/state/policy-group")" == "$(owner_of "$2")" ]] || { bad "$1" "the service of $2 cannot read the operator policy"; return; }
+  [[ "$(cat "/var/lib/$name/outbound-state.sqlite")" == state && -z "$(find "/var/lib/$name" -name .renewed -o -type l)" ]] || { bad "$1" 'the stored data is not whole'; return; }
+  [[ ! -e "$t/state/wrong-owner" ]] || { bad "$1" "a $(head -n 1 "$t/state/wrong-owner") ran as a user who does not own the stored data"; return; }
   [[ ! -e "$t/state/unsafe" ]] || { bad "$1" 'stored data was checked while the service ran'; return; }
   for file in "$work"/{record,new,old}; do [[ ! -e "$file" ]] || { bad "$1" "$file is left"; return; }; done
   if [[ -n "${4:-}" ]]; then
@@ -198,22 +251,23 @@ expect() { # CASE RESULT BUILD STATE [PREVIOUS]
   ((failures > before)) || echo "ok   $1"
 }
 
-cases() {
-  for from in july v010; do
-    format=public; [[ $from != july ]] || format=july
-    for state in active inactive; do
-      for exchange in yes no; do
-        reset $from $state $format; [[ $exchange == yes ]] || touch "$t/state/no-exchange"
-        run upgrade next; expect "upgrade from $from, $state, exchange $exchange" PASS next $state $from
-        run rollback; expect '  and back' PASS $from $state next
-        run rollback; expect '  and back once more changes nothing' 'PASS: The earlier build is back already. The service' $from $state next
-        run forward; expect '  and forward again' PASS next $state $from
-        run forward; expect '  and forward once more changes nothing' 'PASS: The newer build is in place already. The service' next $state $from
-        run upgrade later; expect '  and on to a later build' PASS later $state next
-        run upgrade later; expect '  and the same build again' 'PASS: This build is already installed. Nothing' later $state next
-      done
+moves() {
+  local from=$1
+  format=public; [[ "$from" != july ]] || format=july
+  for state in active inactive; do
+    for exchange in yes no; do
+      reset "$from" $state $format; [[ $exchange == yes ]] || touch "$t/state/no-exchange"
+      run upgrade next; expect "upgrade from $from, $state, exchange $exchange" PASS next $state "$from"
+      run rollback; expect '  and back' PASS "$from" $state next
+      run rollback; expect '  and back once more changes nothing' 'PASS: The earlier build is back already. The service' "$from" $state next
+      run forward; expect '  and forward again' PASS next $state "$from"
+      run forward; expect '  and forward once more changes nothing' 'PASS: The newer build is in place already. The service' next $state "$from"
+      run upgrade later; expect '  and on to a later build' PASS later $state next
+      run upgrade later; expect '  and the same build again' 'PASS: This build is already installed. Nothing' later $state next
     done
   done
+}
+failure_cases() {
   reset july active july; run upgrade next
   grep -q -- '--adopt-july' "$t/state/checks" || bad 'adopting' 'the July format was not adopted'
   [[ "$(stat -c '%a %a' "$work/record" 2>/dev/null)" == '' && "$(stat -c %a "$work")" == 711 && "$(stat -c %a "$work/state.tar")" == 600 ]] || bad 'modes' 'the work directory is open'
@@ -229,6 +283,44 @@ cases() {
       expect "upgrade with $reason" 'FAIL' july active
     fi
   done
+}
+account_cases() {
+  reset july active july; run check next
+  [[ ! -e "$t/state/useradd" ]] || bad 'the service account' '--check created it'
+  grep -q "account of its own: $account" <<< "$out" || bad 'the service account' '--check does not announce it'
+  # The new owner gets files of its own.
+  exec 7< "/var/lib/$name/outbound-state.sqlite"
+  run upgrade next
+  [[ "/dev/fd/7" -ef "/var/lib/$name/outbound-state.sqlite" ]] && bad 'the stored data' 'the account of the service did not get a file of its own'
+  exec 7<&-
+  run rollback; run forward
+  [[ "$(wc -l < "$t/state/useradd")" == 1 ]] || bad 'the service account' 'it was not created exactly once'
+  grep -q -- '--system .*--shell /usr/sbin/nologin' "$t/state/useradd" || bad 'the service account' 'somebody could sign in with it'
+  reset july active july; touch "$t/state/no-useradd"; run upgrade next; expect 'no service account' 'FAIL: The account of the service could not be prepared. The old build is back' july active
+  reset july active july; echo "$account:x:0:0::/:/bin/sh" >> /etc/passwd; run upgrade next
+  expect 'an account that somebody uses' 'FAIL: The account of the service could not be prepared. The old build is back' july active
+  reset july active july; touch "$t/state/no-chown-$account"; run upgrade next; expect 'stored data that cannot change hands' 'FAIL: The stored data could not be handed over' july active
+  reset july active july; touch "$t/state/no-chown-$account"; touch "$t/state/extra-draft"; run upgrade next
+  expect 'a leftover draft on the way back' 'FAIL: The stored data could not be handed over' july active
+  reset july active july; run upgrade next; touch "$t/state/no-chown-tester"; run rollback; expect '  nor on the way back' 'FAIL: The stored data could not be handed over' next active july
+  reset july active july; ln -s "$t/elsewhere" "/var/lib/$name/audit.sqlite"; run upgrade next
+  # It is still there, because nothing was changed.
+  rm "/var/lib/$name/audit.sqlite" || bad 'stored data with a link' 'the link is gone'
+  expect 'stored data with a link' 'FAIL: The stored data contains something else than files. Nothing was changed.' july active
+  ! grep -qE '^(stop|start)' "$t/state/log" || bad 'stored data with a link' 'the service was touched'
+  # Undo also works when something else than files appears meanwhile.
+  reset july active july; run upgrade next; touch "$t/state/extra-link" "$t/state/bad-state"; run rollback
+  expect 'a link that appears during a rollback' 'FAIL: The new build cannot read everything' next active july
+  # As after an upgrade with a script from before the account.
+  reset next active july; run upgrade later; sed -i '/AgentUser/d' "$(file_of unit)"; run upgrade next
+  expect 'a unit that does not name the user of the agents' PASS next active
+  reset next active july; sed -i '/AgentUser/d' "$(file_of unit)"; run upgrade later
+  [[ "$last" == 'FAIL: The user whose agents use the service is unknown. Nothing was changed.' ]] || bad 'an unknown user of the agents' 'it was not refused'
+  reset july active july; touch "$t/state/other-user"; run upgrade next; rm "$t/state/other-user"
+  expect 'a unit whose user was changed elsewhere' 'FAIL: The user of the service is set somewhere else than in its unit file. Nothing was changed.' july active
+
+}
+check_cases() {
   reset next active july; run upgrade later; touch "$t/state/no-start-next"; run rollback; expect 'a failed rollback keeps its target' FAIL later active next
   rm "$t/state/no-start-next"; run rollback; expect '  and works later' PASS next active later
   reset july activating july; echo auto-restart > "$t/state/sub"; touch "$t/state/no-start-july" "$t/state/no-start-next"; run upgrade next
@@ -266,7 +358,7 @@ user_part() {
   local repo=$t/repo b=$t/payload-next/program
   mkdir -p "$repo"/{scripts,gateway/{scripts,bin,systemd}}
   cp "$here"/{upgrade.sh,version-policy.mjs} "$repo/scripts/"
-  cp "$t/script" "$repo/gateway/scripts/upgrade-root.sh"
+  cp "$t/script" "$repo/gateway/scripts/upgrade-root.sh"; cp "$t/stored-data.sh" "$repo/gateway/scripts/"
   cp "$t/payload-next/templates/$name"{,-agent,-admin,-admin-root}.in "$repo/gateway/bin/"
   cp "$t/payload-next/templates/$unit.in" "$repo/gateway/systemd/"
   cp -R --no-dereference "$b/package.json" "$b/node_modules" "$repo/gateway/"
@@ -292,7 +384,7 @@ as_user() {
 }
 says() { if [[ "$code" == "$2" && "$last" == "$3"* ]]; then echo "ok   $1"; else bad "$1" "expected $2 $3, got $code"; fi; }
 
-review_cases() {
+stored_data_cases() {
   reset july active july; run upgrade next; run upgrade unit; expect 'a build that differs only in its unit' PASS unit active next
 
   reset july active july; run upgrade next; echo good > "$work/state.tar"
@@ -320,6 +412,8 @@ review_cases() {
   run rollback; expect 'recovery without a usable Node.js' 'PASS: The old build is back' july active
   /usr/bin/mv "$t/fake/node.away" "$t/fake/node"
 
+}
+build_cases() {
   reset july active july; touch "$t/state/old-node"; run upgrade next; expect 'an old Node.js' 'FAIL: The new build needs Node.js 24.18.0' july active
   run check next; expect '--check with an old Node.js' 'FAIL: The new build needs Node.js 24.18.0' july active; rm "$t/state/old-node"
   touch "$t/state/no-du"; run upgrade next; expect 'stored data that cannot be measured' 'FAIL: The size of the stored data could not be read. Nothing was changed.' july active; rm "$t/state/no-du"
@@ -330,6 +424,8 @@ review_cases() {
   run rollback; expect '  and back' PASS next active unit
   reset july active july; run upgrade next; run rollback; run upgrade later; run rollback; expect 'rollback, a third build, rollback' PASS july active later
 
+}
+role_cases() {
   for role in missing empty wrong turned; do
     reset july active july; run upgrade next
     case $role in missing) rm "$work/previous/role" ;; empty) : > "$work/previous/role" ;; wrong) echo x > "$work/previous/role" ;; turned) echo newer > "$work/previous/role" ;; esac
@@ -352,6 +448,8 @@ review_cases() {
   grep -q 'does not start by itself' <<< "$out" || bad 'a service that is not enabled' 'it does not say so'
   reset july active july; run upgrade next; ! grep -q 'does not start by itself' <<< "$out" || bad 'an enabled service' 'it says that it is not'
 
+}
+user_part_cases() {
   user_part
   for command in upgrade rollback; do
     reset july active july; touch "$t/state/kill-between-renames" "$t/state/no-exchange"; run upgrade next
@@ -439,7 +537,13 @@ measure() { # FIRST EXCHANGE
 }
 
 case "$2" in
-  cases) [[ -n "${ONLY_REVIEW:-}" ]] || cases; review_cases ;;
+  cases)
+    case "$3" in
+      july | v010 | shared) moves "$3" ;; failures) failure_cases ;; account) account_cases ;; checks) check_cases ;;
+      stored-data) stored_data_cases ;; builds) build_cases ;; roles) role_cases ;; user-part) user_part_cases ;;
+      *) echo "unknown group: $3" >&2; exit 2 ;;
+    esac
+    ;;
   kills)
     job=$3 jobs=$4
     for first in ${FIRST:-upgrade rollback forward}; do

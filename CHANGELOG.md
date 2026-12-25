@@ -27,6 +27,9 @@ notes.
   `upgrade.sh --check`, `upgrade.sh --rollback`, and `upgrade.sh --forward`.
   `install.sh` is now for new hosts only. A saved version that does not say whether
   it is older or newer is refused;
+- run the service under its own system account, `giggabit-mail`. An upgrade
+  creates the account and hands the stored data over, and `upgrade.sh --rollback`
+  hands it back. The `acl` package is a new requirement;
 - refuse to create a new master key when a login vault exists;
 - let only one process at a time use the stored state, and add
   `admin check-state`;
