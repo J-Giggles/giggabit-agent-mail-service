@@ -300,7 +300,17 @@ export class HostMailGateway {
     return this.#exportGrants.has(grantId) && this.#providers.has(grantId);
   }
 
-  async callTool(principal: AgentPrincipal, tool: string, input: ToolArguments): Promise<Record<string, unknown>> {
+  /** `hasEnded` says whether the run is over. The gateway asks at the start, and again after a wait and before it starts something new. */
+  async callTool(
+    principal: AgentPrincipal,
+    tool: string,
+    input: ToolArguments,
+    hasEnded: () => boolean = () => false,
+  ): Promise<Record<string, unknown>> {
+    const assertRunning = () => {
+      if (hasEnded()) throw new Error("the run has ended");
+    };
+    assertRunning();
     const grantId = requiredString(input, "grant_id");
     const provider = this.#providers.get(grantId);
     if (!provider) {
@@ -490,6 +500,7 @@ export class HostMailGateway {
           message.to.some((address) => sameAddress(address, recipientAlias)),
       );
       if (candidates.length !== 1) throw new Error("magic link message correlation failed");
+      assertRunning();
       const message = await provider.read({ folder, messageRef: candidates[0]!.messageRef });
       if (
         !arrivedSince(message, requestTime) ||
@@ -619,8 +630,9 @@ export class HostMailGateway {
       }
       if (input.action === "discard") {
         const attachmentRef = requiredString(input, "attachment_ref");
-        const discarded = await this.#quarantine?.discard(principal.runId, grantId, attachmentRef) ?? false;
-        if (discarded) await this.#record(principal, grantId, "attachments.discard", attachmentRef);
+        const discarded = await this.#quarantine?.discard(principal.runId, grantId, attachmentRef, () =>
+          this.#record(principal, grantId, "attachments.discard", attachmentRef),
+        ) ?? false;
         return { action: "discard", grant_id: grantId, discarded };
       }
       throw new Error("unsupported attachments action");
@@ -685,6 +697,8 @@ export class HostMailGateway {
       } else {
         to = recipients(input, "to", true);
       }
+      // Reading the original of a reply takes a while.
+      assertRunning();
       const reservation = this.#circuitBreaker.reserve({
         grantId,
         idempotencyKey,
@@ -873,6 +887,11 @@ export class HostMailGateway {
         contentType: attachment.content_type,
         content,
       });
+      // The run may have ended, the attachment expired, or the mailbox been closed to agents during the check or the scan.
+      const assertStillThere = () => {
+        if (resolve() !== attachment) throw new AttachmentExportRefusal("unavailable");
+      };
+      assertStillThere();
       let clean;
       try {
         clean = (await this.#exportScanner?.scanContent(content))?.clean;
@@ -881,8 +900,7 @@ export class HostMailGateway {
       }
       if (clean === undefined) throw new AttachmentExportRefusal("scan_failed");
       if (!clean) throw new AttachmentExportRefusal("infected");
-      // The run may have ended, the attachment expired, or the mailbox been closed to agents during the check or the scan.
-      if (resolve() !== attachment) throw new AttachmentExportRefusal("unavailable");
+      assertStillThere();
       return { content, checked };
     } catch (error) {
       content.fill(0);

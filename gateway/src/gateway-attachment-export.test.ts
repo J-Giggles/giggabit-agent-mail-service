@@ -1,8 +1,9 @@
 import { createCipheriv } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rename, rm, symlink } from "node:fs/promises";
+import { mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -121,6 +122,7 @@ interface SetupOptions {
   audit?: (event: GatewayAuditEvent) => void;
   now?: () => Date;
   checker?: AttachmentChecker;
+  maxRunBytes?: number;
 }
 
 const principal = (runId = "run-1") => ({
@@ -154,6 +156,7 @@ async function setup(fixture: Fixture, options: SetupOptions = {}) {
   const quarantine = new AttachmentQuarantine({
     root,
     scanner: downloadScanner,
+    ...(options.maxRunBytes ? { maxRunBytes: options.maxRunBytes } : {}),
     ...(options.now ? { now: options.now } : {}),
   });
   const gateway = new HostMailGateway({
@@ -177,7 +180,7 @@ async function setup(fixture: Fixture, options: SetupOptions = {}) {
     });
   await call("download");
   events.length = 0;
-  return { call, downloadScanner, duringDownload, events, gateway, provider, quarantine, scanContent };
+  return { call, downloadScanner, duringDownload, events, gateway, provider, quarantine, root, scanContent };
 }
 
 async function expectRefused(fixture: Fixture, reason: string, options?: SetupOptions): Promise<void> {
@@ -327,16 +330,46 @@ describe("Attachment export gates", () => {
   });
 
   it("frees the space of an attachment that the agent discards, and only that", async () => {
-    const { call, events } = await setup(sample);
+    const { call, events, root } = await setup(sample, { maxRunBytes: 2 * sample.content.length });
     await call("download", "mailbox-2");
+    await expect(call("download", "mailbox-2")).rejects.toThrow();
     events.length = 0;
     await expect(call("discard")).resolves.toEqual({ action: "discard", grant_id: "mailbox-1", discarded: true });
     await expect(call("discard")).resolves.toMatchObject({ discarded: false });
     await expect(call("discard", "mailbox-2", "run-2")).resolves.toMatchObject({ discarded: false });
     expect(events.map((event) => event.action)).toEqual(["attachments.discard"]);
+    expect(await readdir(join(root, "run-1"))).toHaveLength(1);
     await expect(call("export")).rejects.toThrow("attachment export was refused");
     await call("download");
     await expect(call("export")).resolves.toMatchObject({ action: "export" });
+  });
+
+  it("keeps an attachment when its discard cannot be recorded", async () => {
+    let failing = false;
+    const { call } = await setup(sample, {
+      audit: () => {
+        if (failing) throw new Error("audit unavailable");
+      },
+    });
+    failing = true;
+    await expect(call("discard")).rejects.toThrow("audit unavailable");
+    failing = false;
+    await expect(call("discard")).resolves.toMatchObject({ discarded: true });
+  });
+
+  it("does not start a scan for a run that ended during the check", async () => {
+    const during = { run: async () => {} };
+    const checker: AttachmentChecker = {
+      check: async (input) => {
+        await during.run();
+        return checkExportableAttachment(input);
+      },
+    };
+    const { call, events, quarantine, scanContent } = await setup(sample, { checker });
+    during.run = () => quarantine.cleanupRun("run-1");
+    await expect(call("export")).rejects.toThrow("attachment export was refused");
+    expect(events.map((event) => event.action)).toEqual(["attachments.export.refused.unavailable"]);
+    expect(scanContent).not.toHaveBeenCalled();
   });
 
   it("records an export that names no attachment", async () => {
@@ -718,7 +751,9 @@ describe("Content checks in a process of their own", () => {
   }, 20_000);
 
   it.each(["hang", "exit", "exhaust"])("refuses a file when its process does not answer: %s", async (behaviour) => {
-    const checker = new ProcessAttachmentChecker({ timeoutMs: 1_500, processUrl: new URL("./misbehaving-check-process.mjs", import.meta.url) });
+    const timeoutMs = behaviour === "hang" ? 1_500 : 15_000;
+    const started = performance.now();
+    const checker = new ProcessAttachmentChecker({ timeoutMs, processUrl: new URL("./misbehaving-check-process.mjs", import.meta.url) });
     let turns = 0;
     const clock = setInterval(() => { turns += 1; }, 20);
     try {
@@ -728,5 +763,16 @@ describe("Content checks in a process of their own", () => {
     }
     // The gateway went on working meanwhile.
     if (behaviour === "hang") expect(turns).toBeGreaterThan(20);
+    // The others ended by themselves, one of them at its memory limit.
+    else expect(performance.now() - started).toBeLessThan(timeoutMs);
   }, 20_000);
+
+  it("says that the host is busy when the process does not start in time", async () => {
+    const root = await mkdtemp(join(tmpdir(), "slow-check-"));
+    roots.push(root);
+    const slow = join(root, "slow.mjs");
+    await writeFile(slow, "setInterval(() => {}, 1_000);\n");
+    const checker = new ProcessAttachmentChecker({ startTimeoutMs: 300, processUrl: pathToFileURL(slow) });
+    await expectRefused(sample, "busy", { checker });
+  });
 });

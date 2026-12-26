@@ -43,8 +43,8 @@ const commonInputSchema = {
   public_key: z.string().optional(),
 };
 
-/** These follow from the file alone, whose name, type, and size the agent knows already. */
-const NEVER_EXPORTED: ReadonlySet<AttachmentExportRefusalReason> = new Set(["invalid_content", "too_large", "type_mismatch", "type_not_allowed"]);
+/** These follow from the file alone, so trying again cannot help. `too_large` depends on the operator's limit instead. */
+const NEVER_EXPORTED: ReadonlySet<AttachmentExportRefusalReason> = new Set(["invalid_content", "type_mismatch", "type_not_allowed"]);
 
 /** Most failures say the same, because their reason belongs to the operator. A few say what the agent can do. */
 export function messageForAgents(error: unknown): string {
@@ -68,7 +68,6 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
   const register = (
     name: "attachments" | "folders" | "magic_link" | "messages" | "send",
     description: string,
-    readOnly: boolean,
   ) => {
     server.registerTool(
       name,
@@ -78,7 +77,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
           ? { action: z.enum(["list", "create"]), grant_id: commonInputSchema.grant_id, folder: commonInputSchema.folder }
           : commonInputSchema,
         annotations: {
-          readOnlyHint: readOnly,
+          readOnlyHint: false,
           destructiveHint: name === "magic_link" || name === "messages" || name === "send",
           idempotentHint: name !== "magic_link" && name !== "send",
           openWorldHint: name === "send",
@@ -86,9 +85,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
       },
       async (input: Record<string, unknown>) => {
         try {
-          // The run may have ended after the request was accepted. Nothing waits between this check and the call.
-          if (hasEnded()) throw new Error("the run has ended");
-          const { content_base64: blob, ...result } = await gateway.callTool(principal, name, input);
+          const { content_base64: blob, ...result } = await gateway.callTool(principal, name, input, hasEnded);
           const text = { type: "text" as const, text: JSON.stringify(result) };
           if (typeof blob !== "string") return { content: [text], structuredContent: result };
           // Exported bytes appear once, as a binary resource, so the response does not repeat them.
@@ -113,13 +110,12 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
     );
   };
 
-  register("folders", "List or create folders for an explicitly connected mailbox grant. Use / for nested paths.", false);
-  register("messages", "Search, read, move, and recoverably trash mailbox messages.", false);
+  register("folders", "List or create folders for an explicitly connected mailbox grant. Use / for nested paths.");
+  register("messages", "Search, read, move, and recoverably trash mailbox messages.");
   if (gateway.magicLinkEnabled) {
     register(
       "magic_link",
       "Claim, release, and consume an expected magic-link message, for a sender and site that the operator allows, without exposing its bearer URL as plaintext.",
-      false,
     );
   }
   register(
@@ -129,9 +125,8 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
         ? " After download, export returns a rescanned PNG, JPEG, or CSV for grants the operator allows."
         : ""
     }`,
-    true,
   );
-  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it.", false);
+  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it.");
 }
 
 export class GatewayMcpHandler {

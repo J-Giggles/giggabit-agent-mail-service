@@ -51,4 +51,36 @@ describe("Gateway reply-loop seam", () => {
     ).rejects.toThrow("automatic response");
     expect(reply).toHaveBeenCalledTimes(1);
   });
+
+  it("sends no reply for a run that ends while the original message is read", async () => {
+    let ended = false;
+    const reply = vi.fn(async () => ({ messageId: "reply-message-1" }));
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" },
+      listFolders: async () => [],
+      search: async () => [],
+      read: async ({ messageRef, folder }) => {
+        ended = true;
+        return {
+          messageRef, folder, subject: "Question", from: "sender@example.invalid", to: ["owner@example.invalid"],
+          receivedAt: "2026-07-11T10:00:00.000Z", text: "Message body", attachments: [],
+        };
+      },
+      reply,
+    };
+    const gateway = new HostMailGateway({ providers: [provider], audit: () => undefined });
+    const send = (hasEnded: () => boolean) => gateway.callTool(
+      { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" },
+      "send",
+      {
+        action: "reply", grant_id: "mailbox-1", folder: "INBOX", message_ref: "human-1", to: ["sender@example.invalid"],
+        idempotency_key: "reply-run-1-0001", body: "Thanks",
+      },
+      hasEnded,
+    );
+    await expect(send(() => ended)).rejects.toThrow("the run has ended");
+    expect(reply).not.toHaveBeenCalled();
+    // Nothing was reserved, so another run can still answer the message.
+    await expect(send(() => false)).resolves.toMatchObject({ success: true });
+  });
 });

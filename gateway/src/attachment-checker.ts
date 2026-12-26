@@ -23,10 +23,12 @@ const PROCESS_URL = new URL(
  */
 export class ProcessAttachmentChecker implements AttachmentChecker {
   readonly #processUrl: URL;
+  readonly #startTimeoutMs: number;
   readonly #timeoutMs: number;
 
-  constructor(options: { timeoutMs?: number; /** Replaces the process in tests. */ processUrl?: URL } = {}) {
+  constructor(options: { startTimeoutMs?: number; timeoutMs?: number; /** Replaces the process in tests. */ processUrl?: URL } = {}) {
     this.#processUrl = options.processUrl ?? PROCESS_URL;
+    this.#startTimeoutMs = options.startTimeoutMs ?? 10_000;
     this.#timeoutMs = options.timeoutMs ?? 10_000;
   }
 
@@ -42,11 +44,15 @@ export class ProcessAttachmentChecker implements AttachmentChecker {
     try {
       return await new Promise<ExportableAttachment>((resolve, reject) => {
         const fail = (reason: AttachmentExportRefusalReason) => reject(new AttachmentExportRefusal(reason));
-        timer = setTimeout(() => fail("check_failed"), this.#timeoutMs);
+        // A process that starts slowly says something about the host, not about the file.
+        timer = setTimeout(() => fail("busy"), this.#startTimeoutMs);
         void ended.then(() => fail("check_failed"));
         child.on("message", (reply: Reply) => {
-          if (reply.ready) child.send(input, () => undefined);
-          else if (reply.checked) resolve(reply.checked);
+          if (reply.ready) {
+            clearTimeout(timer);
+            timer = setTimeout(() => fail("check_failed"), this.#timeoutMs);
+            child.send(input, () => undefined);
+          } else if (reply.checked) resolve(reply.checked);
           else fail(reply.refused ?? "check_failed");
         });
       });

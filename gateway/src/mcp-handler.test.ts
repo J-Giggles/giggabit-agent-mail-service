@@ -309,14 +309,14 @@ describe("Gateway Streamable HTTP MCP seam", () => {
     }
   });
 
-  it("tells agents only which refusals are temporary", () => {
+  it("tells agents only whether trying again can help", () => {
     expect(messageForAgents(new ScannerBusyError())).toContain("Try again in a minute");
     expect(messageForAgents(new AttachmentExportRefusal("busy"))).toContain("Try again in a minute");
     expect(messageForAgents(new QuarantineRefusal("quarantine_full"))).toContain("no more room");
-    for (const reason of ["invalid_content", "too_large", "type_mismatch", "type_not_allowed"] as const) {
+    for (const reason of ["invalid_content", "type_mismatch", "type_not_allowed"] as const) {
       expect(messageForAgents(new AttachmentExportRefusal(reason))).toContain("cannot be exported");
     }
-    for (const error of [new AttachmentExportRefusal("infected"), new AttachmentExportRefusal("unavailable"), new AttachmentExportRefusal("scan_failed"), new Error("private detail")]) {
+    for (const error of [new AttachmentExportRefusal("infected"), new AttachmentExportRefusal("unavailable"), new AttachmentExportRefusal("scan_failed"), new AttachmentExportRefusal("too_large"), new Error("private detail")]) {
       expect(messageForAgents(error)).toBe("Mail gateway operation failed.");
     }
   });

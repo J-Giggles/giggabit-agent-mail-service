@@ -253,6 +253,7 @@ them. Per-run attachments are removed when the run or its identity ends, and aft
 24 hours at the latest. Quarantine keeps at most 100 MiB for one run and 300 MiB in
 total. A download beyond that is refused and recorded as
 `attachments.download.refused.quarantine_full`, or as `busy` when too many scans are
-waiting. Restarting the service empties quarantine.
+waiting. An agent can free space earlier by discarding an attachment, recorded as
+`attachments.discard`. Restarting the service empties quarantine.
 Fetched bodies and access tokens are not durable. Files returned by
 [attachment export](attachment-export.md) are outside this cleanup.

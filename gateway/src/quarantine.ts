@@ -266,15 +266,17 @@ export class AttachmentQuarantine {
     }
   }
 
-  /** Gives up one attachment of a run. Returns whether there was one. */
-  async discard(runId: string, grantId: string, attachmentRef: string): Promise<boolean> {
+  /** Gives up one attachment of a run. Returns whether there was one. If a step fails, the agent can try again. */
+  async discard(runId: string, grantId: string, attachmentRef: string, beforeRemoving?: () => Promise<void>): Promise<boolean> {
     assertAttachmentRef(attachmentRef);
     const run = this.#runs.get(runId);
     const key = handleKey(attachmentRef, grantId);
     const attachment = run?.handles.get(key);
     if (!run || !attachment) return false;
-    run.handles.delete(key);
+    await beforeRemoving?.();
     await this.#remove(run, attachment.path);
+    // A new download may have taken its place meanwhile.
+    if (run.handles.get(key) === attachment) run.handles.delete(key);
     return true;
   }
 
