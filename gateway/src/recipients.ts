@@ -58,19 +58,27 @@ export interface SenderInfo {
 export function describeSender(fromLine: string | undefined, parsedSender: string | undefined, shown = ""): SenderInfo {
   const agreed = agreedSender(fromLine, parsedSender);
   if (agreed && !misleads(shown, parsedSender!)) return { address: agreed };
-  if (agreed) {
-    return { address: agreed, warning: "The sender's name looks like another address or hides its real order. Confirm the address before you reply." };
-  }
+  if (agreed) return { address: agreed, warning: MISLEADING_NAME };
   const address = parsedSender === undefined ? undefined : recipientAddress(parsedSender);
   return address
     ? { address, warning: "The From line is unusual. This address may not be the real sender. Confirm it before you reply." }
     : { warning: "This message does not have one clear sender. Confirm the address before you reply." };
 }
 
-/** The name shows an address that is not the sender's, or characters that change the order in which text is shown. */
+/** Says that only the shown name is misleading. The address itself is certain. */
+export const MISLEADING_NAME = "The sender's name shows another address, or hides the order of its letters. Confirm the address before you reply.";
+
+/** Tells whether the name shows an address that is not the sender's, or changes the order in which text is shown. */
 function misleads(shown: string, sender: string): boolean {
-  const rest = shown.toLowerCase().replaceAll(sender.toLowerCase(), " ").normalize("NFKC");
-  return /[\p{L}\p{N}._%+-]@[\p{L}\p{N}-]/u.test(rest) || /[\u202a-\u202e\u2066-\u2069]/.test(rest);
+  if (/[\u202a-\u202e\u2066-\u2069]/.test(shown)) return true;
+  const plain = (text: string) => text.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFKC").toLowerCase();
+  const own = plain(sender).replace(/^['.]|['.]$/g, "");
+  return plain(shown).split(/[\s<>"(),;:[\]|]+/).some((part) => {
+    // Some programs write the address in single quotes.
+    const word = part.replace(/^['.]|['.]$/g, "");
+    const at = word.indexOf("@");
+    return at > 0 && word !== own && /[.\u3002][\p{L}\p{N}]/u.test(word.slice(at));
+  });
 }
 
 function agreedSender(fromLine: string | undefined, parsedSender: string | undefined): string | undefined {

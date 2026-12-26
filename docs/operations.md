@@ -224,12 +224,12 @@ name its recipient in `to`. Without it, nothing is sent and the result has
 
 Reading a message returns `sender` with the parsed `address`. A `warning` there
 means that the message is unusual and the address may not be the real sender.
-This includes a display name that shows another address.
-Confirm it before replying. `from` is only the displayed text, which can mislead.
+Confirm it before replying. A display name that shows another complete address gets
+a warning, too, but not every misleading name can be recognised. `from` is only the displayed text, which can mislead.
 
 A reply to a mailing list, bulk mail, a bounce, or an automatic message is
-refused, also when `to` names a person. The agent reads why, and can send a new
-message to a person instead. The audit log records `send.reply.refused.automatic`. The gateway recognises them by the `Auto-Submitted`, `Precedence`,
+refused, also when `to` names a person. The agent reads why. The audit log records
+`send.reply.refused.automatic`. The gateway recognises them by the `Auto-Submitted`, `Precedence`,
 `List-Id`, `X-Autoreply`, and `X-Autorespond` headers, an empty `Return-Path`, or a
 sender named `mailer-daemon` or `postmaster`. Mail without these signs is not
 recognised.
@@ -251,7 +251,12 @@ says so in `detail`.
 
 A key that comes back with other recipients, another subject, or another text sends
 nothing. The result has `outcome: "key_reused"` and the answer for the first message in
-`first_result`. The gateway stores only a digest of each message for this.
+`first_result`. The gateway stores only a digest of each message for this. When a
+reply with the same key names another message, the answer says in `reply_to_ref` which
+message was answered, because a moved message gets a new reference.
+
+The audit log records a refused send, for example `send.new.refused.rate_limited`,
+`send.new.refused.frozen`, or `send.reply.refused.already_replied`.
 
 ## Retention
 

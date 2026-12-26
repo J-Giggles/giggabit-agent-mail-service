@@ -315,7 +315,7 @@ describe("Gateway Streamable HTTP MCP seam", () => {
   it("tells agents why a message or a send was refused", () => {
     expect(messageForAgents(new UnreadableMessageError("too_large"))).toContain("too_large");
     expect(messageForAgents(new UnreadableMessageError("busy"))).toContain("Try again in a minute");
-    expect(messageForAgents(new SendRefusal("automatic"))).toContain("send a new message");
+    expect(messageForAgents(new SendRefusal("automatic"))).toContain("mailing list");
     expect(messageForAgents(new FolderCreateRefusal("invalidPath"))).toContain("Use slash");
   });
 

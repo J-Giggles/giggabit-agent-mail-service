@@ -386,6 +386,14 @@ describe("Messages that cannot be read", () => {
     expect(await provider.read({ folder: "INBOX", messageRef: found[0]!.message_ref })).toMatchObject({ htmlTruncated: true });
   });
 
+  it("says that a read was cut when the text comes from only a part of the HTML", async () => {
+    const { parser } = setup({ parseTimeoutMs: 20_000 });
+    const source = `From: a@example.invalid\r\nContent-Type: text/html\r\n\r\n<!--${"x".repeat(2 ** 24)}--><p>Last</p>`;
+    const parsed = await parser.parse(Buffer.from(source), { maxTimeMs: 25_000 });
+    expect(parsed.text).not.toContain("Last");
+    expect(parsed).toMatchObject({ truncated: true });
+  }, 30_000);
+
   it("limits how many downloads run at once", async () => {
     let active = 0;
     let most = 0;
@@ -487,6 +495,20 @@ describe("Messages that cannot be read", () => {
     await expect(claimed(link)).resolves.toMatchObject({ action: "claim" });
     await expect(claimed(link.replace("2026 10:00:00", "2044 10:00:00"), "2026-07-11T09:00:00.000Z")).rejects.toThrow("correlation failed");
     await expect(claimed(link.replace("From: ", "From: evil@attacker.invalid, Site <").replace("invalid\r\nTo", "invalid>\r\nTo"))).rejects.toThrow("correlation failed");
+  });
+
+  it("claims no link from a message whose HTML was cut, and records a claim that finds the gateway busy", async () => {
+    const text = "https://example.invalid/login";
+    const source = (filler: number) => `From: "other@example.test" <sender@example.invalid>\r\nTo: owner@example.invalid\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n${text}\r\n--b\r\nContent-Type: text/html\r\n\r\n<a href="${text}">Sign in</a><!--${"x".repeat(filler)}-->\r\n--b--\r\n`;
+    mailbox.messages.set(1, { source: source(1024 * 1024) });
+    const { events, gateway, provider } = setup();
+    await expect(claimMagicLink(gateway)).rejects.toThrow("ambiguous or invalid");
+    // A misleading name alone does not stop a claim, because the address is the expected one.
+    mailbox.messages.set(1, { source: source(10) });
+    await expect(claimMagicLink(gateway)).resolves.toMatchObject({ action: "claim" });
+    vi.spyOn(provider, "search").mockRejectedValue(new UnreadableMessageError("busy"));
+    await expect(claimMagicLink(gateway)).rejects.toThrow();
+    expect(events.at(-1)?.action).toBe("magic_link.claim.refused.busy");
   });
 
   it("claims nothing for a run that ends while the message is read", async () => {

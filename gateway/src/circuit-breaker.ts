@@ -7,10 +7,10 @@ import { FolderCreateRefusal, ReadableRefusal } from "./provider.js";
 
 const sendRefusals = {
   frozen: "The mail circuit breaker is open for this mailbox grant, because too many messages were sent. Only the operator can close it. Nothing was sent.",
-  automatic: "The gateway refused an automatic response target: this message came from a mailing list or a program. Nothing was sent. To write to a person, send a new message.",
-  alreadyReplied: "The gateway already replied to this inbound message. Nothing was sent.",
-  tooManyRecipients: "The message has more recipients than the recipient limit of this mailbox allows. Nothing was sent.",
-  rateLimited: "The outbound rate limit was reached, so the mail circuit breaker opened. Only the operator can close it. Nothing was sent.",
+  automatic: "The gateway refused an automatic response target: this message came from a mailing list or a program. Nothing was sent. Do not answer its sender in another way. Only send a new message to a person whose address you know.",
+  already_replied: "The gateway already replied to this inbound message, or may have. Nothing was sent now. Check the Sent folder.",
+  too_many_recipients: "The message has more recipients than the recipient limit of this mailbox allows. Nothing was sent.",
+  rate_limited: "The outbound rate limit was reached, so the mail circuit breaker opened. Only the operator can close it. Nothing was sent.",
 };
 
 export class SendRefusal extends ReadableRefusal {
@@ -241,12 +241,16 @@ export class MailCircuitBreaker {
     this.#folderCreateTimes.set(grantId, [...recent, now]);
   }
 
-  /** Returns the stored answer for a key that was already used. A send that is still running is uncertain. */
-  previousResult(grantId: string, idempotencyKey: string, request?: string): Record<string, unknown> | undefined {
+  /** Returns the answer for a key that was already used. A send that is still running is uncertain. */
+  previousResult(grantId: string, idempotencyKey: string, request?: string, replyToRef?: string): Record<string, unknown> | undefined {
     const existing = this.#idempotency.get(`${grantId}:${idempotencyKey}`);
     if (!existing) return undefined;
     const result = existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
-    return request && existing.request && existing.request !== request ? reusedKey(result) : result;
+    if (request && existing.request && existing.request !== request) return reusedKey(result);
+    if (!replyToRef || !existing.replyToRef || replyToRef === existing.replyToRef) return { ...result, deduplicated: true };
+    // The original may only have moved, which gives it another reference. The gateway cannot tell.
+    const detail = "This key was used for the reply to `reply_to_ref`. If that is not the message you mean, nothing was sent for yours: use a new key.";
+    return { ...result, deduplicated: true, reply_to_ref: existing.replyToRef, detail: [result.detail, detail].filter(Boolean).join(" ") };
   }
 
   reserve(input: ReserveInput): Reservation {
@@ -254,21 +258,21 @@ export class MailCircuitBreaker {
       throw new Error("idempotency key is invalid");
     }
     const entryKey = `${input.grantId}:${input.idempotencyKey}`;
-    const previous = this.previousResult(input.grantId, input.idempotencyKey, input.request);
+    const previous = this.previousResult(input.grantId, input.idempotencyKey, input.request, input.replyToRef);
     if (previous) return { status: "duplicate", result: previous };
     if (this.#frozenGrants.has(input.grantId)) {
       throw new SendRefusal("frozen");
     }
     const repliedMessages = this.#repliedMessages.get(input.grantId) ?? new Set<string>();
     if (input.replyToRef && repliedMessages.has(input.replyToRef)) {
-      throw new SendRefusal("alreadyReplied");
+      throw new SendRefusal("already_replied");
     }
     if (!Number.isSafeInteger(input.recipientCount) || input.recipientCount <= 0) {
       throw new Error("at least one recipient is required");
     }
     const limits = this.#effectiveLimits(input.providerLimits);
     if (input.recipientCount > limits.maxRecipients) {
-      throw new SendRefusal("tooManyRecipients");
+      throw new SendRefusal("too_many_recipients");
     }
 
     const now = this.#now().getTime();
@@ -283,7 +287,7 @@ export class MailCircuitBreaker {
     ) {
       this.#frozenGrants.add(input.grantId);
       this.#persist();
-      throw new SendRefusal("rateLimited");
+      throw new SendRefusal("rate_limited");
     }
 
     events.push({ idempotencyKey: input.idempotencyKey, occurredAt: now });

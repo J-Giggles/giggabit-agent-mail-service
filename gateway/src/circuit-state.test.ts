@@ -108,7 +108,7 @@ describe("persistent outbound safety state", () => {
         recipientCount: 1,
         replyToRef: "message-1",
       }),
-    ).toEqual({ status: "duplicate", result: { message_id: "provider-message-1" } });
+    ).toEqual({ status: "duplicate", result: { message_id: "provider-message-1", deduplicated: true } });
     expect(() =>
       second.reserve({ grantId: "mailbox-1", idempotencyKey: "run-1-send-0003", recipientCount: 1 }),
     ).toThrow("circuit breaker is open");

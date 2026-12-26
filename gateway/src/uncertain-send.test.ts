@@ -271,8 +271,10 @@ describe("Sends with an uncertain outcome", () => {
     expect(await send({ ...reply, message_ref: "moved", idempotency_key: "reply-0001" })).toMatchObject({
       outcome: "uncertain",
       deduplicated: true,
+      reply_to_ref: "message-1",
+      detail: expect.stringMatching(/may have accepted.*use a new key/),
     });
     expect(replies).toBe(1);
-    expect(events.map((event) => event.action)).toEqual(["send.reply.uncertain"]);
+    expect(events.map((event) => event.action)).toEqual(["send.reply.uncertain", "send.reply.refused.already_replied"]);
   });
 });

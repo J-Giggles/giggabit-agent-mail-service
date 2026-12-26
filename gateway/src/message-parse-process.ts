@@ -54,6 +54,8 @@ const MAX_ATTACHMENTS = 500;
 const MAX_REFERENCES = 100;
 const MAX_REPEATED_HEADERS = 20;
 const PREVIEW = 200;
+/** The parser makes the text of an HTML message from at most this much of it, and does not say when it stopped. */
+const MAX_HTML_AS_TEXT = 1 << 24;
 
 function limit(value: string, length: number): string {
   return value.length > length ? `${value.slice(0, length)}…` : value;
@@ -103,7 +105,7 @@ async function parse({ source, attachmentIndex, summary }: ParseRequest): Promis
     truncated:
       [parsed.from, parsed.to, parsed.cc].some((list) => list && formatAddress(list).length > MAX_ADDRESSES) ||
       (!summary &&
-        (text.length > MAX_BODY || parsed.attachments.length > MAX_ATTACHMENTS)),
+        (text.length > MAX_BODY || (html?.length ?? 0) > MAX_HTML_AS_TEXT || parsed.attachments.length > MAX_ATTACHMENTS)),
     ...(!summary && (html?.length ?? 0) > MAX_BODY ? { htmlTruncated: true } : {}),
     ...(parsed.messageId ? { messageId: limit(parsed.messageId, 2_000) } : {}),
     ...(parsed.inReplyTo ? { inReplyTo: limit(parsed.inReplyTo, 2_000) } : {}),
