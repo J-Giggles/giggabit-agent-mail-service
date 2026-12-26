@@ -227,8 +227,6 @@ export class HostMailGateway {
   readonly #now: () => Date;
   readonly #providers: Map<string, MailboxProvider>;
   readonly #quarantine: AttachmentQuarantine | undefined;
-  /** How many mailbox grants the export policy names that do not exist, for example after a typing mistake. */
-  readonly unknownExportGrants: number;
 
   /** Lets agents use a mailbox from now on. */
   open(provider: MailboxProvider): void {
@@ -254,9 +252,7 @@ export class HostMailGateway {
     this.#circuitBreaker = options.circuitBreaker ?? new MailCircuitBreaker();
     this.#quarantine = options.quarantine;
     this.#now = options.now ?? (() => new Date());
-    const exportGrants = new Set(options.attachmentExportPolicy?.grantIds);
-    this.#exportGrants = new Set([...exportGrants].filter((grantId) => this.#providers.has(grantId)));
-    this.unknownExportGrants = exportGrants.size - this.#exportGrants.size;
+    this.#exportGrants = new Set(options.attachmentExportPolicy?.grantIds);
     this.#exportMaxBytes = options.attachmentExportPolicy?.maxBytes ?? DEFAULT_ATTACHMENT_EXPORT_BYTES;
     this.#exportScanner = options.exportScanner;
     if (
@@ -285,7 +281,12 @@ export class HostMailGateway {
   }
 
   get attachmentExportEnabled(): boolean {
-    return this.#exportGrants.size > 0;
+    return [...this.#exportGrants].some((grantId) => this.#mayExport(grantId));
+  }
+
+  /** The policy lists the mailbox, and it is open to agents at this moment. */
+  #mayExport(grantId: string): boolean {
+    return this.#exportGrants.has(grantId) && this.#providers.has(grantId);
   }
 
   async callTool(principal: AgentPrincipal, tool: string, input: ToolArguments): Promise<Record<string, unknown>> {
@@ -817,14 +818,20 @@ export class HostMailGateway {
     grantId: string,
     attachmentRef: string,
   ): Promise<{ content: Buffer; checked: ExportableAttachment }> {
-    if (!this.#exportGrants.has(grantId)) throw new AttachmentExportRefusal("not_enabled");
+    if (!this.#mayExport(grantId)) throw new AttachmentExportRefusal("not_enabled");
     // Each scan loads the whole signature database, so exports are limited to one per run and two overall.
     if (this.#exportingRuns.has(runId) || this.#exportingRuns.size >= MAX_CONCURRENT_EXPORTS) {
       throw new AttachmentExportRefusal("busy");
     }
     this.#exportingRuns.add(runId);
     try {
-      return await this.#checkAndScan(runId, grantId, attachmentRef);
+      const approved = await this.#checkAndScan(runId, grantId, attachmentRef);
+      // The operator may have closed the mailbox to agents meanwhile.
+      if (!this.#mayExport(grantId)) {
+        approved.content.fill(0);
+        throw new AttachmentExportRefusal("not_enabled");
+      }
+      return approved;
     } finally {
       this.#exportingRuns.delete(runId);
     }

@@ -62,6 +62,11 @@ async function readExportPolicy(path: string): Promise<AttachmentExportPolicy | 
   return { grantIds: policy.grant_ids, ...(policy.max_bytes === undefined ? {} : { maxBytes: policy.max_bytes }) };
 }
 
+/** How many mailboxes the policy names that nobody has, for example after a typing mistake. */
+export function countUnknownExportGrants(policy: AttachmentExportPolicy | undefined, known: string[]): number {
+  return [...new Set(policy?.grantIds)].filter((grantId) => !known.includes(grantId)).length;
+}
+
 /** Reads the operator policy, and the export policy in the same directory. */
 export async function readOperatorConfig(path: string | undefined): Promise<OperatorConfig> {
   if (!path) return {};

@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { readOperatorConfig } from "./operator-config.js";
+import { countUnknownExportGrants, readOperatorConfig } from "./operator-config.js";
 
 describe("Operator Configuration file seam", () => {
   it("keeps the Magic-Link Capability disabled when configuration is absent or disabled", async () => {
@@ -100,5 +100,11 @@ describe("Operator Configuration file seam", () => {
     const path = join(directory, "operator.json");
     await writeFile(path, JSON.stringify({ attachment_export: { enabled: false } }));
     await expect(readOperatorConfig(path)).rejects.toThrow("operator configuration is invalid");
+  });
+
+  it("counts the mailboxes that the export policy names and nobody has", () => {
+    const policy = { grantIds: ["open", "closed", "opne", "opne"] };
+    expect(countUnknownExportGrants(policy, ["open", "closed", "other"])).toBe(1);
+    expect(countUnknownExportGrants(undefined, ["open"])).toBe(0);
   });
 });

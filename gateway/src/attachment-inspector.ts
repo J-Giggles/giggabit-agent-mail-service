@@ -27,9 +27,24 @@ async function execute(command: string, args: string[]): Promise<string> {
   return result.stdout;
 }
 
+const UNSHARE = "/usr/bin/unshare";
+
+/**
+ * Bubblewrap can cut off the network itself, but then it opens a netlink socket, which the unit of the service forbids.
+ * So unshare does that first. It ends with an error if it cannot, and becomes the sandbox if it can.
+ */
 function sandboxArgs(path: string, command: string, args: string[]): string[] {
   return [
-    "--unshare-all",
+    "--user",
+    "--map-current-user",
+    "--net",
+    "--",
+    "/usr/bin/bwrap",
+    "--unshare-user",
+    "--unshare-ipc",
+    "--unshare-pid",
+    "--unshare-uts",
+    "--unshare-cgroup-try",
     "--die-with-parent",
     "--new-session",
     "--ro-bind",
@@ -65,12 +80,12 @@ export class BwrapAttachmentInspector implements AttachmentInspector {
 
   async inspect(path: string): Promise<AttachmentInspection> {
     const contentType = (
-      await this.#execute("/usr/bin/bwrap", sandboxArgs(path, "/usr/bin/file", ["--brief", "--mime-type", "/input"]))
+      await this.#execute(UNSHARE, sandboxArgs(path, "/usr/bin/file", ["--brief", "--mime-type", "/input"]))
     ).trim();
     if (!contentType) throw new Error("sandboxed attachment type inspection failed");
     if (!contentType.startsWith("text/")) return { contentType };
     const text = await this.#execute(
-      "/usr/bin/bwrap",
+      UNSHARE,
       sandboxArgs(path, "/usr/bin/head", ["-c", String(MAX_TEXT_BYTES), "/input"]),
     );
     return { contentType, text };

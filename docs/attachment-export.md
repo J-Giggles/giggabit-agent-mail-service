@@ -33,8 +33,10 @@ sudo systemctl restart giggabit-agent-mail-service.service
 A file that is malformed or cannot be read stops the service from starting, as any
 invalid Operator Configuration does. `giggabit-agent-mail-service-admin
 check-state` reports it as `operator_policy`. A Mailbox Grant that does not exist is
-ignored, and the service says so in its log when it starts. No tool argument can
-change the policy.
+ignored, and the service says so in its log when it starts. An account that is closed
+to agents cannot be exported from. Once you open it on the account page, its export
+works without a restart, if the policy names it. No tool argument can change the
+policy.
 
 ## Turn it off
 

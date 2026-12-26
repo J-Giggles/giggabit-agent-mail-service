@@ -170,7 +170,7 @@ async function setup(fixture: Fixture, options: SetupOptions = {}) {
     });
   await call("download");
   events.length = 0;
-  return { call, duringDownload, events, gateway, quarantine, scanContent };
+  return { call, duringDownload, events, gateway, provider, quarantine, scanContent };
 }
 
 async function expectRefused(fixture: Fixture, reason: string, options?: SetupOptions): Promise<void> {
@@ -325,11 +325,38 @@ describe("Attachment export gates", () => {
     expect(events.map((event) => event.action)).toEqual(["attachments.export.refused.unavailable"]);
   });
 
-  it("does not offer export when no listed mailbox exists", async () => {
-    const known = await setup(sample);
-    expect([known.gateway.attachmentExportEnabled, known.gateway.unknownExportGrants]).toEqual([true, 0]);
-    const unknown = await setup(sample, { policy: { grantIds: ["mailbox-l"] } });
-    expect([unknown.gateway.attachmentExportEnabled, unknown.gateway.unknownExportGrants]).toEqual([false, 1]);
+  it("does not offer export when no listed mailbox is there", async () => {
+    expect((await setup(sample)).gateway.attachmentExportEnabled).toBe(true);
+    expect((await setup(sample, { policy: { grantIds: ["mailbox-l"] } })).gateway.attachmentExportEnabled).toBe(false);
+  });
+
+  it("follows the operator when a listed mailbox is closed to agents and opened again", async () => {
+    const { call, gateway, provider } = await setup(sample);
+    gateway.close("mailbox-1");
+    expect(gateway.attachmentExportEnabled).toBe(false);
+    await expect(call("export")).rejects.toThrow("mailbox grant was not found");
+    gateway.open(provider("mailbox-1"));
+    expect(gateway.attachmentExportEnabled).toBe(true);
+    await expect(call("export")).resolves.toMatchObject({ action: "export" });
+    // Listed, but closed when the service started.
+    const later = await setup(sample, { policy: { grantIds: ["mailbox-3"] } });
+    expect(later.gateway.attachmentExportEnabled).toBe(false);
+    later.gateway.open(provider("mailbox-3"));
+    await later.call("download", "mailbox-3");
+    await expect(later.call("export", "mailbox-3")).resolves.toMatchObject({ action: "export" });
+  });
+
+  it("returns nothing when the mailbox is closed to agents during the scan", async () => {
+    const { call, events, gateway, scanContent } = await setup(sample);
+    let scanned: Buffer | undefined;
+    scanContent.mockImplementation(async (content) => {
+      scanned = content;
+      gateway.close("mailbox-1");
+      return { clean: true };
+    });
+    await expect(call("export")).rejects.toThrow("attachment export was refused");
+    expect(events.map((event) => event.action)).toEqual(["attachments.export.refused.not_enabled"]);
+    expect(scanned?.every((byte) => byte === 0)).toBe(true);
   });
 
   it("refuses another run, an ended run, and an expired attachment", async () => {
