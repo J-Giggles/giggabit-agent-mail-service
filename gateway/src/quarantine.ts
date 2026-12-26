@@ -70,6 +70,8 @@ interface StoreAttachmentInput {
   filename: string;
   contentType: string;
   content: Buffer;
+  /** Called after the scan, before the file can be used or replaces an earlier copy. If it throws, nothing is kept. */
+  beforeKeeping?: () => void;
 }
 
 export interface QuarantinedAttachment {
@@ -176,6 +178,7 @@ export class AttachmentQuarantine {
       await chmod(path, 0o600);
       if (!(await this.#scanner.scan(path)).clean) throw new Error("attachment failed malware scanning");
       if (run.ended) throw new Error("the run has ended");
+      input.beforeKeeping?.();
     } catch (error) {
       await this.#remove(run, path);
       throw error;

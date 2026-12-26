@@ -147,9 +147,10 @@ async function setup(fixture: Fixture, options: SetupOptions = {}) {
   });
   const policy = options.policy === undefined ? { grantIds: ["mailbox-1"] } : options.policy;
   const scanner = options.scanner === undefined ? { scanContent } : options.scanner;
+  const downloadScanner = { scan: vi.fn(async () => ({ clean: true })) };
   const quarantine = new AttachmentQuarantine({
     root,
-    scanner: { scan: async () => ({ clean: true }) },
+    scanner: downloadScanner,
     ...(options.now ? { now: options.now } : {}),
   });
   const gateway = new HostMailGateway({
@@ -171,7 +172,7 @@ async function setup(fixture: Fixture, options: SetupOptions = {}) {
     });
   await call("download");
   events.length = 0;
-  return { call, duringDownload, events, gateway, provider, quarantine, scanContent };
+  return { call, downloadScanner, duringDownload, events, gateway, provider, quarantine, scanContent };
 }
 
 async function expectRefused(fixture: Fixture, reason: string, options?: SetupOptions): Promise<void> {
@@ -366,6 +367,25 @@ describe("Attachment export gates", () => {
     };
     await expect(call("download")).rejects.toThrow("mailbox grant was not found");
     expect(() => quarantine.resolveForGrant("run-1", "mailbox-1", "attachment-1")).toThrow("not found");
+  });
+
+  it("leaves fresh files alone when a download from before the closing ends late", async () => {
+    const { call, downloadScanner, gateway, provider } = await setup(sample);
+    downloadScanner.scan.mockClear();
+    let finish = () => {};
+    const late = new Promise<{ clean: boolean }>((done) => { finish = () => done({ clean: true }); });
+    downloadScanner.scan.mockImplementationOnce(() => late);
+    const old = call("download");
+    await vi.waitFor(() => expect(downloadScanner.scan).toHaveBeenCalled());
+    gateway.close("mailbox-1");
+    gateway.open(provider("mailbox-1"));
+    // The same attachment in the same run, and in another one.
+    await call("download");
+    await call("download", "mailbox-1", "run-2");
+    finish();
+    await expect(old).rejects.toThrow("mailbox grant was not found");
+    await expect(call("export")).resolves.toMatchObject({ action: "export" });
+    await expect(call("export", "mailbox-1", "run-2")).resolves.toMatchObject({ action: "export" });
   });
 
   it.each([["closed", false], ["closed and opened again", true]])("returns nothing when the mailbox is %s during the scan", async (_name, reopened) => {

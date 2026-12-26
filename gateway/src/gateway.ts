@@ -567,6 +567,7 @@ export class HostMailGateway {
             filename: downloaded.filename,
             contentType: downloaded.contentType,
             content: downloaded.content,
+            beforeKeeping: () => this.#assertStillOpen(grantId, provider),
           });
         } catch (error) {
           if (error instanceof QuarantineRefusal) {
@@ -575,12 +576,6 @@ export class HostMailGateway {
           throw error;
         } finally {
           downloaded.content.fill(0);
-        }
-        try {
-          this.#assertStillOpen(grantId, provider);
-        } catch (error) {
-          this.#quarantine.forgetGrant(grantId);
-          throw error;
         }
         await this.#record(principal, grantId, "attachments.download", attachmentRef);
         return {
