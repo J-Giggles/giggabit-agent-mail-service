@@ -36,7 +36,7 @@ const MARKUP = /<(?:script|html|\?php|!doctype|(?:svg|body|iframe|object|embed)[
  * hundred pictures of 5 MB. These are long enough that it happens in fewer than one of a hundred thousand.
  */
 const FOREIGN_FORMATS_IN_PIXELS = /Rar!\x1a\x07|7z\xbc\xaf\x27\x1c|%!PS-A|startxref|conectix|%[Pp][Dd][Ff][-\s]\d\.\d/;
-const MARKUP_IN_PIXELS = /<(?:script|\?php\s[\s -~]{2}|!doctype|(?:html|body)[\s/>][\s -~]{4}|svg[\s/>][\s -~]{8}|(?:iframe|object|embed)[\s/>])/i;
+const MARKUP_IN_PIXELS = /<(?:script|\?php\s[\t\n\v\f\r -~]{2}|!doctype|(?:html|body)[\s/>][\t\n\v\f\r -~]{4}|svg[\s/>][\t\n\v\f\r -~]{8}|(?:iframe|object|embed)[\s/>])/i;
 /** Some readers accept a PDF that starts here. */
 const LAST_PDF_START = 1_024;
 /** A mark can begin or end in the pixels. */
