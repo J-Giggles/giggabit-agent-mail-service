@@ -5,12 +5,13 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { AttachmentExportRefusal } from "./attachment-export.js";
 import { HostMailGateway } from "./gateway.js";
 import { AgentIdentityAuthority, signAgentRequest } from "./identity.js";
-import { GatewayMcpHandler } from "./mcp-handler.js";
+import { GatewayMcpHandler, messageForAgents } from "./mcp-handler.js";
 import { packageVersion } from "./package-version.js";
 import type { MailboxProvider } from "./provider.js";
-import { AttachmentQuarantine } from "./quarantine.js";
+import { AttachmentQuarantine, QuarantineRefusal, ScannerBusyError } from "./quarantine.js";
 
 describe("Gateway Streamable HTTP MCP seam", () => {
   it("rejects an invalid proof and accepts MCP initialization from the bound tailnet node", async () => {
@@ -254,6 +255,15 @@ describe("Gateway Streamable HTTP MCP seam", () => {
       });
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("tells agents only which refusals are temporary", () => {
+    expect(messageForAgents(new ScannerBusyError())).toContain("Try again in a minute");
+    expect(messageForAgents(new AttachmentExportRefusal("busy"))).toContain("Try again in a minute");
+    expect(messageForAgents(new QuarantineRefusal("quarantine_full"))).toContain("no more room");
+    for (const error of [new AttachmentExportRefusal("infected"), new AttachmentExportRefusal("unavailable"), new Error("private detail")]) {
+      expect(messageForAgents(error)).toBe("Mail gateway operation failed.");
     }
   });
 });

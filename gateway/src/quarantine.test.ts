@@ -3,7 +3,7 @@ import { mkdtemp, readdir, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AttachmentQuarantine } from "./quarantine.js";
 
@@ -214,6 +214,21 @@ describe("Attachment quarantine seam", () => {
       expect(await readdir(root)).toEqual(["run-2"]);
       expect(() => quarantine.resolve("run-1", "a")).toThrow("not found");
       expect(quarantine.resolve("run-2", "a")).toBeDefined();
+    });
+
+    it("begins anew when an ID is used again after its identity has ended", async () => {
+      let now = new Date("2026-07-11T10:00:00.000Z");
+      const { quarantine, root } = await setup({ now: () => now });
+      const old = quarantine.track("run-1", "2026-07-11T11:00:00.000Z");
+      const stored = await quarantine.store({ ...file("run-1", "a", 90), run: old });
+      now = new Date("2026-07-11T11:00:00.000Z");
+      const renewed = quarantine.track("run-1", "2026-07-11T18:00:00.000Z");
+      expect(() => quarantine.resolve("run-1", "a")).toThrow("not found");
+      await expect(quarantine.store({ ...file("run-1", "late", 1), run: old })).rejects.toThrow("run has ended");
+      const next = await quarantine.store({ ...file("run-1", "b", 90), run: renewed });
+      await vi.waitFor(() => expect(existsSync(stored.path)).toBe(false));
+      expect(existsSync(next.path)).toBe(true);
+      expect(await readdir(join(root, "run-1"))).toHaveLength(1);
     });
 
     it("keeps nothing that arrives after the run has ended", async () => {

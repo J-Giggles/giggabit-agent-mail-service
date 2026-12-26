@@ -58,7 +58,8 @@ attachments are untrusted.
 
 Export lets untrusted bytes leave quarantine, so an operator must opt in for
 each Mailbox Grant. Senders control the filename, MIME type, and content. The
-gateway requires all three to agree on PNG, JPEG, or CSV.
+gateway requires all three to agree on PNG, JPEG, or CSV. Mail programs label CSV files
+in several ways, so there the content decides.
 
 - PDF and Word documents are not exported. Readers repair malformed documents
   differently, so checking the original bytes does not show what a reader will do.

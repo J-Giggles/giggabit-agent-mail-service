@@ -106,4 +106,30 @@ describe("Gateway attachment seam", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("does not preview an attachment that has expired", async () => {
+    const root = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-attachment-"));
+    let now = new Date("2026-07-11T10:00:00.000Z");
+    const inspect = vi.fn(async () => ({ contentType: "text/plain", text: "made up" }));
+    const gateway = new HostMailGateway({
+      providers: [{
+        grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" }, listFolders: async () => [], search: async () => [],
+        read: async () => { throw new Error("not used"); },
+        downloadAttachment: async () => ({ filename: "a.txt", contentType: "text/plain", content: Buffer.from("made up") }),
+      }],
+      audit: () => undefined, now: () => now, attachmentInspector: { inspect },
+      quarantine: new AttachmentQuarantine({ root, now: () => now, scanner: { scan: async () => ({ clean: true }) } }),
+    });
+    const principal = { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" };
+    const call = (action: string) => gateway.callTool(principal, "attachments", { action, grant_id: "mailbox-1", message_ref: "message-1", attachment_ref: "attachment-1" });
+    try {
+      await call("download");
+      await expect(call("inspect")).resolves.toMatchObject({ inspection: { text: "made up" } });
+      now = new Date("2026-07-11T18:00:00.000Z");
+      await expect(call("inspect")).rejects.toThrow("not found");
+      expect(inspect).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

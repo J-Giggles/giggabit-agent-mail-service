@@ -98,8 +98,8 @@ inside metadata, pixels, or unused space in the compressed image data.
 
 CSV data is never altered. `spreadsheet_formula_risk` is `true` when a cell
 could run as a formula. It can be `true` for harmless cells too, such as a phone
-number that starts with `+`, or a date such as `02-Jan-2024` after a negative
-number. Import a flagged file as text instead of opening it directly. The check
+number that starts with `+`, a date such as `02-Jan-2024` after a negative number,
+or a dash that stands for "nothing" in a table with tabs. Import a flagged file as text instead of opening it directly. The check
 covers cells separated by commas, semicolons, tabs, or `|`. It does not cover
 another separator chosen during import, and it may ignore arithmetic on plain
 numbers.
@@ -126,5 +126,6 @@ attachment reference. A successful export is `attachments.export`. A refusal is
 | `infected` | ClamAV raised an alert. |
 | `internal_error` | The export failed for another reason. |
 
-The agent sees only a generic failure, also for `busy`. The audit log has the reason. If the record cannot be written, nothing
+The agent sees only a generic failure, except for `busy`, which says that it can try
+again. The audit log has the reason. If the record cannot be written, nothing
 is exported.

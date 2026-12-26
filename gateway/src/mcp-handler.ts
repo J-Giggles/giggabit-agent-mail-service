@@ -1,3 +1,4 @@
+import { AttachmentExportRefusal } from "./attachment-export.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
@@ -5,6 +6,7 @@ import { z } from "zod";
 import type { HostMailGateway } from "./gateway.js";
 import type { AgentIdentityAuthority, AgentPrincipal } from "./identity.js";
 import { FolderCreateRefusal } from "./provider.js";
+import { BUSY_FOR_AGENTS, FULL_FOR_AGENTS, QuarantineRefusal } from "./quarantine.js";
 import { packageVersion } from "./package-version.js";
 
 export interface TailnetIdentityVerifier {
@@ -40,6 +42,14 @@ const commonInputSchema = {
   expected_hostname: z.string().optional(),
   public_key: z.string().optional(),
 };
+
+/** Most failures say the same, because their reason belongs to the operator. A few say what the agent can do. */
+export function messageForAgents(error: unknown): string {
+  if (error instanceof FolderCreateRefusal) return error.message;
+  if (error instanceof QuarantineRefusal) return error.reason === "busy" ? BUSY_FOR_AGENTS : FULL_FOR_AGENTS;
+  if (error instanceof AttachmentExportRefusal && error.reason === "busy") return BUSY_FOR_AGENTS;
+  return "Mail gateway operation failed.";
+}
 
 function unauthorized(): Response {
   return Response.json(
@@ -86,7 +96,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
           return {
             content: [{
               type: "text" as const,
-              text: error instanceof FolderCreateRefusal ? error.message : "Mail gateway operation failed.",
+              text: messageForAgents(error),
             }],
             isError: true,
           };

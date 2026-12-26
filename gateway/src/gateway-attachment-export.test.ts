@@ -569,6 +569,9 @@ describe("Attachment export type checks", () => {
     ["a zero-width character", "a,b\nc,\u200b=1+1\n"],
     ["a line separator", "a,b\nc,\u2028=1+1\n"],
     ["a byte order mark", "\ufeff=1+1,b\n"],
+    ["a number and a tab", "a,b\nc,-1\t*A1\n"],
+    ["a sign and a tab", "a,b\nc,-\tA1\n"],
+    ["a number and a tab in a semicolon table", "a;b\nc;-1,5\t*EXP(A1)\n"],
   ])("flags a formula behind %s", async (_name, content) => {
     const { call } = await setup(asCsv(content));
     await expect(call("export")).resolves.toMatchObject({ attachment: { spreadsheet_formula_risk: true } });

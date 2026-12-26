@@ -27,6 +27,10 @@ export class ScannerBusyError extends QuarantineRefusal {
   }
 }
 
+/** What an agent may read about a refusal that is only temporary. It tells nothing about other runs or the attachment. */
+export const BUSY_FOR_AGENTS = "Too many attachments are being scanned. Try again in a minute.";
+export const FULL_FOR_AGENTS = "There is no more room for attachments now. A run frees its space when it ends.";
+
 /** What quarantine knows about one run. A run that has ended keeps this object, but nobody can add to it. */
 export interface QuarantineRun {
   readonly id: string;
@@ -122,6 +126,12 @@ export class AttachmentQuarantine {
     assertId("runId", runId);
     const latest = endsAt === undefined ? this.#now().getTime() + this.#lifetimeMs : new Date(endsAt).getTime();
     let run = this.#runs.get(runId);
+    if (run && run.endsAt <= this.#now().getTime()) {
+      // The identity behind the old run has ended, so its files belong to nobody. It does not lend them to the new one.
+      this.#runs.delete(runId);
+      void this.#end(run).catch(() => undefined);
+      run = undefined;
+    }
     if (!run) {
       run = { id: runId, endsAt: latest, ended: false, scanning: 0, files: new Map(), handles: new Map() };
       this.#runs.set(runId, run);

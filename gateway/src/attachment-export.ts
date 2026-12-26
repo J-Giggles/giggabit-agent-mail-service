@@ -305,7 +305,8 @@ function hasFormulaStart(text: string): boolean {
     const kind = kindOf(code);
     if (offset === quotedNumberEnd) sum = DIGIT | IN_SUM;
     if (kind & PADDING) continue;
-    if (sum !== 0) {
+    // A tab ends a cell only where tabs separate them. Elsewhere it is a space inside the cell, so the number goes on.
+    if (sum !== 0 && code !== 9) {
       if (kind & IN_SUM) sum = kind;
       // An exponent, or the end of a quoted number, which some programs join to the text after it.
       else if (sum & DIGIT && kind & (EXPONENT | QUOTE)) sum = IN_SUM;
