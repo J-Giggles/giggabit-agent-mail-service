@@ -11,11 +11,13 @@
 ## Trusted boundary
 
 One operator administers one Production Host and its Mailbox Grants. Enrolled
-agent runs inside that Administrative Trust Domain may use connected grants.
+agent runs inside that Administrative Trust Domain may use connected grants, except
+those that the operator closed to all agents.
 The service does not provide per-agent grant authorization and is not
 multi-tenant.
 
-Trusted components are the root-owned installation, systemd, the local
+Trusted components are the root-owned installation, the service's own system
+account, systemd, the local
 enrollment socket, Tailscale node verification, the gateway, and operator-owned
 provider configuration. Mail content, MCP arguments, provider responses, and
 attachments are untrusted.
@@ -24,9 +26,17 @@ attachments are untrusted.
 
 - Tailnet reachability and short-lived Agent Mail Identity are independent
   gates; every request also proves possession of an ephemeral private key.
-- Identity enrollment is node-local and never exposed on HTTP.
+- Identity enrollment is node-local, open to one local user, and never exposed on
+  HTTP.
+- The service and its stored data belong to a system account of their own.
 - Credentials are encrypted at rest and never supplied through agent-visible
   arguments or environment variables.
+- The optional account page answers only the operator's own tailnet devices, needs a
+  passkey that root registered, and asks for it again before each change. A one-time
+  code of a root command opens it without a passkey, for 15 minutes. Its limits
+  are in [the account page guide](account-page.md).
+- A new account is closed to agents until the operator opens it, however it was added.
+  Signing in again to an existing account does not change whether agents may use it.
 - HTML is sanitized; remote content is not loaded; links are not opened
   automatically; attachments fail closed through ClamAV and bubblewrap.
 - Messages are parsed in child processes with size, time, memory, and concurrency

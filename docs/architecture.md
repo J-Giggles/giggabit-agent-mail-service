@@ -6,13 +6,18 @@ operator-authorized mail providers.
 ## Components
 
 1. A local launcher creates an ephemeral Ed25519 keypair and enrolls through a
-   mode-0600 Unix socket.
+   Unix socket that only one local user can reach.
 2. The gateway issues a short-lived Agent Mail Identity bound to the key, run,
    and verified Tailscale node.
 3. Every MCP request carries a signed proof, timestamp, nonce, and identity.
 4. Provider adapters use credentials from the encrypted Credential Vault.
 5. The gateway records metadata-only audit events and applies circuit breakers,
    idempotency, attachment quarantine, and content-trust labeling.
+
+The service runs as `giggabit-mail`, a system account that nothing else uses. Agents
+run as the user who installed the service. They reach it only through the
+enrollment socket and the tailnet listener. An access rule on the runtime directory
+lets that one user pass to the socket.
 
 The tailnet HTTP listener cannot mint identities. The MCP client never receives
 provider credentials, the vault key, host paths, or plaintext magic links.

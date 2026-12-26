@@ -6,12 +6,14 @@ import { readOperatorConfig } from "./operator-config.js";
 import { readOutboundLimits } from "./outbound-limits.js";
 import type { CredentialVault, StateFormat } from "./vault.js";
 
-export type StateProblem = "adopt_july" | "audit" | "logins" | "operator_policy" | "send_limits" | "send_state";
+export type StateProblem = "adopt_july" | "audit" | "closed_accounts" | "logins" | "operator_policy" | "send_limits" | "send_state";
 
 export interface StateReport {
   ok: boolean;
   state_format: StateFormat | null;
   logins: Record<StateFormat | "unreadable", number>;
+  /** Only where there are any. Earlier builds do not open them, so their format does not matter. */
+  closed_accounts?: { readable: number; unreadable: number };
   problems: StateProblem[];
 }
 
@@ -19,7 +21,7 @@ export interface StateReport {
 export async function checkState(
   vault: CredentialVault,
   stateDirectory: string,
-  options: { adoptJuly?: boolean; operatorConfig?: string | undefined } = {},
+  options: { adoptJuly?: boolean; closed?: CredentialVault; operatorConfig?: string | undefined } = {},
 ): Promise<StateReport> {
   const problems: StateProblem[] = [];
   const check = async (problem: StateProblem, work: () => unknown) => {
@@ -58,5 +60,13 @@ export async function checkState(
     format = vault.recordedFormat();
     if (!ok) throw new Error("not every login can be read");
   });
-  return { ok: problems.length === 0, state_format: format ?? null, logins, problems };
+  let closedAccounts: StateReport["closed_accounts"];
+  await check("closed_accounts", () => {
+    const labels = Object.values(options.closed?.checkLogins().labels ?? {});
+    if (labels.length === 0) return;
+    const unreadable = labels.filter((label) => label === "unreadable").length;
+    closedAccounts = { readable: labels.length - unreadable, unreadable };
+    if (unreadable > 0) throw new Error("not every closed account can be read");
+  });
+  return { ok: problems.length === 0, state_format: format ?? null, logins, ...(closedAccounts ? { closed_accounts: closedAccounts } : {}), problems };
 }

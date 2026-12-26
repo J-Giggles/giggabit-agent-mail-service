@@ -27,6 +27,18 @@ notes.
   `upgrade.sh --check`, `upgrade.sh --rollback`, and `upgrade.sh --forward`.
   `install.sh` is now for new hosts only. A saved version that does not say whether
   it is older or newer is refused;
+- add `new-key`, which writes all stored logins again under a new master key, and
+  `remove-old-key`, which then deletes the old one for good;
+- add an account page and matching commands that show every account with its last
+  test, reconnect password accounts, and add new ones. A login is saved only after
+  reading and sending both worked. A new account is closed to agents until the
+  operator opens it. The page is off until `page-setup`. See `docs/account-page.md`;
+- `add-password`, `add-google`, and `add-microsoft` add new accounts closed to agents,
+  too. Open one with `allow-agents`. Signing in again to an existing account keeps it
+  open or closed, as it was;
+- run the service under its own system account, `giggabit-mail`. An upgrade
+  creates the account and hands the stored data over, and `upgrade.sh --rollback`
+  hands it back. The `acl` package is a new requirement;
 - refuse to create a new master key when a login vault exists;
 - let only one process at a time use the stored state, and add
   `admin check-state`;
@@ -47,6 +59,8 @@ notes.
   one run and 300 MiB in total, also when export is off;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
+- keep typed secrets hidden in the admin command, and restore the terminal when it is
+  cancelled;
 - make verification fail closed when required tools are missing;
 - support releases after the sanitized root commit;
 - make the public quickstart exercise strict synthetic integration; and

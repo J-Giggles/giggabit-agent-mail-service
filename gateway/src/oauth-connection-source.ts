@@ -1,5 +1,7 @@
 import { isIP } from "node:net";
+import { isDeepStrictEqual } from "node:util";
 
+import { CheckFailure, type CheckReason } from "./connection-check.js";
 import type { MailServerEndpoint, MailboxConnection, MailboxConnectionSource } from "./imap-smtp-provider.js";
 import { CredentialVault, type JsonValue, type MailboxSecret } from "./vault.js";
 
@@ -18,9 +20,10 @@ interface OAuthAuth {
   refreshToken: string;
 }
 
-interface ParsedMailboxSecret {
+export interface ParsedMailboxSecret {
   mailboxAddress: string;
   username: string;
+  smtpUsername?: string;
   imap: MailServerEndpoint;
   smtp: MailServerEndpoint;
   auth: PasswordAuth | OAuthAuth;
@@ -33,9 +36,20 @@ interface CachedAccessToken {
 
 /** A sign-in server that does not answer must not hold up mail operations. */
 const TOKEN_TIMEOUT_MS = 15_000;
+const REFRESH_FAILED = "mailbox OAuth token refresh failed";
+
+function refreshFailure(status: number, body: unknown): CheckReason {
+  const code = body && typeof body === "object" ? (body as { error?: unknown }).error : undefined;
+  if (code === "invalid_grant" || code === "interaction_required") return "consent_ended";
+  if (code === "invalid_client" || code === "unauthorized_client") return "registration_refused";
+  if (status === 429) return "asked_to_wait";
+  return status >= 500 ? "unreachable" : "other";
+}
 
 export interface VaultMailboxConnectionSourceOptions {
   vault: CredentialVault;
+  /** Where an account can move to while its token is renewed. */
+  other?: CredentialVault;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
 }
@@ -45,7 +59,7 @@ function requiredString(value: JsonValue | undefined, label: string): string {
   return value;
 }
 
-function endpoint(value: JsonValue | undefined, label: string): MailServerEndpoint {
+export function storedEndpoint(value: JsonValue | undefined, label: string): MailServerEndpoint {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`mailbox ${label} is invalid`);
   const host = requiredString(value.host, `${label}.host`);
   const port = value.port;
@@ -86,26 +100,42 @@ function parseAuth(value: JsonValue | undefined): PasswordAuth | OAuthAuth {
   throw new Error("mailbox auth type is invalid");
 }
 
-function parseSecret(secret: MailboxSecret): ParsedMailboxSecret {
+export function parseSecret(secret: MailboxSecret): ParsedMailboxSecret {
   return {
     mailboxAddress: requiredString(secret.mailboxAddress, "mailboxAddress"),
     username: requiredString(secret.username, "username"),
-    imap: endpoint(secret.imap, "imap"),
-    smtp: endpoint(secret.smtp, "smtp"),
+    ...(secret.smtpUsername === undefined ? {} : { smtpUsername: requiredString(secret.smtpUsername, "smtpUsername") }),
+    imap: storedEndpoint(secret.imap, "imap"),
+    smtp: storedEndpoint(secret.smtp, "smtp"),
     auth: parseAuth(secret.auth),
   };
 }
 
 export class VaultMailboxConnectionSource implements MailboxConnectionSource {
   readonly #cache = new Map<string, CachedAccessToken>();
+  /** A provider may accept a refresh token only once, so calls at the same time share one renewal. */
+  readonly #renewals = new Map<string, Promise<string>>();
   readonly #fetch: typeof globalThis.fetch;
   readonly #now: () => Date;
   readonly #vault: CredentialVault;
+  readonly #other: CredentialVault | undefined;
 
   constructor(options: VaultMailboxConnectionSourceOptions) {
     this.#vault = options.vault;
+    this.#other = options.other;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? (() => new Date());
+  }
+
+  /** Makes the next connection get a new access token. A renewal that is running counts as one. */
+  renewNext(grantId: string): void {
+    this.#cache.delete(grantId);
+  }
+
+  /** Drops everything of a login that was replaced or moved. */
+  forget(grantId: string): void {
+    this.#cache.delete(grantId);
+    this.#renewals.delete(grantId);
   }
 
   async getConnection(grantId: string): Promise<MailboxConnection> {
@@ -116,6 +146,7 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
       return {
         mailboxAddress: secret.mailboxAddress,
         username: secret.username,
+        ...(secret.smtpUsername ? { smtpUsername: secret.smtpUsername } : {}),
         password: secret.auth.password,
         imap: secret.imap,
         smtp: secret.smtp,
@@ -133,20 +164,41 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
       };
     }
 
+    let renewal = this.#renewals.get(grantId);
+    if (!renewal) {
+      renewal = this.#renew(grantId, rawSecret, secret.auth);
+      this.#renewals.set(grantId, renewal);
+      const done = () => {
+        if (this.#renewals.get(grantId) === renewal) this.#renewals.delete(grantId);
+      };
+      renewal.then(done, done);
+    }
+    return {
+      mailboxAddress: secret.mailboxAddress,
+      username: secret.username,
+      accessToken: await renewal,
+      imap: secret.imap,
+      smtp: secret.smtp,
+    };
+  }
+
+  async #renew(grantId: string, rawSecret: MailboxSecret, auth: OAuthAuth): Promise<string> {
     const form = new URLSearchParams({
       grant_type: "refresh_token",
-      client_id: secret.auth.clientId,
-      refresh_token: secret.auth.refreshToken,
+      client_id: auth.clientId,
+      refresh_token: auth.refreshToken,
     });
-    if (secret.auth.clientSecret) form.set("client_secret", secret.auth.clientSecret);
-    const response = await this.#fetch(secret.auth.tokenEndpoint, {
+    if (auth.clientSecret) form.set("client_secret", auth.clientSecret);
+    const response = await this.#fetch(auth.tokenEndpoint, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form,
       redirect: "error",
       signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+    }).catch(() => {
+      throw new CheckFailure("unreachable", REFRESH_FAILED);
     });
-    if (!response.ok) throw new Error("mailbox OAuth token refresh failed");
+    if (!response.ok) throw new CheckFailure(refreshFailure(response.status, await response.json().catch(() => undefined)), REFRESH_FAILED);
     const token: unknown = await response.json();
     if (!token || typeof token !== "object") throw new Error("mailbox OAuth token response is invalid");
     const fields = token as { access_token?: unknown; expires_in?: unknown; refresh_token?: unknown };
@@ -159,34 +211,26 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
     ) {
       throw new Error("mailbox OAuth token response is invalid");
     }
+    // The operator may have connected the account again in the meantime. Then this answer belongs to the old login.
+    const has = (vault: CredentialVault | undefined) => isDeepStrictEqual(vault?.get(grantId)?.auth, rawSecret.auth);
+    const home = has(this.#vault) ? this.#vault : has(this.#other) ? this.#other : undefined;
+    const renewed = typeof fields.refresh_token === "string" && fields.refresh_token && fields.refresh_token !== auth.refreshToken;
+    if (home && renewed) this.#saveRefreshToken(home, grantId, fields.refresh_token as string);
+    if (home !== this.#vault) throw new Error("mailbox login was replaced meanwhile; try again");
     this.#cache.set(grantId, {
       value: fields.access_token,
       expiresAt: this.#now().getTime() + fields.expires_in * 1_000,
     });
 
-    if (typeof fields.refresh_token === "string" && fields.refresh_token && fields.refresh_token !== secret.auth.refreshToken) {
-      const summary = this.#vault.list().find((grant) => grant.grantId === grantId);
-      if (!summary) throw new Error("mailbox grant metadata was not found");
-      const nextSecret = structuredClone(rawSecret);
-      const nextAuth = nextSecret.auth;
-      if (!nextAuth || typeof nextAuth !== "object" || Array.isArray(nextAuth)) {
-        throw new Error("mailbox auth is invalid");
-      }
-      nextAuth.refreshToken = fields.refresh_token;
-      this.#vault.put({
-        grantId,
-        label: summary.label,
-        provider: summary.provider,
-        secret: nextSecret,
-      });
-    }
+    return fields.access_token;
+  }
 
-    return {
-      mailboxAddress: secret.mailboxAddress,
-      username: secret.username,
-      accessToken: fields.access_token,
-      imap: secret.imap,
-      smtp: secret.smtp,
-    };
+  #saveRefreshToken(vault: CredentialVault, grantId: string, refreshToken: string): void {
+    const summary = vault.list().find((grant) => grant.grantId === grantId);
+    const secret = vault.get(grantId);
+    if (!summary || !secret || !secret.auth || typeof secret.auth !== "object" || Array.isArray(secret.auth)) throw new Error("mailbox auth is invalid");
+    vault.put({
+      grantId, label: summary.label, provider: summary.provider, secret: { ...secret, auth: { ...secret.auth, refreshToken } }, laterThan: summary.updatedAt,
+    });
   }
 }

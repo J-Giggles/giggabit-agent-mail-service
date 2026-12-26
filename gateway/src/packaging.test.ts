@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -61,6 +61,47 @@ describe("system package templates", () => {
     expect(installer).toContain("systemd-creds encrypt --with-key=auto");
     expect(installer).toContain('if [ ! -e "$CREDENTIAL" ]');
     expect(installer).not.toMatch(/password.*(?:argument|environment)/i);
+  });
+
+  it("runs the service under its own account, and lets only the agents' user enroll", async () => {
+    const [unit, installer, upgrade, uninstaller, admin] = await Promise.all([
+      readFile(join(packageRoot, "systemd", "giggabit-agent-mail-service.service.in"), "utf8"),
+      ...["install-system-service.sh", "upgrade-root.sh", "uninstall-system-service.sh"].map((name) =>
+        readFile(join(packageRoot, "scripts", name), "utf8")),
+      readFile(join(packageRoot, "bin", "giggabit-agent-mail-service-admin-root.in"), "utf8"),
+    ]) as [string, string, string, string, string];
+
+    expect(unit).toContain("User=@RUNTIME_USER@\nGroup=@RUNTIME_GROUP@\n");
+    // The socket is open, so these two lines belong together: the directory is closed except for one user. systemd sets
+    // the mode again after the rule, and with 0700 the rule would have no effect.
+    expect(unit).toContain("RuntimeDirectoryMode=0710\n");
+    expect(unit).toContain("ExecStartPre=+/usr/bin/setfacl -m u:@AGENT_USER@:--x /run/giggabit-agent-mail-service\n");
+    expect(unit).toMatch(/^ExecStart=.* --enrollment-by-directory /m);
+    expect(unit).toContain("[X-Giggabit]\nAgentUser=@AGENT_USER@\n");
+    expect(admin).toContain('-p "User=@RUNTIME_USER@"');
+
+    expect(installer).toContain("RUNTIME_USER=giggabit-mail\n");
+    expect(upgrade).toContain("readonly account=giggabit-mail\n");
+    expect(uninstaller).toContain("userdel giggabit-mail");
+    for (const script of [installer, upgrade]) {
+      expect(script).toContain("useradd --system --user-group --no-create-home --home-dir / --shell /usr/sbin/nologin");
+    }
+  });
+
+  it("uses nothing that the rules of the unit forbid", async () => {
+    const unit = await readFile(join(packageRoot, "systemd", "giggabit-agent-mail-service.service.in"), "utf8");
+    // Without AF_NETLINK, a list of the interfaces fails. No other test runs under these rules.
+    expect(unit).toContain("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n");
+    for (const name of await readdir(join(packageRoot, "src"))) {
+      if (name.includes(".test.") || !name.endsWith(".ts")) continue;
+      expect(await readFile(join(packageRoot, "src", name), "utf8"), name).not.toContain("networkInterfaces");
+    }
+  });
+
+  it("turns the account page off when it is uninstalled, also where the stored data stays", async () => {
+    const script = await readFile(join(packageRoot, "scripts", "uninstall-system-service.sh"), "utf8");
+    const always = script.slice(0, script.indexOf('if [ "$MODE" = purge ]'));
+    for (const file of ["operator-page.json", "page-certificate.pem", "page-key.pem", "$SERVICE_NAME-certificate.timer"]) expect(always).toContain(file);
   });
 
   it("requires operator-owned provider registrations", async () => {

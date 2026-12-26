@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 
 const CIPHER = "aes-256-gcm";
 const IV_BYTES = 12;
@@ -38,6 +39,8 @@ export interface MailboxGrantInput {
   label: string;
   provider: string;
   secret: MailboxSecret;
+  /** The new entry gets a later time than this one, also where the clock went back. */
+  laterThan?: string;
 }
 
 export interface MailboxGrantSummary {
@@ -162,6 +165,17 @@ export class CredentialVault {
     return { ok, labels };
   }
 
+  /**
+   * Makes SQLite remove the journal of a write that was cut off before it changed anything. SQLite leaves such a journal
+   * where it is until the next write, so this is one that changes nothing.
+   */
+  clearJournal(): void {
+    this.#transaction(() => {
+      const version = Number(this.#database.prepare("PRAGMA user_version").get()?.user_version);
+      this.#database.exec(`PRAGMA user_version = ${version}`);
+    });
+  }
+
   #rows(): VaultRow[] {
     return this.#database.prepare("SELECT * FROM mailbox_grants").all() as unknown as VaultRow[];
   }
@@ -228,7 +242,7 @@ export class CredentialVault {
     assertNonEmpty("label", input.label);
     assertNonEmpty("provider", input.provider);
     const { ciphertext, iv, authTag } = this.#encrypt(input.secret, this.stateFormat(), input.grantId, input.provider);
-    const now = this.#now().toISOString();
+    const now = new Date(Math.max(this.#now().getTime(), input.laterThan ? Date.parse(input.laterThan) + 1 : 0)).toISOString();
 
     this.#database
       .prepare(`
@@ -244,6 +258,38 @@ export class CredentialVault {
           updated_at = excluded.updated_at
       `)
       .run(input.grantId, input.label, input.provider, ciphertext, iv, authTag, now, now);
+  }
+
+  /**
+   * Writes every login into a new file under another key, and reads each one back. Labels, dates, and the format stay,
+   * so every version that can read this vault can read the new one. It refuses a vault with a damaged login.
+   */
+  copyWithKey(path: string, masterKey: Buffer): number {
+    const rows = this.#rows();
+    const copy = new CredentialVault({ databasePath: path, masterKey });
+    try {
+      copy.#transaction(() => {
+        const recorded = this.recordedFormat();
+        if (recorded) copy.#database.prepare("INSERT INTO vault_format VALUES (1, ?)").run(recorded);
+        for (const row of rows) {
+          const login = this.#decrypt(row);
+          if (!login) throw new UnreadableLoginError();
+          const { ciphertext, iv, authTag } = copy.#encrypt(login.secret, login.format, row.grant_id, row.provider);
+          copy.#database.prepare("INSERT INTO mailbox_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(row.grant_id, row.label, row.provider, ciphertext, iv, authTag, row.created_at, row.updated_at);
+        }
+      });
+      const written = copy.#rows();
+      const same = written.length === rows.length && rows.every((row) => {
+        const other = written.find((item) => item.grant_id === row.grant_id);
+        return other && other.label === row.label && other.provider === row.provider && other.created_at === row.created_at &&
+          other.updated_at === row.updated_at && isDeepStrictEqual(copy.#decrypt(other), this.#decrypt(row));
+      });
+      if (!same || copy.recordedFormat() !== this.recordedFormat()) throw new Error("the copied vault differs");
+      return rows.length;
+    } finally {
+      copy.close();
+    }
   }
 
   get(grantId: string): MailboxSecret | null {

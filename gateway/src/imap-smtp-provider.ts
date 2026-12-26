@@ -47,6 +47,8 @@ export interface MailServerEndpoint {
 export interface MailboxConnection {
   mailboxAddress: string;
   username: string;
+  /** Only where the server for sending wants another name than the one for reading. */
+  smtpUsername?: string;
   password?: string;
   accessToken?: string;
   imap: MailServerEndpoint;
@@ -169,7 +171,8 @@ function searchCriteria(query: string): SearchObject {
   return { text: trimmed };
 }
 
-function isLoopbackHost(host: string): boolean {
+/** A mail server on this machine may be used without encryption. */
+export function isLoopbackHost(host: string): boolean {
   return host === "localhost" || host === "127.0.0.1" || host === "::1";
 }
 
@@ -196,7 +199,7 @@ function createSmtpTransport(connection: MailboxConnection) {
   const implicitTls = connection.smtp.secure || connection.smtp.port === 465;
   const auth = connection.accessToken
     ? { type: "OAuth2" as const, user: connection.username, accessToken: connection.accessToken }
-    : { user: connection.username, pass: connection.password ?? "" };
+    : { user: connection.smtpUsername ?? connection.username, pass: connection.password ?? "" };
   return createTransport({
     host: connection.smtp.host,
     port: connection.smtp.port,

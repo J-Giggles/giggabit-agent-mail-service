@@ -37,6 +37,14 @@ stored login. Stored data is never put back from a copy, because an old
 copy has forgotten which messages were sent since, and may hold tokens that a
 provider no longer accepts.
 
+The service runs under its own system account, `giggabit-mail`. The first upgrade to
+a version with this account creates it, and gives it the stored data and the
+operator policy. Going back to a version without it returns both to the user that
+the service ran as before. The unused account stays, and nobody can sign in with
+it. The script names the owner when it goes back. Agents of the user who installed the
+service keep their access. Always run the
+`upgrade.sh` of the newest version, also to go back: only it knows both owners.
+
 An upgrade installs no system packages. It names missing ones and stops. It keeps
 the operator policy, and creates one with magic links turned off if there is none.
 Installations made from builds older than 0.1.0 can be upgraded and rolled back in
@@ -62,7 +70,7 @@ and adding logins. Everything goes back to the time of the copy:
   and logins revoked since return.
 - Audit records since then are missing.
 
-As root, with `USER` and `GROUP` from the service unit. The steps are joined, so
+As root, with `USER` and `GROUP` from the service unit in place now. The steps are joined, so
 that nothing continues after one that failed. Use one shell for all of them:
 
 ```bash
@@ -114,6 +122,48 @@ an installation that began with an older build. An installation keeps its format
 When a stored login can no longer be read, `revoke` deletes it. Remove its access
 in the provider account too, because the gateway no longer has the token to do so.
 When no stored login can be read, revoke them all before you add one again.
+
+## A new master key
+
+The master key encrypts all stored logins. To replace it:
+
+```bash
+giggabit-agent-mail-service-admin new-key
+```
+
+The command stops the service for a few seconds. It writes every login again with a
+new key, reads each one back, and only then switches. If something fails before the
+service starts again, the old key and the old logins stay in use. Once the service has
+run with the new key, nothing goes back, because logins may have changed since.
+
+After a crash or a power cut, run the command again: it finishes or undoes what was cut
+off. If the cut came in the middle of the switch, the mail service stays off until you
+do. Its log says so, and an upgrade refuses to run. The audit log goes on, but the same
+message gets another hash in it than before.
+
+The old key and the logins written with it are kept. When everything works, delete them
+for good:
+
+```bash
+giggabit-agent-mail-service-admin remove-old-key
+```
+
+This also deletes the copy of the stored data that the last upgrade saved, because the
+old key can read it. The next upgrade or rollback saves a new one.
+
+It cannot reach copies that this program did not make. A backup or a file system
+snapshot that has both the stored data and `/etc/credstore.encrypted` can still be read
+on this host, and so can every old copy by someone who has the old key itself. Delete
+such backups and snapshots yourself.
+
+`upgrade.sh --rollback` works with the new key, also after `remove-old-key`: it uses the
+earlier version of the program and the current stored data, not the saved copy. An
+earlier version reads whichever key is installed, and the format of the stored logins
+does not change. If it does not have the command `remove-old-key`, the old key stays
+until you go forward again.
+
+A new key does not change the logins themselves. Change passwords and sign in again
+at Google and Microsoft after the new key is in use, not before.
 
 ## Revocation and recovery
 

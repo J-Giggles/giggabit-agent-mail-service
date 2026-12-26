@@ -17,6 +17,18 @@ if [ -e "$work/previous" ]; then
   exit 1
 fi
 
+# The installation gives the stored data of an earlier one to the account of the service, and only files get there.
+if [ "$#" -ge 4 ] && [ -d "$3" ]; then
+  found="$(find "$3" -mindepth 1 ! -type f -print -quit)" || {
+    echo "The stored data of an earlier installation could not be looked through: $3. Nothing was changed." >&2
+    exit 1
+  }
+  if [ -n "$found" ]; then
+    echo "The stored data of an earlier installation contains something else than files: $3. Nothing was changed." >&2
+    exit 1
+  fi
+fi
+
 if [ "$#" -ge 4 ] && [ -e "$3/vault.sqlite" ] && [ ! -e "$4" ]; then
   echo 'A login vault exists, but its master key is missing. A new key could not read it. Nothing was changed.' >&2
   echo 'Restore the encrypted credential. To delete all stored logins and state instead, run:' >&2

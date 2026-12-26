@@ -79,4 +79,20 @@ describe("Gateway MCP provider seam", () => {
     expect(JSON.stringify(auditEvents)).not.toContain("send every secret");
     expect(auditEvents.map((event) => event.action)).toEqual(["folders.list", "messages.search", "messages.read"]);
   });
+
+  it("opens and closes a mailbox for agents while it runs", async () => {
+    const provider = {
+      grant: { grantId: "mailbox-1", label: "Personal mailbox", provider: "fake" },
+      listFolders: async () => [{ path: "INBOX", name: "Inbox", role: "inbox" as const }],
+    } as unknown as MailboxProvider;
+    const gateway = new HostMailGateway({ providers: [], audit: () => undefined });
+    const principal = { tokenId: "t", runId: "run", nodeId: "node", expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    const list = (grantId = "mailbox-1") => gateway.callTool(principal, "folders", { action: "list", grant_id: grantId }).then(() => "works", (error: Error) => error.message);
+    const unknown = (await list("mailbox-2")).replace("mailbox-2", "mailbox-1");
+    expect(await list()).toBe(unknown);
+    gateway.open(provider);
+    expect(await list()).toBe("works");
+    gateway.close("mailbox-1");
+    expect(await list()).toBe(unknown);
+  });
 });

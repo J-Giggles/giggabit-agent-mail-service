@@ -69,7 +69,7 @@ describe("Gateway Streamable HTTP MCP seam", () => {
         headers: { ...headers, "x-agent-proof": "invalid" },
         body,
       }),
-      "100.114.48.17",
+      "100.64.0.10",
     );
     expect(rejected.status).toBe(401);
 
@@ -79,7 +79,7 @@ describe("Gateway Streamable HTTP MCP seam", () => {
         headers: { ...headers, "x-agent-proof": signAgentRequest(privateKey, requestProof) },
         body,
       }),
-      "100.114.48.17",
+      "100.64.0.10",
     );
     expect(accepted.status).toBe(200);
     await expect(accepted.json()).resolves.toMatchObject({

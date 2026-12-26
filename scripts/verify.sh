@@ -16,6 +16,7 @@ required_files=(
   "gateway/systemd/giggabit-agent-mail-service.service.in"
   "gateway/scripts/install-system-service.sh"
   "gateway/scripts/uninstall-system-service.sh"
+  "gateway/scripts/stored-data.sh"
   "plugin/.codex-plugin/plugin.json"
   "plugin/.mcp.json"
   "plugin/skills/complete-magic-link-auth/SKILL.md"
@@ -24,6 +25,7 @@ required_files=(
   "scripts/doctor.sh"
   "scripts/upgrade.sh"
   "scripts/upgrade.test.sh"
+  "scripts/stored-data.test.sh"
   "gateway/scripts/upgrade-root.sh"
   "scripts/uninstall.sh"
   "scripts/lifecycle.test.sh"
@@ -48,7 +50,7 @@ for file in "${required_files[@]}"; do
   }
 done
 
-"$repo_root/scripts/require-commands.sh" bash bun cp find git grep jq mktemp node rg rm sh
+"$repo_root/scripts/require-commands.sh" bash bun cp find git grep jq mktemp node rg rm script sh stty
 
 if find "$repo_root" -type f \( \
   -name '*.sqlite' -o -name '*.sqlite-*' -o -name '*.db' -o -name '*.db-*' -o \
@@ -101,6 +103,7 @@ grep -q '^RuntimeDirectory=giggabit-agent-mail-service$' \
 
 sh -n "$repo_root/gateway/scripts/install-system-service.sh"
 sh -n "$repo_root/gateway/scripts/uninstall-system-service.sh"
+sh -n "$repo_root/gateway/scripts/stored-data.sh"
 for template in "$repo_root"/gateway/bin/*.in; do
   sh -n "$template"
 done
@@ -112,6 +115,7 @@ grep -q '^name: complete-magic-link-auth$' \
 
 "$repo_root/scripts/lifecycle.test.sh"
 "$repo_root/scripts/upgrade.test.sh"
+"$repo_root/scripts/stored-data.test.sh"
 "$repo_root/scripts/quickstart.test.sh"
 node "$repo_root/scripts/release-metadata.test.mjs"
 "$repo_root/scripts/release-verification.test.sh"
