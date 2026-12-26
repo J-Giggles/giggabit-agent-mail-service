@@ -58,7 +58,8 @@ notes.
 - run at most two malware scans at once, and keep at most 100 MiB in quarantine for
   one run and 300 MiB in total, also when export is off;
 - make text previews of attachments work in the installed service, whose unit forbade
-  the way in which the sandbox cut off the network;
+  the way in which the sandbox cut off the network. They need unprivileged user
+  namespaces, and `doctor.sh` says whether the host allows them;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - keep typed secrets hidden in the admin command, and restore the terminal when it is

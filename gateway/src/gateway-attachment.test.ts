@@ -132,4 +132,30 @@ describe("Gateway attachment seam", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("returns no preview when the mailbox is closed to agents meanwhile", async () => {
+    const root = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-attachment-"));
+    const inspect = vi.fn(async () => {
+      gateway.close("mailbox-1");
+      return { contentType: "text/plain", text: "made up" };
+    });
+    const gateway = new HostMailGateway({
+      providers: [{
+        grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" }, listFolders: async () => [], search: async () => [],
+        read: async () => { throw new Error("not used"); },
+        downloadAttachment: async () => ({ filename: "a.txt", contentType: "text/plain", content: Buffer.from("made up") }),
+      }],
+      audit: () => undefined, attachmentInspector: { inspect },
+      quarantine: new AttachmentQuarantine({ root, scanner: { scan: async () => ({ clean: true }) } }),
+    });
+    const principal = { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2100-01-01T00:00:00.000Z" };
+    const call = (action: string) => gateway.callTool(principal, "attachments", { action, grant_id: "mailbox-1", message_ref: "message-1", attachment_ref: "attachment-1" });
+    try {
+      await call("download");
+      await expect(call("inspect")).rejects.toThrow("mailbox grant was not found");
+      expect(inspect).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

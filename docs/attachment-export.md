@@ -34,7 +34,7 @@ A file that is malformed or cannot be read stops the service from starting, as a
 invalid Operator Configuration does. `giggabit-agent-mail-service-admin
 check-state` reports it as `operator_policy`. A Mailbox Grant that does not exist is
 ignored, and the service says so in its log when it starts. An account that is closed
-to agents cannot be exported from. Once you open it on the account page, its export
+to agents cannot be exported from, and closing one drops what was downloaded from it. Once you open it on the account page, its export
 works without a restart, if the policy names it. No tool argument can change the
 policy.
 
@@ -116,7 +116,7 @@ attachment reference. A successful export is `attachments.export`. A refusal is
 | Reason | Meaning |
 | --- | --- |
 | `not_enabled` | The policy does not allow this grant. |
-| `unavailable` | This run and grant hold no current attachment with that reference. |
+| `unavailable` | This run and grant hold no current attachment with that reference. The run may have ended, or the account been closed to agents, also during the scan. |
 | `busy` | This run already has an export in progress, two others are running, or too many scans are waiting. Trying again later can work. |
 | `too_large` | The file exceeds `max_bytes`. |
 | `type_not_allowed` | The filename extension is not on the list. |
@@ -127,5 +127,5 @@ attachment reference. A successful export is `attachments.export`. A refusal is
 | `internal_error` | The export failed for another reason. |
 
 The agent sees only a generic failure, except for `busy`, which says that it can try
-again. The audit log has the reason. If the record cannot be written, nothing
+again. That shows an agent that the service is busy, but not with what. The audit log has the reason. If the record cannot be written, nothing
 is exported.

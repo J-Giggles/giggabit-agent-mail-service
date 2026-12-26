@@ -233,9 +233,15 @@ export class HostMailGateway {
     this.#providers.set(provider.grant.grantId, provider);
   }
 
-  /** Agents get the same answer for this mailbox as for one that does not exist. */
+  /** Agents get the same answer for this mailbox as for one that does not exist. Its attachments leave quarantine too. */
   close(grantId: string): void {
     this.#providers.delete(grantId);
+    this.#quarantine?.forgetGrant(grantId);
+  }
+
+  /** After waiting: the operator may have closed the mailbox to agents meanwhile, and perhaps opened it again. */
+  #assertStillOpen(grantId: string, provider: MailboxProvider): void {
+    if (this.#providers.get(grantId) !== provider) throw new Error("mailbox grant was not found");
   }
 
   constructor(options: HostMailGatewayOptions) {
@@ -570,6 +576,12 @@ export class HostMailGateway {
         } finally {
           downloaded.content.fill(0);
         }
+        try {
+          this.#assertStillOpen(grantId, provider);
+        } catch (error) {
+          this.#quarantine.forgetGrant(grantId);
+          throw error;
+        }
         await this.#record(principal, grantId, "attachments.download", attachmentRef);
         return {
           action: "download",
@@ -588,6 +600,7 @@ export class HostMailGateway {
         const attachmentRef = requiredString(input, "attachment_ref");
         const attachment = this.#quarantine.resolveForGrant(principal.runId, grantId, attachmentRef);
         const inspection = await this.#attachmentInspector.inspect(attachment.path);
+        this.#assertStillOpen(grantId, provider);
         await this.#record(principal, grantId, "attachments.inspect", attachmentRef);
         return {
           action: "inspect",
@@ -825,13 +838,7 @@ export class HostMailGateway {
     }
     this.#exportingRuns.add(runId);
     try {
-      const approved = await this.#checkAndScan(runId, grantId, attachmentRef);
-      // The operator may have closed the mailbox to agents meanwhile.
-      if (!this.#mayExport(grantId)) {
-        approved.content.fill(0);
-        throw new AttachmentExportRefusal("not_enabled");
-      }
-      return approved;
+      return await this.#checkAndScan(runId, grantId, attachmentRef);
     } finally {
       this.#exportingRuns.delete(runId);
     }
@@ -868,7 +875,7 @@ export class HostMailGateway {
       }
       if (clean === undefined) throw new AttachmentExportRefusal("scan_failed");
       if (!clean) throw new AttachmentExportRefusal("infected");
-      // The run may have ended or the attachment expired while the scanner was working.
+      // The run may have ended, the attachment expired, or the mailbox been closed to agents while the scanner was working.
       if (resolve() !== attachment) throw new AttachmentExportRefusal("unavailable");
       return { content, checked };
     } catch (error) {

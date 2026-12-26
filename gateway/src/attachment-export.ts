@@ -11,7 +11,7 @@ export type AttachmentExportRefusalReason =
   | "type_not_allowed"
   | "unavailable";
 
-/** The reason goes to the operator's audit log only. Callers receive the same message for every refusal. */
+/** The reason goes to the operator's audit log. Agents read the same for every refusal, except that `busy` is temporary. */
 export class AttachmentExportRefusal extends Error {
   readonly reason: AttachmentExportRefusalReason;
 

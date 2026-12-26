@@ -1,4 +1,5 @@
 import { createCipheriv } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -337,6 +338,9 @@ describe("Attachment export gates", () => {
     await expect(call("export")).rejects.toThrow("mailbox grant was not found");
     gateway.open(provider("mailbox-1"));
     expect(gateway.attachmentExportEnabled).toBe(true);
+    // What was downloaded before is gone, so the agent has to ask the mailbox again.
+    await expect(call("export")).rejects.toThrow("attachment export was refused");
+    await call("download");
     await expect(call("export")).resolves.toMatchObject({ action: "export" });
     // Listed, but closed when the service started.
     const later = await setup(sample, { policy: { grantIds: ["mailbox-3"] } });
@@ -346,16 +350,35 @@ describe("Attachment export gates", () => {
     await expect(later.call("export", "mailbox-3")).resolves.toMatchObject({ action: "export" });
   });
 
-  it("returns nothing when the mailbox is closed to agents during the scan", async () => {
-    const { call, events, gateway, scanContent } = await setup(sample);
+  it("keeps the files of other mailboxes when one is closed, and drops a download that was under way", async () => {
+    const { call, duringDownload, gateway, provider, quarantine } = await setup(sample, { policy: { grantIds: ["mailbox-1", "mailbox-2"] } });
+    await call("download", "mailbox-2");
+    const { path } = quarantine.resolveForGrant("run-1", "mailbox-1", "attachment-1");
+    gateway.close("mailbox-1");
+    await vi.waitFor(() => expect(existsSync(path)).toBe(false));
+    await expect(call("export", "mailbox-2")).resolves.toMatchObject({ action: "export" });
+
+    gateway.open(provider("mailbox-1"));
+    // Closed and opened again while the mail server is still sending the file.
+    duringDownload.run = async () => {
+      gateway.close("mailbox-1");
+      gateway.open(provider("mailbox-1"));
+    };
+    await expect(call("download")).rejects.toThrow("mailbox grant was not found");
+    expect(() => quarantine.resolveForGrant("run-1", "mailbox-1", "attachment-1")).toThrow("not found");
+  });
+
+  it.each([["closed", false], ["closed and opened again", true]])("returns nothing when the mailbox is %s during the scan", async (_name, reopened) => {
+    const { call, events, gateway, provider, scanContent } = await setup(sample);
     let scanned: Buffer | undefined;
     scanContent.mockImplementation(async (content) => {
       scanned = content;
       gateway.close("mailbox-1");
+      if (reopened) gateway.open(provider("mailbox-1"));
       return { clean: true };
     });
     await expect(call("export")).rejects.toThrow("attachment export was refused");
-    expect(events.map((event) => event.action)).toEqual(["attachments.export.refused.not_enabled"]);
+    expect(events.map((event) => event.action)).toEqual(["attachments.export.refused.unavailable"]);
     expect(scanned?.every((byte) => byte === 0)).toBe(true);
   });
 

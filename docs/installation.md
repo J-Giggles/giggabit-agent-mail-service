@@ -6,7 +6,10 @@
 - systemd 250 or newer on persistent storage;
 - Tailscale connected and authenticated;
 - Bun 1.3+, a root-owned Node.js 24.18+ installation, jq, OpenSSL, ClamAV,
-  bubblewrap, `acl`, and `file`; and
+  bubblewrap, `acl`, and `file`;
+- unprivileged user namespaces, for text previews of attachments. Without them,
+  previews are refused, and everything else works. `./scripts/doctor.sh` says whether
+  they are possible; and
 - an interactive local terminal with `pkexec` or root access.
 
 The installer detects the package family, validates prerequisites, and prints

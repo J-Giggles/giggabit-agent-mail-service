@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { BwrapAttachmentInspector } from "./attachment-inspector.js";
 
 const UNIT = resolve(import.meta.dirname, "../systemd/giggabit-agent-mail-service.service.in");
+const namespaces = spawnSync("/usr/bin/unshare", ["--user", "--map-current-user", "--net", "--", "/usr/bin/bwrap", "--version"], { timeout: 10_000 }).status === 0;
 /** Needs a user session of systemd and user namespaces, which a container may not have. */
 const canRunUnits = spawnSync("systemd-run", ["--user", "--quiet", "--wait", "--collect", "--pipe", "/usr/bin/unshare", "--user", "--net", "/usr/bin/bwrap", "--version"], { timeout: 10_000 }).status === 0;
 
@@ -30,6 +31,18 @@ describe("sandboxed attachment inspector", () => {
       // Either of these makes bubblewrap open a netlink socket, which the unit of the service forbids.
       expect(args).not.toContain("--unshare-all");
       expect(args).not.toContain("--unshare-net");
+    }
+  });
+
+  it.skipIf(!namespaces)("runs the real sandbox, and refuses when it cannot start", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "attachment-inspector-"));
+    try {
+      const file = join(directory, "item");
+      await writeFile(file, "made up, text\n", { mode: 0o600 });
+      await expect(new BwrapAttachmentInspector().inspect(file)).resolves.toEqual({ contentType: "text/plain", text: "made up, text\n" });
+      await expect(new BwrapAttachmentInspector().inspect(join(directory, "missing"))).rejects.toThrow();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
     }
   });
 
