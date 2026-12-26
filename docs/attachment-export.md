@@ -120,7 +120,7 @@ attachment reference. A successful export is `attachments.export`. A refusal is
 | --- | --- |
 | `not_enabled` | The policy does not allow this grant. |
 | `unavailable` | This run and grant hold no current attachment with that reference. The run may have ended, or the account been closed to agents, also during the scan. |
-| `busy` | This run already has an export in progress, two others are running, too many scans are waiting, or the host was too slow to start the check. Trying again later can work. |
+| `busy` | This run already has an export in progress, two others are running, too many scans are waiting, or the host could not start the check in time. Trying again later can work. |
 | `too_large` | The file exceeds `max_bytes`. |
 | `type_not_allowed` | The filename extension is not on the list. |
 | `type_mismatch` | The declared MIME type does not match the extension. |

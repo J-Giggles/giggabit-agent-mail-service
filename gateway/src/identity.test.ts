@@ -64,4 +64,17 @@ describe("Fleet launcher identity seam", () => {
       }),
     ).toThrow("revoked");
   });
+
+  it("knows when an accepted request has lost its run or its identity", () => {
+    let now = new Date("2026-07-11T10:00:00.000Z");
+    const authority = new AgentIdentityAuthority({ signingKey: Buffer.alloc(32, 7), now: () => now });
+    const principal = { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T10:01:00.000Z" };
+    expect(authority.hasEnded(principal)).toBe(false);
+    now = new Date("2026-07-11T10:01:00.000Z");
+    expect(authority.hasEnded(principal)).toBe(true);
+    now = new Date("2026-07-11T10:00:00.000Z");
+    authority.revoke("run-1");
+    expect(authority.hasEnded(principal)).toBe(true);
+    expect(authority.hasEnded({ ...principal, runId: "run-2" })).toBe(false);
+  });
 });

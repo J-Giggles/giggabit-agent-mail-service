@@ -767,12 +767,12 @@ describe("Content checks in a process of their own", () => {
     else expect(performance.now() - started).toBeLessThan(timeoutMs);
   }, 20_000);
 
-  it("says that the host is busy when the process does not start in time", async () => {
+  it.each([["hangs", "setInterval(() => {}, 1_000);\n"], ["ends", "process.exit(1);\n"]])("says that the host is busy when the process %s before it is ready", async (_name, source) => {
     const root = await mkdtemp(join(tmpdir(), "slow-check-"));
     roots.push(root);
     const slow = join(root, "slow.mjs");
-    await writeFile(slow, "setInterval(() => {}, 1_000);\n");
-    const checker = new ProcessAttachmentChecker({ startTimeoutMs: 300, processUrl: pathToFileURL(slow) });
+    await writeFile(slow, source);
+    const checker = new ProcessAttachmentChecker({ startTimeoutMs: source.includes("exit") ? 10_000 : 300, processUrl: pathToFileURL(slow) });
     await expectRefused(sample, "busy", { checker });
-  });
+  }, 20_000);
 });

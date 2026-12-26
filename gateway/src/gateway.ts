@@ -502,6 +502,8 @@ export class HostMailGateway {
       if (candidates.length !== 1) throw new Error("magic link message correlation failed");
       assertRunning();
       const message = await provider.read({ folder, messageRef: candidates[0]!.messageRef });
+      // A claim of an ended run would only block the message.
+      assertRunning();
       if (
         !arrivedSince(message, requestTime) ||
         !isExactSender(message.sender, expectedSender) ||

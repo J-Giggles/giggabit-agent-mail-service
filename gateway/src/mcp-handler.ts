@@ -170,7 +170,7 @@ export class GatewayMcpHandler {
     }
 
     const server = new McpServer({ name: "giggabit-agent-mail-service", version: packageVersion });
-    registerGatewayTools(server, this.#gateway, principal, () => this.#authority.isRevoked(principal.runId));
+    registerGatewayTools(server, this.#gateway, principal, () => this.#authority.hasEnded(principal));
     const transport = new WebStandardStreamableHTTPServerTransport({
       enableJsonResponse: true,
     });

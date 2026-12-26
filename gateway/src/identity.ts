@@ -228,7 +228,8 @@ export class AgentIdentityAuthority {
     this.#revokedRunIds.add(runId);
   }
 
-  isRevoked(runId: string): boolean {
-    return this.#revokedRunIds.has(runId);
+  /** Tells whether a request that was accepted earlier has lost its run or its identity since. */
+  hasEnded(principal: AgentPrincipal): boolean {
+    return this.#revokedRunIds.has(principal.runId) || new Date(principal.expiresAt).getTime() <= this.#now().getTime();
   }
 }

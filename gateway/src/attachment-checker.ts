@@ -44,11 +44,13 @@ export class ProcessAttachmentChecker implements AttachmentChecker {
     try {
       return await new Promise<ExportableAttachment>((resolve, reject) => {
         const fail = (reason: AttachmentExportRefusalReason) => reject(new AttachmentExportRefusal(reason));
-        // A process that starts slowly says something about the host, not about the file.
+        // A process that starts slowly, or not at all, says something about the host, not about the file.
         timer = setTimeout(() => fail("busy"), this.#startTimeoutMs);
-        void ended.then(() => fail("check_failed"));
+        let started = false;
+        void ended.then(() => fail(started ? "check_failed" : "busy"));
         child.on("message", (reply: Reply) => {
           if (reply.ready) {
+            started = true;
             clearTimeout(timer);
             timer = setTimeout(() => fail("check_failed"), this.#timeoutMs);
             child.send(input, () => undefined);
