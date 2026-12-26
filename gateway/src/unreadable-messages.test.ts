@@ -528,5 +528,14 @@ describe("Messages that cannot be read", () => {
       attachmentRef: detail.attachments[0]!.attachmentRef!,
     });
     expect(attachment).toEqual({ filename: "a.csv", contentType: "text/csv", content: Buffer.from("a,b\n") });
+    // Only the reference that the gateway gave out counts. Another spelling would be a second copy of the same file.
+    const spelling = (reference: string) => {
+      const [prefix, body] = [reference.slice(0, reference.lastIndexOf(":") + 1), reference.slice(reference.lastIndexOf(":") + 1)];
+      return `${prefix}${Buffer.from(`${Buffer.from(body, "base64url").toString("utf8")} `).toString("base64url")}`;
+    };
+    await expect(provider.downloadAttachment({
+      folder: "INBOX", messageRef, attachmentRef: spelling(detail.attachments[0]!.attachmentRef!),
+    })).rejects.toThrow("reference is invalid");
+    await expect(provider.read({ folder: "INBOX", messageRef: spelling(messageRef) })).rejects.toThrow("reference is invalid");
   });
 });

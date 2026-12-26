@@ -50,6 +50,16 @@ notes.
 - tell agents when they reach the folder creation limit, and say in `admin verify`
   why the test folder could not be created. For a server that does not match the
   pinned namespace, it uses an existing test folder and checks everything else;
+- add operator-controlled export of PNG, JPEG, and CSV attachments,
+  off by default and gated by content checks, ClamAV, a size cap, and audit;
+- accept full-length IMAP attachment references in quarantine, which previously
+  refused references over 128 characters, so that downloads and previews from
+  ordinary mailboxes work;
+- run at most two malware scans at once, and keep at most 100 MiB in quarantine for
+  one run and 300 MiB in total, also when export is off;
+- make text previews of attachments work in the installed service, whose unit forbade
+  the way in which the sandbox cut off the network. They need unprivileged user
+  namespaces, and `doctor.sh` says whether the host allows them;
 - harden HTML entity decoding for the disabled-by-default Magic-Link
   Capability;
 - keep typed secrets hidden in the admin command, and restore the terminal when it is

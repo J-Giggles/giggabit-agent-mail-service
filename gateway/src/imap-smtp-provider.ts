@@ -106,7 +106,9 @@ function parseMessageReference(value: string, expectedFolder: string): MessageRe
     typeof parsed.uidValidity !== "string" ||
     typeof parsed.uid !== "number" ||
     !Number.isSafeInteger(parsed.uid) ||
-    parsed.uid <= 0
+    parsed.uid <= 0 ||
+    // Another spelling of a reference would count as another message.
+    encodeReference(MESSAGE_REF_PREFIX, { version: 1, folder: parsed.folder, uidValidity: parsed.uidValidity, uid: parsed.uid }) !== value
   ) {
     throw new Error("mail provider reference is invalid for this folder");
   }
@@ -124,7 +126,8 @@ function parseAttachmentReference(value: string, messageRef: string): Attachment
     parsed.messageRef !== messageRef ||
     typeof parsed.index !== "number" ||
     !Number.isSafeInteger(parsed.index) ||
-    parsed.index < 0
+    parsed.index < 0 ||
+    attachmentReference(messageRef, parsed.index) !== value
   ) {
     throw new Error("attachment reference is invalid for this message");
   }

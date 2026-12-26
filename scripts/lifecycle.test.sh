@@ -26,9 +26,9 @@ grep -q 'permanently delete encrypted provider state' <<<"$purge_plan"
 doctor_status=0
 doctor_report="$("$repo_root"/scripts/doctor.sh --json 2>/dev/null)" || doctor_status=$?
 jq -e '
-  keys == ["node_supported", "required_commands", "service_account", "service_active", "systemd_supported", "tailscale_ready", "values_suppressed"] and
+  keys == ["attachment_previews", "node_supported", "required_commands", "service_account", "service_active", "systemd_supported", "tailscale_ready", "values_suppressed"] and
   .values_suppressed == true and
-  ([.node_supported,.required_commands,.service_account,.service_active,.systemd_supported,.tailscale_ready] | all(type == "boolean"))
+  ([.attachment_previews,.node_supported,.required_commands,.service_account,.service_active,.systemd_supported,.tailscale_ready] | all(type == "boolean"))
 ' <<<"$doctor_report" >/dev/null
 if grep -Eq '(/home/|/Users/|100\.[0-9]|@|\.sqlite|\.log)' <<<"$doctor_report"; then
   echo 'Diagnostic Report exposed a sensitive value shape' >&2

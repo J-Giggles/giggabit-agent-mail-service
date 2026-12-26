@@ -44,6 +44,8 @@ attachments are untrusted.
 - A message never decides where a reply goes: the caller must name the recipient.
   Recipient limits count people, because each entry is exactly one address.
 - A send whose outcome is unknown is reported as uncertain and never retried.
+- Raw attachment export is disabled by default and limited to operator-listed
+  grants. The gateway checks, scans, audits, and returns one in-memory copy.
 - Sends and replies require idempotency keys and enforce recipient, rate, loop,
   bounce, and automatic-response controls.
 - Deletion moves mail to provider trash; permanent deletion is unsupported.
@@ -51,6 +53,30 @@ attachments are untrusted.
 - The Magic-Link Capability is disabled by default and cannot exceed operator
   grant/sender/exact-host policy. It uses the parsed sender and the mail server's
   arrival time, but it cannot tell a well-forged sender from the real one.
+
+## Attachment export
+
+Export lets untrusted bytes leave quarantine, so an operator must opt in for
+each Mailbox Grant. Senders control the filename, MIME type, and content. The
+gateway requires all three to agree on PNG, JPEG, or CSV. Mail programs label CSV files
+in several ways, so there the content decides.
+
+- PDF and Word documents are not exported. Readers repair malformed documents
+  differently, so checking the original bytes does not show what a reader will do.
+- Images must be complete, have nothing after the end, and stay within side and
+  pixel limits. Known marks of other formats are refused. Metadata is kept, and
+  data hidden in metadata or pixels is not detected.
+- CSV content is returned unchanged. The gateway flags possible spreadsheet
+  formulas, and the recipient must handle them.
+- One run can have one export in progress, and the gateway runs at most two. At most
+  two scans run at once, for downloads and exports together, because each loads the
+  whole signature database.
+- Quarantine keeps at most 100 MiB for one run and 300 MiB in total.
+- A scanner error, timeout, or missing scanner refuses the export. So does a
+  failed audit write.
+
+An exported file has left the gateway's control. Run cleanup and expiry do not
+reach copies that the agent keeps.
 
 ## Explicit non-goals
 

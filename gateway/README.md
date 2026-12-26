@@ -65,7 +65,7 @@ The launcher generates a fresh run ID and Ed25519 key each time it starts. The g
 Enrollment itself is available only through the private node-local Unix socket;
 the tailnet HTTP listener cannot mint identities.
 
-Permanent deletion is not implemented. Outbound sends require idempotency keys and are protected by recipient and rolling rate limits. Attachments are quarantined with private permissions, scanned by ClamAV, and removed when the run ends or after 24 hours. Host paths are withheld from MCP results; eligible text inspection runs inside a networkless, read-only bubblewrap sandbox.
+Permanent deletion is not implemented. Outbound sends require idempotency keys and are protected by recipient and rolling rate limits. Attachments are quarantined with private permissions, scanned by ClamAV, and removed when the run ends or after 24 hours. Host paths are withheld from MCP results; eligible text inspection runs inside a networkless, read-only bubblewrap sandbox. Raw file export is off unless [operator policy](../docs/attachment-export.md) enables it.
 
 ## System installation
 

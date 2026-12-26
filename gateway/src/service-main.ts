@@ -23,7 +23,7 @@ import { GatewayMcpHandler } from "./mcp-handler.js";
 import { VaultMailboxConnectionSource } from "./oauth-connection-source.js";
 import { readOutboundLimits } from "./outbound-limits.js";
 import { pageFiles } from "./operator-cli.js";
-import { readOperatorConfig } from "./operator-config.js";
+import { countUnknownExportGrants, readOperatorConfig } from "./operator-config.js";
 import { OperatorDesk, OperatorPageServer, OperatorSocketServer } from "./operator-server.js";
 import { AttachmentQuarantine } from "./quarantine.js";
 import { AgentRunEndHandler } from "./run-end-handler.js";
@@ -57,9 +57,10 @@ async function main(): Promise<void> {
   auditKey.fill(0);
   const circuitStore = new SqliteMailCircuitStateStore(join(stateDirectory, "outbound-state.sqlite"));
   const circuitBreaker = new MailCircuitBreaker({ stateStore: circuitStore });
+  const scanner = new ClamAvScanner();
   const quarantine = new AttachmentQuarantine({
     root: join(runtimeDirectory, "attachments"),
-    scanner: new ClamAvScanner(),
+    scanner,
   });
   await quarantine.cleanupExpired();
 
@@ -85,8 +86,14 @@ async function main(): Promise<void> {
     circuitBreaker,
     quarantine,
     attachmentInspector: new BwrapAttachmentInspector(),
-    ...(operatorConfig.magicLinkPolicy ? { magicLinkPolicy: operatorConfig.magicLinkPolicy } : {}),
+    exportScanner: scanner,
+    ...operatorConfig,
   });
+  // An account that is closed to agents exists too. Its export works as soon as it is opened.
+  const unknownExportGrants = countUnknownExportGrants(operatorConfig.attachmentExportPolicy, [...vault.list(), ...closedVault.list()].map((grant) => grant.grantId));
+  if (unknownExportGrants > 0) {
+    process.stderr.write(`Attachment export names ${unknownExportGrants} mailbox grant(s) that do not exist.\n`);
+  }
   const tailnet = new TailscaleCliVerifier();
   const authority = new AgentIdentityAuthority({ signingKey: randomBytes(32) });
   const identityServer = new IdentityUnixServer({

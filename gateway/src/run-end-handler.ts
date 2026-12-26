@@ -42,11 +42,9 @@ export class AgentRunEndHandler {
     } catch {
       return unauthorized();
     }
-    try {
-      await this.#quarantine.cleanupRun(runId);
-      return new Response(null, { status: 204 });
-    } finally {
-      this.#authority.revoke(runId);
-    }
+    // The identity ends first, so that no download can begin while the files of the run are being removed.
+    this.#authority.revoke(runId);
+    await this.#quarantine.cleanupRun(runId);
+    return new Response(null, { status: 204 });
   }
 }

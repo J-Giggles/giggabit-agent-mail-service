@@ -27,9 +27,15 @@ if has tailscale && tailscale ip -4 2>/dev/null | head -n 1 | grep -Eq '^100\.';
 fi
 
 required_ok=true
-for command in node jq openssl tailscale systemd-creds setfacl clamscan bwrap file; do
+for command in node jq openssl tailscale systemd-creds setfacl clamscan bwrap unshare file; do
   has "$command" || required_ok=false
 done
+# The same sandbox as for previews. It needs user namespaces, which some hosts forbid.
+previews=false
+if /usr/bin/unshare --user --map-current-user --net -- /usr/bin/bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-uts \
+  --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 --proc /proc --dev /dev -- /usr/bin/true >/dev/null 2>&1; then
+  previews=true
+fi
 systemd_ok=false
 ((version >= 250)) && systemd_ok=true
 node_ok=false
@@ -46,7 +52,8 @@ if [[ "$json" == yes ]]; then
     --argjson tailscale_ready "$tailscale_ready" \
     --argjson service_active "$service_active" \
     --argjson service_account "$own_account" \
-    '{required_commands:$required_commands,node_supported:$node_supported,systemd_supported:$systemd_supported,tailscale_ready:$tailscale_ready,service_active:$service_active,service_account:$service_account,values_suppressed:true}'
+    --argjson attachment_previews "$previews" \
+    '{required_commands:$required_commands,node_supported:$node_supported,systemd_supported:$systemd_supported,tailscale_ready:$tailscale_ready,service_active:$service_active,service_account:$service_account,attachment_previews:$attachment_previews,values_suppressed:true}'
 else
   printf 'required commands: %s\n' "$required_ok"
   printf 'systemd supported: %s\n' "$systemd_ok"
@@ -54,6 +61,7 @@ else
   printf 'tailscale ready: %s\n' "$tailscale_ready"
   printf 'service active: %s\n' "$service_active"
   printf 'service has its own account: %s\n' "$own_account"
+  printf 'attachment previews possible: %s\n' "$previews"
   echo 'No addresses, identifiers, paths, mailbox data, credentials, or logs were collected.'
 fi
 

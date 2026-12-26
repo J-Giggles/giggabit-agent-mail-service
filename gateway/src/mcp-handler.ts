@@ -1,3 +1,4 @@
+import { AttachmentExportRefusal } from "./attachment-export.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
@@ -5,6 +6,7 @@ import { z } from "zod";
 import type { HostMailGateway } from "./gateway.js";
 import type { AgentIdentityAuthority, AgentPrincipal } from "./identity.js";
 import { FolderCreateRefusal } from "./provider.js";
+import { BUSY_FOR_AGENTS, FULL_FOR_AGENTS, QuarantineRefusal } from "./quarantine.js";
 import { packageVersion } from "./package-version.js";
 
 export interface TailnetIdentityVerifier {
@@ -41,6 +43,14 @@ const commonInputSchema = {
   public_key: z.string().optional(),
 };
 
+/** Most failures say the same, because their reason belongs to the operator. A few say what the agent can do. */
+export function messageForAgents(error: unknown): string {
+  if (error instanceof FolderCreateRefusal) return error.message;
+  if (error instanceof QuarantineRefusal) return error.reason === "busy" ? BUSY_FOR_AGENTS : FULL_FOR_AGENTS;
+  if (error instanceof AttachmentExportRefusal && error.reason === "busy") return BUSY_FOR_AGENTS;
+  return "Mail gateway operation failed.";
+}
+
 function unauthorized(): Response {
   return Response.json(
     { jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null },
@@ -70,16 +80,23 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
       },
       async (input: Record<string, unknown>) => {
         try {
-          const result = await gateway.callTool(principal, name, input);
+          const { content_base64: blob, ...result } = await gateway.callTool(principal, name, input);
+          const text = { type: "text" as const, text: JSON.stringify(result) };
+          if (typeof blob !== "string") return { content: [text], structuredContent: result };
+          // Exported bytes appear once, as a binary resource, so the response does not repeat them.
+          const { attachment_ref: ref, content_type: mimeType } = result.attachment as Record<string, string>;
           return {
-            content: [{ type: "text" as const, text: JSON.stringify(result) }],
+            content: [
+              text,
+              { type: "resource" as const, resource: { uri: `attachment-export:${ref}`, mimeType: mimeType!, blob } },
+            ],
             structuredContent: result,
           };
         } catch (error) {
           return {
             content: [{
               type: "text" as const,
-              text: error instanceof FolderCreateRefusal ? error.message : "Mail gateway operation failed.",
+              text: messageForAgents(error),
             }],
             isError: true,
           };
@@ -99,7 +116,11 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
   }
   register(
     "attachments",
-    "Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox.",
+    `Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox.${
+      gateway.attachmentExportEnabled
+        ? " After download, export returns a rescanned PNG, JPEG, or CSV for grants the operator allows."
+        : ""
+    }`,
     true,
   );
   register("send", "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it.", false);

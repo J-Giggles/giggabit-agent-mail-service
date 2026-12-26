@@ -35,7 +35,9 @@ describe("tailnet-bound agent launcher", () => {
     identityServer = new IdentityUnixServer({ handler: registration, socketPath });
     await identityServer.start();
     const seen: string[] = [];
-    const cleanupRun = vi.fn(async () => undefined);
+    const revoke = vi.spyOn(authority, "revoke");
+    // The identity ends first, so that no download can begin while the files of the run are being removed.
+    const cleanupRun = vi.fn(async () => { expect(revoke).toHaveBeenCalledWith("run-123"); });
     server = new GatewayHttpServer({
       host: "127.0.0.1",
       port: 0,
@@ -78,5 +80,6 @@ describe("tailnet-bound agent launcher", () => {
     expect(session.publicKey.asymmetricKeyType).toBe("ed25519");
     await session.close();
     expect(cleanupRun).toHaveBeenCalledWith("run-123");
+    await expect(cleanupRun.mock.results[0]!.value).resolves.toBeUndefined();
   });
 });
