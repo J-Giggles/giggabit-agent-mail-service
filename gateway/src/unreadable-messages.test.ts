@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostMailGateway, type GatewayAuditEvent } from "./gateway.js";
 import { ImapSmtpProvider } from "./imap-smtp-provider.js";
-import { MessageParser } from "./message-parser.js";
+import { MessageParser, UnreadableMessageError } from "./message-parser.js";
 
 interface StoredMessage {
   source: string;
@@ -72,7 +72,9 @@ vi.mock("imapflow", async () => ({
     }
     async fetchOne(uid: number, query: { source?: unknown }) {
       const message = mailbox.messages.get(uid);
-      return message ? this.#item(uid, message, query) : false;
+      // The real client answers without a message, and without an error, once the connection is closed.
+      if (mailbox.closeAfterDownloads === 0) this.usable = false;
+      return message && this.usable ? this.#item(uid, message, query) : false;
     }
     async #item(uid: number, message: StoredMessage, query: { source?: unknown }) {
       const size = message.size ?? message.source.length;
@@ -346,6 +348,44 @@ describe("Messages that cannot be read", () => {
     expect(batches.map((batch) => batch.length)).toEqual([101]);
   });
 
+  it.each(["read", "download"])("does not call a message missing when the connection ends during a %s", async (action) => {
+    mailbox.messages.set(1, { source: plain("first") });
+    const { messages, provider } = setup();
+    const { messages: found } = (await messages("search")) as unknown as SearchResult;
+    const messageRef = found[0]!.message_ref;
+    const attempt = () => action === "read"
+      ? provider.read({ folder: "INBOX", messageRef })
+      : provider.downloadAttachment({
+          folder: "INBOX", messageRef,
+          attachmentRef: `imap-att1:${Buffer.from(JSON.stringify({ version: 1, messageRef, index: 0 })).toString("base64url")}`,
+        });
+    mailbox.closeAfterDownloads = 0;
+    await expect(attempt()).rejects.toThrow("connection ended");
+    mailbox.closeAfterDownloads = Number.POSITIVE_INFINITY;
+    mailbox.messages.clear();
+    await expect(attempt()).rejects.toThrow("was not found");
+  });
+
+  it("records a search that is refused because the gateway is busy", async () => {
+    const { events, messages, provider } = setup();
+    vi.spyOn(provider, "search").mockRejectedValue(new UnreadableMessageError("busy"));
+    await expect(messages("search")).rejects.toThrow();
+    expect(events).toMatchObject([{ action: "messages.search.refused.busy", grantId: "mailbox-1" }]);
+  });
+
+  it("says that a read was cut only when the result misses something", async () => {
+    const html = `<p>Short</p><!--${"x".repeat(1024 * 1024)}-->`;
+    mailbox.messages.set(1, {
+      source: `From: sender@example.invalid\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nShort\r\n--b\r\nContent-Type: text/html\r\n\r\n${html}\r\n--b--\r\n`,
+    });
+    const { messages, provider } = setup();
+    const { messages: found } = (await messages("search")) as unknown as SearchResult;
+    const { message } = (await messages("read", { message_ref: found[0]!.message_ref })) as { message: object };
+    expect(message).not.toHaveProperty("truncated");
+    // The magic-link check still knows.
+    expect(await provider.read({ folder: "INBOX", messageRef: found[0]!.message_ref })).toMatchObject({ htmlTruncated: true });
+  });
+
   it("limits how many downloads run at once", async () => {
     let active = 0;
     let most = 0;
@@ -491,6 +531,9 @@ describe("Messages that cannot be read", () => {
     ["a message marked as not automatic", "Auto-Submitted: no", false],
     ["a message marked as not automatic, with a comment", "Auto-Submitted: No (sent by a person)", false],
     ["bulk mail with the header twice", "Precedence: normal\r\nPrecedence: Bulk", true],
+    ["junk mail", "Precedence: junk", true],
+    ["a message whose empty return address has a space", "Return-Path: < >", true],
+    ["a postmaster", "Subject: Notice\r\nFrom: Mail <postmaster@example.invalid>", true],
     ["an out-of-office reply", "X-Autoreply: yes", true],
     ["an automatic answer", "X-Autorespond: yes", true],
     ["a bounce", "Subject: Undelivered\r\nFrom: Mail <MAILER-DAEMON@example.invalid>", true],
@@ -498,14 +541,20 @@ describe("Messages that cannot be read", () => {
   ])("decides from the real headers whether a reply may go to %s", async (_name, headers, automatic) => {
     const from = headers.includes("From:") ? "" : "From: sender@example.invalid\r\n";
     mailbox.messages.set(5, { source: `${from}${headers}\r\nTo: owner@example.invalid\r\n\r\nx` });
-    const { gateway, messages, provider } = setup();
+    const { events, gateway, messages, provider } = setup();
     const { messages: found } = (await messages("search")) as unknown as SearchResult;
     const reply = vi.spyOn(provider, "reply").mockResolvedValue({ messageId: "reply-1" });
     const answer = gateway.callTool(principal, "send", {
       action: "reply", grant_id: "mailbox-1", idempotency_key: "reply-0001", body: "x", message_ref: found[0]!.message_ref, to: ["sender@example.invalid"],
     });
-    if (automatic) await expect(answer).rejects.toThrow("refused an automatic response target");
-    else await expect(answer).resolves.toMatchObject({ success: true });
+    if (automatic) {
+      await expect(answer).rejects.toThrow("refused an automatic response target");
+      expect(events.at(-1)?.action).toBe("send.reply.refused.automatic");
+      // It says so before it asks for a recipient.
+      await expect(gateway.callTool(principal, "send", {
+        action: "reply", grant_id: "mailbox-1", idempotency_key: "reply-0002", body: "x", message_ref: found[0]!.message_ref,
+      })).rejects.toThrow("refused an automatic response target");
+    } else await expect(answer).resolves.toMatchObject({ success: true });
     expect(reply).toHaveBeenCalledTimes(automatic ? 0 : 1);
   });
 

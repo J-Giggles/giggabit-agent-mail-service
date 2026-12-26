@@ -3,7 +3,21 @@ import { uptime } from "node:os";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { FolderCreateRefusal } from "./provider.js";
+import { FolderCreateRefusal, ReadableRefusal } from "./provider.js";
+
+const sendRefusals = {
+  frozen: "The mail circuit breaker is open for this mailbox grant, because too many messages were sent. Only the operator can close it. Nothing was sent.",
+  automatic: "The gateway refused an automatic response target: this message came from a mailing list or a program. Nothing was sent. To write to a person, send a new message.",
+  alreadyReplied: "The gateway already replied to this inbound message. Nothing was sent.",
+  tooManyRecipients: "The message has more recipients than the recipient limit of this mailbox allows. Nothing was sent.",
+  rateLimited: "The outbound rate limit was reached, so the mail circuit breaker opened. Only the operator can close it. Nothing was sent.",
+};
+
+export class SendRefusal extends ReadableRefusal {
+  constructor(readonly reason: keyof typeof sendRefusals) {
+    super(sendRefusals[reason]);
+  }
+}
 
 const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{7,127}$/;
 const FOLDER_CREATES_PER_MINUTE = 10;
@@ -31,6 +45,8 @@ interface IdempotencyEntry {
   status: "pending" | "complete";
   result?: Record<string, unknown>;
   replyToRef?: string;
+  /** Digest of what was sent. Builds that did not store it left it out. */
+  request?: string;
 }
 
 export interface MailCircuitState {
@@ -147,7 +163,8 @@ interface ReserveInput {
   idempotencyKey: string;
   recipientCount: number;
   replyToRef?: string;
-  automaticResponse?: boolean;
+  /** Digest of the recipients and the text. */
+  request?: string;
   providerLimits?: Partial<MailCircuitLimits>;
 }
 
@@ -162,6 +179,18 @@ export function uncertainSend(grantId: string, action: "new" | "reply"): Record<
     outcome: "uncertain",
     detail: "The mail server may have accepted this message. Check the Sent folder or recipient before sending it again.",
     deduplicated: false,
+  };
+}
+
+/** Answer for a key that was used for something else. It must not look as if this message had been sent. */
+function reusedKey(first: Record<string, unknown>): Record<string, unknown> {
+  return {
+    action: first.action,
+    grant_id: first.grant_id,
+    success: false,
+    outcome: "key_reused",
+    detail: "This idempotency key belongs to a message with other recipients, subject, or text. Nothing was sent now. `first_result` is the answer for that message. Use a new key only if this is really another message.",
+    first_result: first,
   };
 }
 
@@ -213,10 +242,11 @@ export class MailCircuitBreaker {
   }
 
   /** Returns the stored answer for a key that was already used. A send that is still running is uncertain. */
-  previousResult(grantId: string, idempotencyKey: string): Record<string, unknown> | undefined {
+  previousResult(grantId: string, idempotencyKey: string, request?: string): Record<string, unknown> | undefined {
     const existing = this.#idempotency.get(`${grantId}:${idempotencyKey}`);
     if (!existing) return undefined;
-    return existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
+    const result = existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
+    return request && existing.request && existing.request !== request ? reusedKey(result) : result;
   }
 
   reserve(input: ReserveInput): Reservation {
@@ -224,24 +254,21 @@ export class MailCircuitBreaker {
       throw new Error("idempotency key is invalid");
     }
     const entryKey = `${input.grantId}:${input.idempotencyKey}`;
-    const previous = this.previousResult(input.grantId, input.idempotencyKey);
+    const previous = this.previousResult(input.grantId, input.idempotencyKey, input.request);
     if (previous) return { status: "duplicate", result: previous };
     if (this.#frozenGrants.has(input.grantId)) {
-      throw new Error("mail circuit breaker is open for this mailbox grant");
-    }
-    if (input.automaticResponse) {
-      throw new Error("mail circuit breaker refused an automatic response target");
+      throw new SendRefusal("frozen");
     }
     const repliedMessages = this.#repliedMessages.get(input.grantId) ?? new Set<string>();
     if (input.replyToRef && repliedMessages.has(input.replyToRef)) {
-      throw new Error("mail circuit breaker already replied to this inbound message");
+      throw new SendRefusal("alreadyReplied");
     }
     if (!Number.isSafeInteger(input.recipientCount) || input.recipientCount <= 0) {
       throw new Error("at least one recipient is required");
     }
     const limits = this.#effectiveLimits(input.providerLimits);
     if (input.recipientCount > limits.maxRecipients) {
-      throw new Error("mail circuit breaker rejected the recipient limit");
+      throw new SendRefusal("tooManyRecipients");
     }
 
     const now = this.#now().getTime();
@@ -256,7 +283,7 @@ export class MailCircuitBreaker {
     ) {
       this.#frozenGrants.add(input.grantId);
       this.#persist();
-      throw new Error("mail circuit breaker opened after the outbound rate limit was reached");
+      throw new SendRefusal("rateLimited");
     }
 
     events.push({ idempotencyKey: input.idempotencyKey, occurredAt: now });
@@ -264,6 +291,7 @@ export class MailCircuitBreaker {
     this.#idempotency.set(entryKey, {
       status: "pending",
       ...(input.replyToRef ? { replyToRef: input.replyToRef } : {}),
+      ...(input.request ? { request: input.request } : {}),
     });
     if (input.replyToRef) {
       repliedMessages.add(input.replyToRef);
@@ -289,6 +317,7 @@ export class MailCircuitBreaker {
       status: "complete",
       result: structuredClone(result),
       ...(pendingEntry.replyToRef ? { replyToRef: pendingEntry.replyToRef } : {}),
+      ...(pendingEntry.request ? { request: pendingEntry.request } : {}),
     });
     this.#persist();
   }

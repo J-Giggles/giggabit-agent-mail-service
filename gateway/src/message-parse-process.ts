@@ -33,8 +33,10 @@ export interface ParsedMessage {
   receivedAt: string;
   text: string;
   html?: string;
-  /** Something was longer than the gateway returns: text, HTML, an address list, or the attachment list. */
+  /** Something was longer than the gateway returns: text, an address list, or the attachment list. */
   truncated: boolean;
+  /** Only the HTML was cut, which agents never get. */
+  htmlTruncated?: boolean;
   messageId?: string;
   inReplyTo?: string;
   references?: string[];
@@ -101,7 +103,8 @@ async function parse({ source, attachmentIndex, summary }: ParseRequest): Promis
     truncated:
       [parsed.from, parsed.to, parsed.cc].some((list) => list && formatAddress(list).length > MAX_ADDRESSES) ||
       (!summary &&
-        (text.length > MAX_BODY || (html?.length ?? 0) > MAX_BODY || parsed.attachments.length > MAX_ATTACHMENTS)),
+        (text.length > MAX_BODY || parsed.attachments.length > MAX_ATTACHMENTS)),
+    ...(!summary && (html?.length ?? 0) > MAX_BODY ? { htmlTruncated: true } : {}),
     ...(parsed.messageId ? { messageId: limit(parsed.messageId, 2_000) } : {}),
     ...(parsed.inReplyTo ? { inReplyTo: limit(parsed.inReplyTo, 2_000) } : {}),
     ...(references ? { references: references.slice(-MAX_REFERENCES).map((reference) => limit(reference, 2_000)) } : {}),

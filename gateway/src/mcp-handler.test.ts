@@ -8,7 +8,10 @@ import { describe, expect, it, vi } from "vitest";
 import { AttachmentExportRefusal } from "./attachment-export.js";
 import { HostMailGateway } from "./gateway.js";
 import { AgentIdentityAuthority, signAgentRequest } from "./identity.js";
+import { SendRefusal } from "./circuit-breaker.js";
 import { GatewayMcpHandler, messageForAgents } from "./mcp-handler.js";
+import { UnreadableMessageError } from "./message-parser.js";
+import { FolderCreateRefusal } from "./provider.js";
 import { packageVersion } from "./package-version.js";
 import type { MailboxProvider } from "./provider.js";
 import { AttachmentQuarantine, QuarantineRefusal, ScannerBusyError } from "./quarantine.js";
@@ -307,6 +310,13 @@ describe("Gateway Streamable HTTP MCP seam", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("tells agents why a message or a send was refused", () => {
+    expect(messageForAgents(new UnreadableMessageError("too_large"))).toContain("too_large");
+    expect(messageForAgents(new UnreadableMessageError("busy"))).toContain("Try again in a minute");
+    expect(messageForAgents(new SendRefusal("automatic"))).toContain("send a new message");
+    expect(messageForAgents(new FolderCreateRefusal("invalidPath"))).toContain("Use slash");
   });
 
   it("tells agents only whether trying again can help", () => {

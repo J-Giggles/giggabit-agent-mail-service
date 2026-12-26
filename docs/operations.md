@@ -202,7 +202,7 @@ parse leaves no message content on disk.
 
 A read returns at most 1 MiB of text, 500 attachments, and 20,000 characters of
 each address list. It adds `truncated: true` when it left something out. A
-magic-link claim refuses such a message.
+magic-link claim refuses such a message, and one with more than 1 MiB of HTML.
 
 A search returns the other matches and lists the rest under `skipped`, with
 `message_ref`, `folder`, and one of these reasons: `too_large`, `unparseable`,
@@ -213,7 +213,8 @@ magic-link claim fails when its search skips any message.
 
 Audit records name the action and reason, for example
 `messages.search.skipped.too_large` or `messages.read.refused.unparseable`, with
-a hashed message reference.
+a hashed message reference. A search that found the gateway too busy is
+`messages.search.refused.busy`. The agent reads the reason of a refusal, too.
 
 ## Recipients
 
@@ -223,10 +224,12 @@ name its recipient in `to`. Without it, nothing is sent and the result has
 
 Reading a message returns `sender` with the parsed `address`. A `warning` there
 means that the message is unusual and the address may not be the real sender.
+This includes a display name that shows another address.
 Confirm it before replying. `from` is only the displayed text, which can mislead.
 
 A reply to a mailing list, bulk mail, a bounce, or an automatic message is
-refused. The gateway recognises them by the `Auto-Submitted`, `Precedence`,
+refused, also when `to` names a person. The agent reads why, and can send a new
+message to a person instead. The audit log records `send.reply.refused.automatic`. The gateway recognises them by the `Auto-Submitted`, `Precedence`,
 `List-Id`, `X-Autoreply`, and `X-Autorespond` headers, an empty `Return-Path`, or a
 sender named `mailer-daemon` or `postmaster`. Mail without these signs is not
 recognised.
@@ -245,6 +248,10 @@ A send still fails as an error, and can be retried with the same key, when the
 server clearly refused it or when connecting and signing in failed. The gateway
 tests both before each send. If a sent message cannot be recorded, the result
 says so in `detail`.
+
+A key that comes back with other recipients, another subject, or another text sends
+nothing. The result has `outcome: "key_reused"` and the answer for the first message in
+`first_result`. The gateway stores only a digest of each message for this.
 
 ## Retention
 

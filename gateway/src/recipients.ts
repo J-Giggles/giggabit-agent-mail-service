@@ -53,14 +53,24 @@ export interface SenderInfo {
 /**
  * Describes the sender for a caller that has to name the recipient of a reply. Mail programs disagree about unusual From
  * lines, so the address comes without a warning only when the line is an ordinary one and the mail parser agrees.
+ * `shown` is the decoded text that a mail program displays.
  */
-export function describeSender(fromLine: string | undefined, parsedSender: string | undefined): SenderInfo {
+export function describeSender(fromLine: string | undefined, parsedSender: string | undefined, shown = ""): SenderInfo {
   const agreed = agreedSender(fromLine, parsedSender);
-  if (agreed) return { address: agreed };
+  if (agreed && !misleads(shown, parsedSender!)) return { address: agreed };
+  if (agreed) {
+    return { address: agreed, warning: "The sender's name looks like another address or hides its real order. Confirm the address before you reply." };
+  }
   const address = parsedSender === undefined ? undefined : recipientAddress(parsedSender);
   return address
     ? { address, warning: "The From line is unusual. This address may not be the real sender. Confirm it before you reply." }
     : { warning: "This message does not have one clear sender. Confirm the address before you reply." };
+}
+
+/** The name shows an address that is not the sender's, or characters that change the order in which text is shown. */
+function misleads(shown: string, sender: string): boolean {
+  const rest = shown.toLowerCase().replaceAll(sender.toLowerCase(), " ").normalize("NFKC");
+  return /[\p{L}\p{N}._%+-]@[\p{L}\p{N}-]/u.test(rest) || /[\u202a-\u202e\u2066-\u2069]/.test(rest);
 }
 
 function agreedSender(fromLine: string | undefined, parsedSender: string | undefined): string | undefined {

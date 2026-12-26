@@ -49,6 +49,22 @@ describe("mailbox grant revocation", () => {
     expect(revoke).not.toHaveBeenCalled();
   });
 
+  it("deletes the login when Google no longer knows its token, but not for any other refusal", async () => {
+    const revoke = vi.fn(() => true);
+    const vault = {
+      list: () => [{ grantId: "google-1", label: "Google", provider: "google-oauth", createdAt: "", updatedAt: "" }],
+      get: () => ({ auth: { type: "oauth2", refreshToken: "synthetic-refresh-token" } }),
+      revoke,
+    };
+    const answer = (status: number, body: string) => revokeMailboxGrant(vault, "google-1", async () => new Response(body, { status }));
+    for (const [status, body] of [[400, '{"error":"invalid_request"}'], [400, "null"], [400, "<html>"], [503, '{"error":"invalid_token"}']] as const) {
+      await expect(answer(status, body)).rejects.toThrow("provider revocation failed");
+    }
+    expect(revoke).not.toHaveBeenCalled();
+    await expect(answer(400, '{"error":"invalid_token"}')).resolves.toBe("revoked");
+    expect(revoke).toHaveBeenCalledWith("google-1");
+  });
+
   it("keeps the login when reading it fails for another reason than damage", async () => {
     const revoke = vi.fn(() => true);
     const vault = {

@@ -65,8 +65,11 @@ describe("Reply recipients", () => {
 describe("Sender of a real message", () => {
   it.each<[string, string | Buffer, string | undefined]>([
     ["a plain address", "a@example.invalid", "a@example.invalid"],
-    ["an encoded name with a second address", "=?utf-8?Q?b=40example.invalid=2C_x?= <a@example.invalid>", "a@example.invalid"],
-    ["a quoted name with a comma and an address", '"b@example.invalid, x" <a@example.invalid>', "a@example.invalid"],
+    ["an encoded name with a second address", "=?utf-8?Q?b=40example.invalid=2C_x?= <a@example.invalid>", undefined],
+    ["a quoted name with a comma and an address", '"b@example.invalid, x" <a@example.invalid>', undefined],
+    ["a name that is the address itself", '"a@example.invalid" <a@example.invalid>', "a@example.invalid"],
+    ["a name with an at sign that is no address", '"Shop @ Example" <a@example.invalid>', "a@example.invalid"],
+    ["a name that turns the text around", "\u202eelpmaxe <a@example.invalid>", undefined],
     ["a comment with an address", "a@example.invalid (b@example.invalid)", undefined],
     ["a non-ASCII name and domain", "J\u00fcrgen <a@ex\u00e4mple.invalid>", "a@xn--exmple-cua.invalid"],
     ["two addresses", "a@example.invalid, b@example.invalid", undefined],
@@ -97,7 +100,7 @@ describe("Sender of a real message", () => {
     ["an escaped dot", "a@evil%2einvalid", undefined],
     ["a number as the domain", "a@0x7f000001", undefined],
     ["an address as the domain", "a@127.0.0.1", undefined],
-    ["a quote that ends the name early", '"evil@two.invalid\\" (via Real" <real@one.invalid>', "real@one.invalid"],
+    ["a quote that ends the name early", '"evil@two.invalid\\" (via Real" <real@one.invalid>', undefined],
     ["a name that ends in a backslash before a second sender", '"x\\\\" <real@one.invalid>, "\\"" <evil@two.invalid>', undefined],
     ["quotes as names around three senders", '"\\"" <a@one.invalid>, b@one.invalid, "\\"" <evil@two.invalid>', undefined],
     ["an encoded name that looks like an address", "=?utf-8?Q?=22evil=40two.invalid?=", undefined],
@@ -112,7 +115,7 @@ describe("Sender of a real message", () => {
     const parser = new MessageParser();
     try {
       const parsed = await parser.parse(Buffer.concat([Buffer.from("From: "), Buffer.from(from as string), Buffer.from("\r\nSubject: x\r\n\r\nx")]));
-      const sender = describeSender(parsed.fromLine, parsed.sender);
+      const sender = describeSender(parsed.fromLine, parsed.sender, parsed.from);
       if (expected) expect(sender).toEqual({ address: expected });
       else expect(sender.warning).toContain("Confirm");
     } finally {
