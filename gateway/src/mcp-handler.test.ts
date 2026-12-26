@@ -1,9 +1,9 @@
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { AttachmentExportRefusal } from "./attachment-export.js";
 import { HostMailGateway } from "./gateway.js";
@@ -258,11 +258,65 @@ describe("Gateway Streamable HTTP MCP seam", () => {
     }
   });
 
+  it("does nothing for a run that ends right after its request was accepted", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mcp-ended-run-"));
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const now = new Date("2026-07-11T10:00:00.000Z");
+    const authority = new AgentIdentityAuthority({ signingKey: Buffer.alloc(32, 7), now: () => now });
+    const downloadAttachment = vi.fn(async () => ({ filename: "a.txt", contentType: "text/plain", content: Buffer.from("made up") }));
+    const quarantine = new AttachmentQuarantine({ root, now: () => now, scanner: { scan: async () => ({ clean: true }) } });
+    const gateway = new HostMailGateway({
+      providers: [{
+        grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" }, listFolders: async () => [], search: async () => [],
+        read: async () => { throw new Error("not used"); }, downloadAttachment,
+      }],
+      audit: () => undefined, now: () => now, quarantine,
+    });
+    const handler = new GatewayMcpHandler({ authority, gateway, tailnet: { identify: async () => ({ nodeId: "node-1" }) } });
+    const token = authority.issue({ runId: "run-1", nodeId: "node-1", publicKey, lifetimeMs: 3_600_000 });
+    const download = async (nonce: string) => {
+      const body = Buffer.from(JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "attachments", arguments: { action: "download", grant_id: "mailbox-1", message_ref: "message-1", attachment_ref: "attachment-1" } },
+      }));
+      const proof = { method: "POST", path: "/mcp", body, timestamp: now.toISOString(), nonce };
+      const response = await handler.handle(new Request("https://mail-host.tailnet.invalid/mcp", {
+        method: "POST", body,
+        headers: {
+          authorization: `Agent ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream",
+          "x-agent-timestamp": proof.timestamp, "x-agent-nonce": nonce, "x-agent-proof": signAgentRequest(privateKey, proof),
+        },
+      }), "100.64.0.10");
+      return response.text();
+    };
+    try {
+      expect(await download("nonce-ended-run-000001")).toContain("sandbox_required");
+      const authorize = authority.authorize.bind(authority);
+      vi.spyOn(authority, "authorize").mockImplementationOnce((input) => {
+        const principal = authorize(input);
+        // As /run/end does, before the accepted request gets any further.
+        queueMicrotask(() => {
+          authority.revoke("run-1");
+          void quarantine.cleanupRun("run-1");
+        });
+        return principal;
+      });
+      expect(await download("nonce-ended-run-000002")).toContain("Mail gateway operation failed.");
+      expect(downloadAttachment).toHaveBeenCalledTimes(1);
+      await vi.waitFor(async () => expect(await readdir(root)).toEqual([]));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("tells agents only which refusals are temporary", () => {
     expect(messageForAgents(new ScannerBusyError())).toContain("Try again in a minute");
     expect(messageForAgents(new AttachmentExportRefusal("busy"))).toContain("Try again in a minute");
     expect(messageForAgents(new QuarantineRefusal("quarantine_full"))).toContain("no more room");
-    for (const error of [new AttachmentExportRefusal("infected"), new AttachmentExportRefusal("unavailable"), new Error("private detail")]) {
+    for (const reason of ["invalid_content", "too_large", "type_mismatch", "type_not_allowed"] as const) {
+      expect(messageForAgents(new AttachmentExportRefusal(reason))).toContain("cannot be exported");
+    }
+    for (const error of [new AttachmentExportRefusal("infected"), new AttachmentExportRefusal("unavailable"), new AttachmentExportRefusal("scan_failed"), new Error("private detail")]) {
       expect(messageForAgents(error)).toBe("Mail gateway operation failed.");
     }
   });

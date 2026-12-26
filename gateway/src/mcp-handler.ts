@@ -1,4 +1,4 @@
-import { AttachmentExportRefusal } from "./attachment-export.js";
+import { AttachmentExportRefusal, type AttachmentExportRefusalReason } from "./attachment-export.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
@@ -43,11 +43,17 @@ const commonInputSchema = {
   public_key: z.string().optional(),
 };
 
+/** These follow from the file alone, whose name, type, and size the agent knows already. */
+const NEVER_EXPORTED: ReadonlySet<AttachmentExportRefusalReason> = new Set(["invalid_content", "too_large", "type_mismatch", "type_not_allowed"]);
+
 /** Most failures say the same, because their reason belongs to the operator. A few say what the agent can do. */
 export function messageForAgents(error: unknown): string {
   if (error instanceof FolderCreateRefusal) return error.message;
   if (error instanceof QuarantineRefusal) return error.reason === "busy" ? BUSY_FOR_AGENTS : FULL_FOR_AGENTS;
-  if (error instanceof AttachmentExportRefusal && error.reason === "busy") return BUSY_FOR_AGENTS;
+  if (error instanceof AttachmentExportRefusal) {
+    if (error.reason === "busy") return BUSY_FOR_AGENTS;
+    if (NEVER_EXPORTED.has(error.reason)) return "This file cannot be exported, and trying again does not help. A person can open it in a mail client.";
+  }
   return "Mail gateway operation failed.";
 }
 
@@ -58,7 +64,7 @@ function unauthorized(): Response {
   );
 }
 
-function registerGatewayTools(server: McpServer, gateway: HostMailGateway, principal: AgentPrincipal): void {
+function registerGatewayTools(server: McpServer, gateway: HostMailGateway, principal: AgentPrincipal, hasEnded: () => boolean): void {
   const register = (
     name: "attachments" | "folders" | "magic_link" | "messages" | "send",
     description: string,
@@ -80,6 +86,8 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
       },
       async (input: Record<string, unknown>) => {
         try {
+          // The run may have ended after the request was accepted. Nothing waits between this check and the call.
+          if (hasEnded()) throw new Error("the run has ended");
           const { content_base64: blob, ...result } = await gateway.callTool(principal, name, input);
           const text = { type: "text" as const, text: JSON.stringify(result) };
           if (typeof blob !== "string") return { content: [text], structuredContent: result };
@@ -116,7 +124,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
   }
   register(
     "attachments",
-    `Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox.${
+    `Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox. Discard it when you no longer need it, because a run has limited room.${
       gateway.attachmentExportEnabled
         ? " After download, export returns a rescanned PNG, JPEG, or CSV for grants the operator allows."
         : ""
@@ -167,7 +175,7 @@ export class GatewayMcpHandler {
     }
 
     const server = new McpServer({ name: "giggabit-agent-mail-service", version: packageVersion });
-    registerGatewayTools(server, this.#gateway, principal);
+    registerGatewayTools(server, this.#gateway, principal, () => this.#authority.isRevoked(principal.runId));
     const transport = new WebStandardStreamableHTTPServerTransport({
       enableJsonResponse: true,
     });

@@ -227,4 +227,8 @@ export class AgentIdentityAuthority {
     assertIdentifier("runId", runId);
     this.#revokedRunIds.add(runId);
   }
+
+  isRevoked(runId: string): boolean {
+    return this.#revokedRunIds.has(runId);
+  }
 }

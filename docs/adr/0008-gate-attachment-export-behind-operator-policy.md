@@ -16,8 +16,9 @@ buffer. ClamAV receives the bytes over standard input, so no file can be swapped
 between the scan and the export. Exceeding a ClamAV limit counts as an alert,
 because `clamscan` otherwise reports oversized content as clean.
 
-The format checks are small, strict readers in the gateway, not new parsing
-dependencies. They refuse anything ambiguous, which rejects some legitimate
+The format checks are small, strict readers, not new parsing dependencies. They run in
+a process of their own with a time limit, because a sender chooses the bytes and the
+gateway has only one thread. They refuse anything ambiguous, which rejects some legitimate
 files, and exported files remain untrusted. Exporting any file that ClamAV passes
 was rejected, because signature scanning alone does not stop disguised archives
 or new scripts.

@@ -9,7 +9,8 @@ import {
 
 import { MailCircuitBreaker, uncertainSend } from "./circuit-breaker.js";
 import type { AttachmentInspector } from "./attachment-inspector.js";
-import { AttachmentExportRefusal, checkExportableAttachment, type ExportableAttachment } from "./attachment-export.js";
+import { ProcessAttachmentChecker, type AttachmentChecker } from "./attachment-checker.js";
+import { AttachmentExportRefusal, type ExportableAttachment } from "./attachment-export.js";
 import type { AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
 import { SendOutcomeUnknownError } from "./provider.js";
@@ -71,6 +72,8 @@ export interface HostMailGatewayOptions {
   attachmentInspector?: AttachmentInspector;
   attachmentExportPolicy?: AttachmentExportPolicy;
   exportScanner?: AttachmentContentScanner;
+  /** Without it, each file is checked in a process of its own. */
+  exportChecker?: AttachmentChecker;
   magicLinkPolicy?: MagicLinkPolicy;
   now?: () => Date;
 }
@@ -222,6 +225,7 @@ export class HostMailGateway {
   readonly #exportMaxBytes: number;
   readonly #exportingRuns = new Set<string>();
   readonly #exportScanner: AttachmentContentScanner | undefined;
+  readonly #exportChecker: AttachmentChecker;
   readonly #magicLinkClaims = new Map<string, MagicLinkClaim>();
   readonly #magicLinkPolicy = new Map<string, { expectedSenders: Set<string>; expectedHostnames: Set<string> }>();
   readonly #now: () => Date;
@@ -261,6 +265,7 @@ export class HostMailGateway {
     this.#exportGrants = new Set(options.attachmentExportPolicy?.grantIds);
     this.#exportMaxBytes = options.attachmentExportPolicy?.maxBytes ?? DEFAULT_ATTACHMENT_EXPORT_BYTES;
     this.#exportScanner = options.exportScanner;
+    this.#exportChecker = options.exportChecker ?? new ProcessAttachmentChecker();
     if (
       !Number.isSafeInteger(this.#exportMaxBytes) ||
       this.#exportMaxBytes < 1 ||
@@ -612,6 +617,12 @@ export class HostMailGateway {
         const attachmentRef = typeof input.attachment_ref === "string" ? input.attachment_ref.trim() : "";
         return this.#exportAttachment(principal, grantId, attachmentRef);
       }
+      if (input.action === "discard") {
+        const attachmentRef = requiredString(input, "attachment_ref");
+        const discarded = await this.#quarantine?.discard(principal.runId, grantId, attachmentRef) ?? false;
+        if (discarded) await this.#record(principal, grantId, "attachments.discard", attachmentRef);
+        return { action: "discard", grant_id: grantId, discarded };
+      }
       throw new Error("unsupported attachments action");
     }
 
@@ -857,7 +868,7 @@ export class HostMailGateway {
     const content = await quarantine?.read(attachment, this.#exportMaxBytes);
     if (!content) throw new AttachmentExportRefusal("too_large");
     try {
-      const checked = checkExportableAttachment({
+      const checked = await this.#exportChecker.check({
         filename: attachment.filename,
         contentType: attachment.content_type,
         content,
@@ -870,7 +881,7 @@ export class HostMailGateway {
       }
       if (clean === undefined) throw new AttachmentExportRefusal("scan_failed");
       if (!clean) throw new AttachmentExportRefusal("infected");
-      // The run may have ended, the attachment expired, or the mailbox been closed to agents while the scanner was working.
+      // The run may have ended, the attachment expired, or the mailbox been closed to agents during the check or the scan.
       if (resolve() !== attachment) throw new AttachmentExportRefusal("unavailable");
       return { content, checked };
     } catch (error) {

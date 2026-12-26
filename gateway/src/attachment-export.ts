@@ -2,6 +2,7 @@ import { crc32 } from "node:zlib";
 
 export type AttachmentExportRefusalReason =
   | "busy"
+  | "check_failed"
   | "infected"
   | "invalid_content"
   | "not_enabled"
@@ -62,7 +63,7 @@ export interface ExportableAttachment {
   spreadsheetFormulaRisk?: boolean;
 }
 
-interface AttachmentToCheck {
+export interface AttachmentToCheck {
   filename: string;
   contentType: string;
   content: Buffer;
