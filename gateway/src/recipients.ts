@@ -73,10 +73,10 @@ function misleads(shown: string, sender: string): boolean {
   if (/[\u202a-\u202e\u2066-\u2069]/.test(shown)) return true;
   const plain = (text: string) => text.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFKC").toLowerCase();
   const own = plain(sender).replace(/^['.]|['.]$/g, "");
-  return plain(shown).split(/[\s<>"(),;:[\]|]+/).some((part) => {
+  return plain(shown).split(/[\s<>"(),;:[\]]+/).some((part) => {
     // Some programs write the address in single quotes.
     const word = part.replace(/^['.]|['.]$/g, "");
-    const at = word.indexOf("@");
+    const at = word.search(/[^@]@/) + 1;
     return at > 0 && word !== own && /[.\u3002][\p{L}\p{N}]/u.test(word.slice(at));
   });
 }

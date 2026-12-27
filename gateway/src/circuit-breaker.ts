@@ -249,7 +249,7 @@ export class MailCircuitBreaker {
     if (request && existing.request && existing.request !== request) return reusedKey(result);
     if (!replyToRef || !existing.replyToRef || replyToRef === existing.replyToRef) return { ...result, deduplicated: true };
     // The original may only have moved, which gives it another reference. The gateway cannot tell.
-    const detail = "This key was used for the reply to `reply_to_ref`. If that is not the message you mean, nothing was sent for yours: use a new key.";
+    const detail = "This key was used for the reply to `reply_to_ref`. A moved message gets another reference, so that may be the same message. Nothing was sent now. Compare both messages and check the Sent folder first. Use a new key only if yours is really another message.";
     return { ...result, deduplicated: true, reply_to_ref: existing.replyToRef, detail: [result.detail, detail].filter(Boolean).join(" ") };
   }
 

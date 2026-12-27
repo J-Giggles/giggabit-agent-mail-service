@@ -71,6 +71,8 @@ describe("Sender of a real message", () => {
     ["a name that is almost the address", '"a@example.invalid.two" <a@example.invalid>', undefined],
     ["a name whose address goes on where the real one ends", '"boss@example.invalid" <boss@example.inv>', undefined],
     ["an invisible character in the address of a name", '"b\u200b@example.invalid" <a@example.invalid>', undefined],
+    ["a name with one more at sign", '"@boss@example.invalid" <a@example.invalid>', undefined],
+    ["a vertical bar in the mailbox name", "a|b@example.invalid", "a|b@example.invalid"],
     ["a full-width at sign in a name", '"b\uff20example.invalid" <a@example.invalid>', undefined],
     ["a name with a company after the at sign", '"Login@Example" <a@example.invalid>', "a@example.invalid"],
     ["a name with an at sign that is no address", '"Shop @ Example" <a@example.invalid>', "a@example.invalid"],

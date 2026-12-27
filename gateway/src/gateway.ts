@@ -684,10 +684,11 @@ export class HostMailGateway {
       const replyToRef = input.action === "reply" ? requiredString(input, "message_ref") : undefined;
       const refused = (reason: string) => this.#record(principal, grantId, `send.${input.action}.refused.${reason}`, replyToRef ?? idempotencyKey);
       const previous = this.#circuitBreaker.previousResult(grantId, idempotencyKey, request, replyToRef);
-      if (previous) {
-        if (previous.outcome === "key_reused") await refused("key_reused");
-        return previous;
-      }
+      const answerRepeated = async (answer: Record<string, unknown>) => {
+        if (answer.outcome === "key_reused") await refused("key_reused");
+        return answer;
+      };
+      if (previous) return answerRepeated(previous);
       let original:
         | Awaited<ReturnType<MailboxProvider["read"]>>
         | undefined;
@@ -730,7 +731,7 @@ export class HostMailGateway {
         if (error instanceof SendRefusal) await refused(error.reason);
         throw error;
       }
-      if (reservation.status === "duplicate") return reservation.result;
+      if (reservation.status === "duplicate") return answerRepeated(reservation.result);
       try {
         const result =
           input.action === "reply"

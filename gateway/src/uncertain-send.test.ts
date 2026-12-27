@@ -272,7 +272,7 @@ describe("Sends with an uncertain outcome", () => {
       outcome: "uncertain",
       deduplicated: true,
       reply_to_ref: "message-1",
-      detail: expect.stringMatching(/may have accepted.*use a new key/),
+      detail: expect.stringMatching(/may have accepted.*may be the same message.*Sent folder first/),
     });
     expect(replies).toBe(1);
     expect(events.map((event) => event.action)).toEqual(["send.reply.uncertain", "send.reply.refused.already_replied"]);
