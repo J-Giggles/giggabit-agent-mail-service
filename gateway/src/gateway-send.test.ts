@@ -152,4 +152,38 @@ describe("Gateway outbound safety seam", () => {
     stored.push(stored.at(-1)!.replace(/,"request":"[^"]+"/, ""));
     await expect(start().callTool(principal, "send", { ...input, body: "Other" })).resolves.toMatchObject({ success: true, deduplicated: true });
   });
+
+  it("records a reused key when two different replies with it overlap", async () => {
+    const reads: (() => void)[] = [];
+    const reply = vi.fn(async () => ({ messageId: "sent-1" }));
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" },
+      listFolders: async () => [],
+      search: async () => [],
+      read: async ({ folder, messageRef }) => {
+        await new Promise<void>((resolve) => { reads.push(resolve); });
+        return {
+          messageRef, folder, subject: "Synthetic", from: "a@example.invalid", to: [],
+          receivedAt: "2026-07-11T10:00:00.000Z", text: "", attachments: [],
+        };
+      },
+      reply,
+    };
+    const actions: string[] = [];
+    const gateway = new HostMailGateway({ providers: [provider], audit: (event) => { actions.push(event.action); } });
+    const send = (body: string) => gateway.callTool(
+      { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" },
+      "send",
+      { action: "reply", grant_id: "mailbox-1", idempotency_key: "overlap-0001", message_ref: "message-1", to: ["a@example.invalid"], body },
+    );
+    const first = send("One");
+    const second = send("Two");
+    await vi.waitFor(() => expect(reads).toHaveLength(2));
+    reads[0]!();
+    await expect(first).resolves.toMatchObject({ success: true });
+    reads[1]!();
+    await expect(second).resolves.toMatchObject({ success: false, outcome: "key_reused", first_result: { message_id: "sent-1" } });
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(actions).toEqual(["send.reply", "send.reply.refused.key_reused"]);
+  });
 });

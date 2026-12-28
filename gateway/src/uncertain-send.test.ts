@@ -272,9 +272,22 @@ describe("Sends with an uncertain outcome", () => {
       outcome: "uncertain",
       deduplicated: true,
       reply_to_ref: "message-1",
-      detail: expect.stringMatching(/may have accepted.*may be the same message.*Sent folder first/),
+      detail: expect.stringMatching(/may have accepted.*can no longer be read, it is probably the same message/),
     });
+    // A reworded reply to the moved message must not pass for another message either.
+    expect(await send({ ...reply, message_ref: "moved", body: "Reworded", idempotency_key: "reply-0001" })).toMatchObject({
+      success: false,
+      outcome: "key_reused",
+      reply_to_ref: "message-1",
+      first_result: { outcome: "uncertain" },
+      detail: expect.stringContaining("can no longer be read, it is probably the same message"),
+    });
+    const sameMessage = await send({ ...reply, body: "Reworded", idempotency_key: "reply-0001" });
+    expect(sameMessage).toMatchObject({ outcome: "key_reused" });
+    expect(sameMessage).not.toHaveProperty("reply_to_ref");
     expect(replies).toBe(1);
-    expect(events.map((event) => event.action)).toEqual(["send.reply.uncertain", "send.reply.refused.already_replied"]);
+    expect(events.map((event) => event.action)).toEqual([
+      "send.reply.uncertain", "send.reply.refused.already_replied", "send.reply.refused.key_reused", "send.reply.refused.key_reused",
+    ]);
   });
 });

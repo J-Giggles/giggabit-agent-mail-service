@@ -73,12 +73,14 @@ function misleads(shown: string, sender: string): boolean {
   if (/[\u202a-\u202e\u2066-\u2069]/.test(shown)) return true;
   const plain = (text: string) => text.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFKC").toLowerCase();
   const own = plain(sender).replace(/^['.]|['.]$/g, "");
-  return plain(shown).split(/[\s<>"(),;:[\]]+/).some((part) => {
-    // Some programs write the address in single quotes.
-    const word = part.replace(/^['.]|['.]$/g, "");
+  const isOther = (text: string) => {
+    // Some programs write the address in single quotes, or an at sign before it.
+    const word = text.replace(/^['.]|['.]$/g, "");
     const at = word.search(/[^@]@/) + 1;
-    return at > 0 && word !== own && /[.\u3002][\p{L}\p{N}]/u.test(word.slice(at));
-  });
+    return at > 0 && word !== own && word !== `@${own}` && /[.\u3002][\p{L}\p{N}]/u.test(word.slice(at));
+  };
+  // A vertical bar may separate two parts of a name, but it may also belong to an address.
+  return plain(shown).split(/[\s<>"(),;:[\]]+/).some((part) => isOther(part) && part.split("|").some(isOther));
 }
 
 function agreedSender(fromLine: string | undefined, parsedSender: string | undefined): string | undefined {

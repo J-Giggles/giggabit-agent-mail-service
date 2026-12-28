@@ -252,8 +252,10 @@ says so in `detail`.
 A key that comes back with other recipients, another subject, or another text sends
 nothing. The result has `outcome: "key_reused"` and the answer for the first message in
 `first_result`. The gateway stores only a digest of each message for this. When a
-reply with the same key names another message, the answer says in `reply_to_ref` which
-message was answered, because a moved message gets a new reference.
+reply with the same key names another message, either answer says in `reply_to_ref` which
+message was answered, because a moved message gets a new reference. If that reference can
+no longer be read, it is probably the same message. The gateway stores no copy in the Sent
+folder itself, so a missing copy there does not prove that nothing was sent.
 
 The audit log records a refused send, for example `send.new.refused.rate_limited`,
 `send.new.refused.frozen`, or `send.reply.refused.already_replied`.

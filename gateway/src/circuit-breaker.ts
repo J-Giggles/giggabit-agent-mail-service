@@ -182,15 +182,19 @@ export function uncertainSend(grantId: string, action: "new" | "reply"): Record<
   };
 }
 
+/** The original may only have moved, which gives it another reference. The gateway cannot tell. */
+const MAY_HAVE_MOVED = "This key was used for the reply to `reply_to_ref`. A moved message gets another reference, so that may be the message you are answering now. Nothing was sent now. If `reply_to_ref` can no longer be read, it is probably the same message. A Sent folder without the reply proves nothing, because not every provider stores one. If you cannot tell, ask the recipient or the operator. Use a new key only if you are really answering another message.";
+
 /** Answer for a key that was used for something else. It must not look as if this message had been sent. */
-function reusedKey(first: Record<string, unknown>): Record<string, unknown> {
+function reusedKey(first: Record<string, unknown>, answeredRef?: string): Record<string, unknown> {
   return {
     action: first.action,
     grant_id: first.grant_id,
     success: false,
     outcome: "key_reused",
-    detail: "This idempotency key belongs to a message with other recipients, subject, or text. Nothing was sent now. `first_result` is the answer for that message. Use a new key only if this is really another message.",
+    detail: `This idempotency key belongs to a message with other recipients, subject, or text. \`first_result\` is the answer for that message. ${answeredRef ? MAY_HAVE_MOVED : "Nothing was sent now. Use a new key only if this is really another message."}`,
     first_result: first,
+    ...(answeredRef ? { reply_to_ref: answeredRef } : {}),
   };
 }
 
@@ -246,11 +250,10 @@ export class MailCircuitBreaker {
     const existing = this.#idempotency.get(`${grantId}:${idempotencyKey}`);
     if (!existing) return undefined;
     const result = existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
-    if (request && existing.request && existing.request !== request) return reusedKey(result);
-    if (!replyToRef || !existing.replyToRef || replyToRef === existing.replyToRef) return { ...result, deduplicated: true };
-    // The original may only have moved, which gives it another reference. The gateway cannot tell.
-    const detail = "This key was used for the reply to `reply_to_ref`. A moved message gets another reference, so that may be the same message. Nothing was sent now. Compare both messages and check the Sent folder first. Use a new key only if yours is really another message.";
-    return { ...result, deduplicated: true, reply_to_ref: existing.replyToRef, detail: [result.detail, detail].filter(Boolean).join(" ") };
+    const answeredRef = replyToRef && existing.replyToRef !== replyToRef ? existing.replyToRef : undefined;
+    if (request && existing.request && existing.request !== request) return reusedKey(result, answeredRef);
+    if (!answeredRef) return { ...result, deduplicated: true };
+    return { ...result, deduplicated: true, reply_to_ref: answeredRef, detail: [result.detail, MAY_HAVE_MOVED].filter(Boolean).join(" ") };
   }
 
   reserve(input: ReserveInput): Reservation {
