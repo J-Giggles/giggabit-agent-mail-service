@@ -76,6 +76,8 @@ describe("Sender of a real message", () => {
     ["a name joined to the own address by a vertical bar", '"Jane|a@example.invalid" <a@example.invalid>', "a@example.invalid"],
     ["the own address joined to a word by a vertical bar", '"a@example.invalid|Sales" <a@example.invalid>', "a@example.invalid"],
     ["another address joined to the own one by a vertical bar", '"a@example.invalid|boss@example.invalid" <a@example.invalid>', undefined],
+    ["a vertical bar that passes for a letter in another address", '"boss@examp|e.invalid" <a@example.invalid>', undefined],
+    ["a vertical bar beside the at sign of another address", '"boss@|example.invalid" <a@example.invalid>', undefined],
     ["a vertical bar in the mailbox name", "a|b@example.invalid", "a|b@example.invalid"],
     ["a full-width at sign in a name", '"b\uff20example.invalid" <a@example.invalid>', undefined],
     ["a name with a company after the at sign", '"Login@Example" <a@example.invalid>', "a@example.invalid"],

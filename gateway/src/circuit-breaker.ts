@@ -183,7 +183,7 @@ export function uncertainSend(grantId: string, action: "new" | "reply"): Record<
 }
 
 /** The original may only have moved, which gives it another reference. The gateway cannot tell. */
-const MAY_HAVE_MOVED = "This key was used for the reply to `reply_to_ref`. A moved message gets another reference, so that may be the message you are answering now. Nothing was sent now. If `reply_to_ref` can no longer be read, it is probably the same message. A Sent folder without the reply proves nothing, because not every provider stores one. If you cannot tell, ask the recipient or the operator. Use a new key only if you are really answering another message.";
+const MAY_HAVE_MOVED = "This key was used for the reply to `reply_to_ref`. A moved message gets another reference, so that may be the message you are answering now. Nothing was sent now. If a read of `reply_to_ref` in the folder it came from says that the message was not found, it is probably the same message. A Sent folder without the reply proves nothing, because not every provider stores one. If you cannot tell, ask the recipient or the operator. Use a new key only if you are really answering another message.";
 
 /** Answer for a key that was used for something else. It must not look as if this message had been sent. */
 function reusedKey(first: Record<string, unknown>, answeredRef?: string): Record<string, unknown> {
