@@ -29,7 +29,7 @@ export class ScannerBusyError extends QuarantineRefusal {
 
 /** What an agent may read about a refusal that is only temporary. It shows that the service is busy or full, and no more. */
 export const BUSY_FOR_AGENTS = "Too many attachments are being scanned. Try again in a minute.";
-export const FULL_FOR_AGENTS = "There is no more room for attachments now. A run frees its space when it ends.";
+export const FULL_FOR_AGENTS = "There is no more room for attachments now. Discard attachments that you no longer need, or end the run.";
 
 /** What quarantine knows about one run. A run that has ended keeps this object, but nobody can add to it. */
 export interface QuarantineRun {
@@ -264,6 +264,20 @@ export class AttachmentQuarantine {
     } finally {
       await file.close();
     }
+  }
+
+  /** Gives up one attachment of a run. Returns whether there was one. If a step fails, the agent can try again. */
+  async discard(runId: string, grantId: string, attachmentRef: string, beforeRemoving?: () => Promise<void>): Promise<boolean> {
+    assertAttachmentRef(attachmentRef);
+    const run = this.#runs.get(runId);
+    const key = handleKey(attachmentRef, grantId);
+    const attachment = run?.handles.get(key);
+    if (!run || !attachment) return false;
+    await beforeRemoving?.();
+    await this.#remove(run, attachment.path);
+    // A new download may have taken its place meanwhile.
+    if (run.handles.get(key) === attachment) run.handles.delete(key);
+    return true;
   }
 
   /** Drops everything that was downloaded from one mailbox, in every run. */

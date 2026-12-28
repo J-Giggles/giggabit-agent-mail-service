@@ -148,7 +148,7 @@ function setup(options: { parseTimeoutMs?: number; searchTimeoutMs?: number; max
 
 type SearchResult = { messages: Array<{ subject: string; message_ref: string }>; skipped?: Array<{ message_ref: string; reason: string }> };
 
-const claimMagicLink = async (gateway: HostMailGateway) =>
+const claimMagicLink = async (gateway: HostMailGateway, hasEnded?: () => boolean) =>
   gateway.callTool(principal, "magic_link", {
       action: "claim",
       grant_id: "mailbox-1",
@@ -160,7 +160,7 @@ const claimMagicLink = async (gateway: HostMailGateway) =>
       public_key: (await import("node:crypto"))
         .generateKeyPairSync("rsa", { modulusLength: 2048 })
         .publicKey.export({ format: "pem", type: "spki" }),
-    });
+    }, hasEnded);
 
 beforeEach(() => {
   mailbox.messages.clear();
@@ -447,6 +447,14 @@ describe("Messages that cannot be read", () => {
     await expect(claimed(link)).resolves.toMatchObject({ action: "claim" });
     await expect(claimed(link.replace("2026 10:00:00", "2044 10:00:00"), "2026-07-11T09:00:00.000Z")).rejects.toThrow("correlation failed");
     await expect(claimed(link.replace("From: ", "From: evil@attacker.invalid, Site <").replace("invalid\r\nTo", "invalid>\r\nTo"))).rejects.toThrow("correlation failed");
+  });
+
+  it("claims nothing for a run that ends while the message is read", async () => {
+    mailbox.messages.set(1, { source: plain("Sign in", "https://example.invalid/login") });
+    const { gateway } = setup();
+    // The first download belongs to the search, the second to the read.
+    await expect(claimMagicLink(gateway, () => mailbox.downloaded.length >= 2)).rejects.toThrow("the run has ended");
+    await expect(claimMagicLink(gateway)).resolves.toMatchObject({ action: "claim" });
   });
 
   it("fails the magic-link flow closed when an address list was cut", async () => {

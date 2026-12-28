@@ -2,6 +2,7 @@ import { crc32 } from "node:zlib";
 
 export type AttachmentExportRefusalReason =
   | "busy"
+  | "check_failed"
   | "infected"
   | "invalid_content"
   | "not_enabled"
@@ -11,7 +12,7 @@ export type AttachmentExportRefusalReason =
   | "type_not_allowed"
   | "unavailable";
 
-/** The reason goes to the operator's audit log. Agents read the same for every refusal, except that `busy` is temporary. */
+/** The reason goes to the operator's audit log. Agents read only whether trying again can help. */
 export class AttachmentExportRefusal extends Error {
   readonly reason: AttachmentExportRefusalReason;
 
@@ -62,7 +63,7 @@ export interface ExportableAttachment {
   spreadsheetFormulaRisk?: boolean;
 }
 
-interface AttachmentToCheck {
+export interface AttachmentToCheck {
   filename: string;
   contentType: string;
   content: Buffer;
@@ -266,7 +267,7 @@ const CELL_PADDING = /[\p{White_Space}\p{Default_Ignorable_Code_Point}]/u;
 const PLAIN_NUMBER = /(?:-*|[\d.]+(?:e[+-]?\d+)?%?) *(?:$|[,;|\t\r\n])/iy;
 const QUOTED_PLAIN_NUMBER = /(?:-*|[\d.,]+(?:e[+-]?\d+)?%?) *"(?!")/iy;
 
-// What a character can be. A table of numbers keeps the scan short, because it holds the gateway's only thread.
+// What a character can be. A table of numbers keeps the scan short, because each check has a time limit.
 const PADDING = 1, STARTS_CELL = 2, QUOTE = 4, FORMULA = 8, SIGN = 16, DIGIT = 32, OPERATOR = 64, IN_SUM = 128, EXPONENT = 256;
 const KINDS = new Uint16Array(128);
 const mark = (characters: string, kind: number) => {

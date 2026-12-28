@@ -1,4 +1,4 @@
-import { AttachmentExportRefusal } from "./attachment-export.js";
+import { AttachmentExportRefusal, type AttachmentExportRefusalReason } from "./attachment-export.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
@@ -43,11 +43,17 @@ const commonInputSchema = {
   public_key: z.string().optional(),
 };
 
+/** These follow from the file alone, so trying again cannot help. `too_large` depends on the operator's limit instead. */
+const NEVER_EXPORTED: ReadonlySet<AttachmentExportRefusalReason> = new Set(["invalid_content", "type_mismatch", "type_not_allowed"]);
+
 /** Most failures say the same, because their reason belongs to the operator. A few say what the agent can do. */
 export function messageForAgents(error: unknown): string {
   if (error instanceof FolderCreateRefusal) return error.message;
   if (error instanceof QuarantineRefusal) return error.reason === "busy" ? BUSY_FOR_AGENTS : FULL_FOR_AGENTS;
-  if (error instanceof AttachmentExportRefusal && error.reason === "busy") return BUSY_FOR_AGENTS;
+  if (error instanceof AttachmentExportRefusal) {
+    if (error.reason === "busy") return BUSY_FOR_AGENTS;
+    if (NEVER_EXPORTED.has(error.reason)) return "This file cannot be exported, and trying again does not help. A person can open it in a mail client.";
+  }
   return "Mail gateway operation failed.";
 }
 
@@ -58,11 +64,10 @@ function unauthorized(): Response {
   );
 }
 
-function registerGatewayTools(server: McpServer, gateway: HostMailGateway, principal: AgentPrincipal): void {
+function registerGatewayTools(server: McpServer, gateway: HostMailGateway, principal: AgentPrincipal, hasEnded: () => boolean): void {
   const register = (
     name: "attachments" | "folders" | "magic_link" | "messages" | "send",
     description: string,
-    readOnly: boolean,
   ) => {
     server.registerTool(
       name,
@@ -72,7 +77,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
           ? { action: z.enum(["list", "create"]), grant_id: commonInputSchema.grant_id, folder: commonInputSchema.folder }
           : commonInputSchema,
         annotations: {
-          readOnlyHint: readOnly,
+          readOnlyHint: false,
           destructiveHint: name === "magic_link" || name === "messages" || name === "send",
           idempotentHint: name !== "magic_link" && name !== "send",
           openWorldHint: name === "send",
@@ -80,7 +85,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
       },
       async (input: Record<string, unknown>) => {
         try {
-          const { content_base64: blob, ...result } = await gateway.callTool(principal, name, input);
+          const { content_base64: blob, ...result } = await gateway.callTool(principal, name, input, hasEnded);
           const text = { type: "text" as const, text: JSON.stringify(result) };
           if (typeof blob !== "string") return { content: [text], structuredContent: result };
           // Exported bytes appear once, as a binary resource, so the response does not repeat them.
@@ -105,25 +110,23 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
     );
   };
 
-  register("folders", "List or create folders for an explicitly connected mailbox grant. Use / for nested paths.", false);
-  register("messages", "Search, read, move, and recoverably trash mailbox messages.", false);
+  register("folders", "List or create folders for an explicitly connected mailbox grant. Use / for nested paths.");
+  register("messages", "Search, read, move, and recoverably trash mailbox messages.");
   if (gateway.magicLinkEnabled) {
     register(
       "magic_link",
       "Claim, release, and consume an expected magic-link message, for a sender and site that the operator allows, without exposing its bearer URL as plaintext.",
-      false,
     );
   }
   register(
     "attachments",
-    `Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox.${
+    `Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox. Discard it when you no longer need it, because a run has limited room.${
       gateway.attachmentExportEnabled
         ? " After download, export returns a rescanned PNG, JPEG, or CSV for grants the operator allows."
         : ""
     }`,
-    true,
   );
-  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it.", false);
+  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it.");
 }
 
 export class GatewayMcpHandler {
@@ -167,7 +170,7 @@ export class GatewayMcpHandler {
     }
 
     const server = new McpServer({ name: "giggabit-agent-mail-service", version: packageVersion });
-    registerGatewayTools(server, this.#gateway, principal);
+    registerGatewayTools(server, this.#gateway, principal, () => this.#authority.hasEnded(principal));
     const transport = new WebStandardStreamableHTTPServerTransport({
       enableJsonResponse: true,
     });

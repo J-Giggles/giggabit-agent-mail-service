@@ -9,7 +9,8 @@ import {
 
 import { MailCircuitBreaker, uncertainSend } from "./circuit-breaker.js";
 import type { AttachmentInspector } from "./attachment-inspector.js";
-import { AttachmentExportRefusal, checkExportableAttachment, type ExportableAttachment } from "./attachment-export.js";
+import { ProcessAttachmentChecker, type AttachmentChecker } from "./attachment-checker.js";
+import { AttachmentExportRefusal, type ExportableAttachment } from "./attachment-export.js";
 import type { AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
 import { SendOutcomeUnknownError } from "./provider.js";
@@ -71,6 +72,8 @@ export interface HostMailGatewayOptions {
   attachmentInspector?: AttachmentInspector;
   attachmentExportPolicy?: AttachmentExportPolicy;
   exportScanner?: AttachmentContentScanner;
+  /** Without it, each file is checked in a process of its own. */
+  exportChecker?: AttachmentChecker;
   magicLinkPolicy?: MagicLinkPolicy;
   now?: () => Date;
 }
@@ -222,6 +225,7 @@ export class HostMailGateway {
   readonly #exportMaxBytes: number;
   readonly #exportingRuns = new Set<string>();
   readonly #exportScanner: AttachmentContentScanner | undefined;
+  readonly #exportChecker: AttachmentChecker;
   readonly #magicLinkClaims = new Map<string, MagicLinkClaim>();
   readonly #magicLinkPolicy = new Map<string, { expectedSenders: Set<string>; expectedHostnames: Set<string> }>();
   readonly #now: () => Date;
@@ -261,6 +265,7 @@ export class HostMailGateway {
     this.#exportGrants = new Set(options.attachmentExportPolicy?.grantIds);
     this.#exportMaxBytes = options.attachmentExportPolicy?.maxBytes ?? DEFAULT_ATTACHMENT_EXPORT_BYTES;
     this.#exportScanner = options.exportScanner;
+    this.#exportChecker = options.exportChecker ?? new ProcessAttachmentChecker();
     if (
       !Number.isSafeInteger(this.#exportMaxBytes) ||
       this.#exportMaxBytes < 1 ||
@@ -295,7 +300,17 @@ export class HostMailGateway {
     return this.#exportGrants.has(grantId) && this.#providers.has(grantId);
   }
 
-  async callTool(principal: AgentPrincipal, tool: string, input: ToolArguments): Promise<Record<string, unknown>> {
+  /** `hasEnded` says whether the run is over. The gateway asks at the start, and again after a wait and before it starts something new. */
+  async callTool(
+    principal: AgentPrincipal,
+    tool: string,
+    input: ToolArguments,
+    hasEnded: () => boolean = () => false,
+  ): Promise<Record<string, unknown>> {
+    const assertRunning = () => {
+      if (hasEnded()) throw new Error("the run has ended");
+    };
+    assertRunning();
     const grantId = requiredString(input, "grant_id");
     const provider = this.#providers.get(grantId);
     if (!provider) {
@@ -485,7 +500,10 @@ export class HostMailGateway {
           message.to.some((address) => sameAddress(address, recipientAlias)),
       );
       if (candidates.length !== 1) throw new Error("magic link message correlation failed");
+      assertRunning();
       const message = await provider.read({ folder, messageRef: candidates[0]!.messageRef });
+      // A claim of an ended run would only block the message.
+      assertRunning();
       if (
         !arrivedSince(message, requestTime) ||
         !isExactSender(message.sender, expectedSender) ||
@@ -612,6 +630,13 @@ export class HostMailGateway {
         const attachmentRef = typeof input.attachment_ref === "string" ? input.attachment_ref.trim() : "";
         return this.#exportAttachment(principal, grantId, attachmentRef);
       }
+      if (input.action === "discard") {
+        const attachmentRef = requiredString(input, "attachment_ref");
+        const discarded = await this.#quarantine?.discard(principal.runId, grantId, attachmentRef, () =>
+          this.#record(principal, grantId, "attachments.discard", attachmentRef),
+        ) ?? false;
+        return { action: "discard", grant_id: grantId, discarded };
+      }
       throw new Error("unsupported attachments action");
     }
 
@@ -674,6 +699,8 @@ export class HostMailGateway {
       } else {
         to = recipients(input, "to", true);
       }
+      // Reading the original of a reply takes a while.
+      assertRunning();
       const reservation = this.#circuitBreaker.reserve({
         grantId,
         idempotencyKey,
@@ -857,11 +884,16 @@ export class HostMailGateway {
     const content = await quarantine?.read(attachment, this.#exportMaxBytes);
     if (!content) throw new AttachmentExportRefusal("too_large");
     try {
-      const checked = checkExportableAttachment({
+      const checked = await this.#exportChecker.check({
         filename: attachment.filename,
         contentType: attachment.content_type,
         content,
       });
+      // The run may have ended, the attachment expired, or the mailbox been closed to agents during the check or the scan.
+      const assertStillThere = () => {
+        if (resolve() !== attachment) throw new AttachmentExportRefusal("unavailable");
+      };
+      assertStillThere();
       let clean;
       try {
         clean = (await this.#exportScanner?.scanContent(content))?.clean;
@@ -870,8 +902,7 @@ export class HostMailGateway {
       }
       if (clean === undefined) throw new AttachmentExportRefusal("scan_failed");
       if (!clean) throw new AttachmentExportRefusal("infected");
-      // The run may have ended, the attachment expired, or the mailbox been closed to agents while the scanner was working.
-      if (resolve() !== attachment) throw new AttachmentExportRefusal("unavailable");
+      assertStillThere();
       return { content, checked };
     } catch (error) {
       content.fill(0);
