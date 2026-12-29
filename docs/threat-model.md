@@ -50,9 +50,14 @@ attachments are untrusted.
   bounce, and automatic-response controls.
 - Deletion moves mail to provider trash; permanent deletion is unsupported.
 - Logs and audit records exclude message content and credential material.
+- Operator policy files (`operator.json` and `attachment-export.json`) and their
+  parent directory must be owned by root, must not be symlinks, and must be
+  writable only by root before the gateway trusts them.
 - The Magic-Link Capability is disabled by default and cannot exceed operator
   grant/sender/exact-host policy. It uses the parsed sender and the mail server's
-  arrival time, but it cannot tell a well-forged sender from the real one.
+  arrival time (requiring a timezone-qualified `request_time` and failing closed
+  if the search limit is reached), but it cannot tell a well-forged sender from
+  the real one.
 
 ## Attachment export
 

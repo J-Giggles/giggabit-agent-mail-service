@@ -135,11 +135,33 @@ function requestDigest(input: ToolArguments, to: string[], cc: string[], bcc: st
   return createHash("sha256").update(JSON.stringify([input.action, input.idempotency_key, people, input.subject ?? null, input.body])).digest("base64url");
 }
 
+const ISO_TIMESTAMP_WITH_TIMEZONE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
 function requiredDate(input: ToolArguments, field: string): Date {
-  const value = requiredString(input, field);
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) throw new Error(`${field} must be an ISO timestamp`);
-  return date;
+  const value = requiredString(input, field).trim();
+  const match = ISO_TIMESTAMP_WITH_TIMEZONE.exec(value);
+  if (!match) throw new ReadableRefusal(`${field} must be an ISO timestamp with a time zone`);
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  const hour = Number.parseInt(match[4]!, 10);
+  const minute = Number.parseInt(match[5]!, 10);
+  const second = Number.parseInt(match[6]!, 10);
+  const frac = match[7];
+  const sign = match[8];
+  const offHour = match[9] ? Number.parseInt(match[9], 10) : 0;
+  const offMinute = match[10] ? Number.parseInt(match[10], 10) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 || offHour > 23 || offMinute > 59) {
+    throw new ReadableRefusal(`${field} must be an ISO timestamp with a time zone`);
+  }
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) {
+    throw new ReadableRefusal(`${field} must be an ISO timestamp with a time zone`);
+  }
+  const ms = frac ? Number.parseInt(frac.slice(0, 3).padEnd(3, "0"), 10) : 0;
+  const offsetMs = sign ? (sign === "+" ? 1 : -1) * (offHour * 60 + offMinute) * 60_000 : 0;
+  return new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms) - offsetMs);
 }
 
 function sameAddress(actual: string, expected: string): boolean {
@@ -161,6 +183,12 @@ function isExactSender(sender: SenderInfo | undefined, expected: string): boolea
 function arrivedSince(message: { arrivedAt?: string }, requestTime: Date): boolean {
   const arrived = message.arrivedAt ? new Date(message.arrivedAt).getTime() : Number.NaN;
   return arrived >= Math.floor(requestTime.getTime() / 1_000) * 1_000;
+}
+
+/** True when a message arrived at or after `requestTime`, or when its arrival time is unknown (fail closed). */
+function couldHaveArrivedSince(message: { arrivedAt?: string }, requestTime: Date): boolean {
+  const arrived = message.arrivedAt ? new Date(message.arrivedAt).getTime() : Number.NaN;
+  return !Number.isFinite(arrived) || arrived >= Math.floor(requestTime.getTime() / 1_000) * 1_000;
 }
 
 function decodeHtmlAttribute(value: string): string {
@@ -490,16 +518,34 @@ export class HostMailGateway {
       ) {
         throw new Error("public_key must be RSA-2048 or stronger");
       }
+      let searchLimited = false;
       const { messages, skipped } = await this.#auditUnreadable(principal, grantId, "magic_link.claim", undefined, () =>
-        this.#search(provider, { folder, query: "ALL", limit: MAX_SEARCH_LIMIT }),
+        this.#search(provider, {
+          folder,
+          query: "ALL",
+          limit: MAX_SEARCH_LIMIT,
+          arrivedSince: requestTime,
+          onLimited: () => {
+            searchLimited = true;
+          },
+        }),
       );
-      // A skipped message, or one with a cut address list, could be a second match. The expected one is then uncertain.
-      if (messages.some((message) => message.truncated)) throw new Error("magic link message correlation failed");
-      if (skipped.length > 0) {
+      if (searchLimited) {
+        await this.#record(principal, grantId, "magic_link.claim.refused.search_limited");
+        throw new ReadableRefusal(
+          "The magic-link search reached its message limit, so the expected message could not be confirmed.",
+        );
+      }
+      // A skipped message, or one with a cut address list, that did not arrive before the request could be a second match.
+      if (messages.some((message) => message.truncated && couldHaveArrivedSince(message, requestTime))) {
+        throw new Error("magic link message correlation failed");
+      }
+      const relevantSkipped = skipped.filter((message) => couldHaveArrivedSince(message, requestTime));
+      if (relevantSkipped.length > 0) {
         await this.#recordAll(
           principal,
           grantId,
-          skipped.map((message) => ({ action: `magic_link.claim.skipped.${message.skipped}`, targetRef: message.messageRef })),
+          relevantSkipped.map((message) => ({ action: `magic_link.claim.skipped.${message.skipped}`, targetRef: message.messageRef })),
         );
         throw new Error("magic link message correlation failed");
       }

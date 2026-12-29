@@ -64,6 +64,8 @@ export interface SkippedMessage {
   folder: string;
   /** "unavailable" means that the server did not return the message, for example because it was just deleted. */
   skipped: "busy" | "time_limit" | "too_large" | "unavailable" | "unparseable";
+  /** When the mail server received the message, when known before skipping. */
+  arrivedAt?: string;
 }
 
 export interface MailAttachmentSummary {
@@ -92,6 +94,10 @@ export interface SearchMailInput {
   folder: string;
   query: string;
   limit: number;
+  /** Lower bound on mail-server arrival time (whole-second precision). Older messages may be omitted. */
+  arrivedSince?: Date;
+  /** Called when more matching messages existed than `limit` allowed the provider to return. */
+  onLimited?: () => void;
 }
 
 export interface ReadMailInput {

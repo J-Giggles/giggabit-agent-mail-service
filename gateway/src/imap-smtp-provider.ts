@@ -152,23 +152,33 @@ function folderRole(path: string, flags: Iterable<string | Buffer | undefined>):
   return path.toUpperCase() === "INBOX" ? "inbox" : undefined;
 }
 
-function searchCriteria(query: string): SearchObject {
+const MAX_RECENT_FACTS = 1_000;
+const FACTS_BATCH_SIZE = 200;
+/** Wide margin for IMAP date-only SINCE and timezone differences before exact INTERNALDATE filtering. */
+const SEARCH_SINCE_MARGIN_MS = 2 * 86_400_000;
+
+function searchCriteria(query: string, arrivedSince?: Date): SearchObject {
   const trimmed = query.trim();
-  if (!trimmed || trimmed === "*") return { all: true };
-  const upper = trimmed.toUpperCase();
-  if (upper === "ALL") return { all: true };
-  if (upper === "UNSEEN" || upper === "UNREAD") return { seen: false };
-  if (upper === "SEEN" || upper === "READ") return { seen: true };
-  if (upper === "FLAGGED" || upper === "STARRED") return { flagged: true };
-  for (const [prefix, key] of [
-    ["FROM ", "from"],
-    ["TO ", "to"],
-    ["SUBJECT ", "subject"],
-    ["TEXT ", "text"],
-  ] as const) {
-    if (upper.startsWith(prefix)) return { [key]: trimmed.slice(prefix.length).trim() };
-  }
-  return { text: trimmed };
+  const base = ((): SearchObject => {
+    if (!trimmed || trimmed === "*") return { all: true };
+    const upper = trimmed.toUpperCase();
+    if (upper === "ALL") return { all: true };
+    if (upper === "UNSEEN" || upper === "UNREAD") return { seen: false };
+    if (upper === "SEEN" || upper === "READ") return { seen: true };
+    if (upper === "FLAGGED" || upper === "STARRED") return { flagged: true };
+    for (const [prefix, key] of [
+      ["FROM ", "from"],
+      ["TO ", "to"],
+      ["SUBJECT ", "subject"],
+      ["TEXT ", "text"],
+    ] as const) {
+      if (upper.startsWith(prefix)) return { [key]: trimmed.slice(prefix.length).trim() };
+    }
+    return { text: trimmed };
+  })();
+  if (!arrivedSince) return base;
+  const since = new Date(Math.min(Date.now(), arrivedSince.getTime()) - SEARCH_SINCE_MARGIN_MS);
+  return base.all ? { since } : { ...base, since };
 }
 
 /** A mail server on this machine may be used without encryption. */
@@ -633,18 +643,64 @@ export class ImapSmtpProvider implements MailboxProvider {
     return this.#download(this.#searchTimeoutMs, async (client, session) => {
       const lock = await client.getMailboxLock(input.folder, { readOnly: true });
       try {
-        const uids = await client.search(searchCriteria(input.query), { uid: true });
+        const uids = await client.search(searchCriteria(input.query, input.arrivedSince), { uid: true });
         // The client answers false when the search failed.
         if (!uids) throw new Error("mailbox search failed");
         if (uids.length === 0) return [];
-        const selected = uids.slice(-input.limit).reverse();
         const uidValidity = currentUidValidity(client);
         const results = new Map<number, MailMessageSummary | SkippedMessage>();
-        const skip = (uid: number, skipped: SkippedMessage["skipped"]) =>
-          results.set(uid, { messageRef: messageReference(input.folder, uidValidity, uid), folder: input.folder, skipped });
+        const facts = new Map<number, MessageFacts>();
+        const skip = (uid: number, skipped: SkippedMessage["skipped"]) => {
+          const arrivedAt = facts.get(uid)?.arrivedAt;
+          results.set(uid, {
+            messageRef: messageReference(input.folder, uidValidity, uid),
+            folder: input.folder,
+            skipped,
+            ...(arrivedAt === undefined ? {} : { arrivedAt }),
+          });
+        };
+
+        const ignored = new Set<number>();
+        let candidateUids: number[];
+        let selected: number[];
+        if (input.arrivedSince) {
+          if (uids.length > MAX_RECENT_FACTS) {
+            input.onLimited?.();
+            return [];
+          }
+          candidateUids = uids.slice(-MAX_RECENT_FACTS).reverse();
+          selected = [];
+        } else {
+          if (uids.length > input.limit) input.onLimited?.();
+          candidateUids = uids.slice(-input.limit).reverse();
+          selected = candidateUids;
+        }
 
         try {
-          const facts = await fetchFacts(client, selected);
+          if (input.arrivedSince) {
+            const cutoff = Math.floor(input.arrivedSince.getTime() / 1_000) * 1_000;
+            for (let index = 0; index < candidateUids.length; index += FACTS_BATCH_SIZE) {
+              if (session.remainingMs() <= 0) throw new Error("mailbox search took too long");
+              const batch = candidateUids.slice(index, index + FACTS_BATCH_SIZE);
+              for (const [uid, fact] of await fetchFacts(client, batch)) facts.set(uid, fact);
+              for (const uid of batch) {
+                const arrived = facts.get(uid)?.arrivedAt;
+                const arrivedMs = arrived === undefined ? Number.NaN : Date.parse(arrived);
+                if (Number.isFinite(arrivedMs) && arrivedMs < cutoff) {
+                  ignored.add(uid);
+                  continue;
+                }
+                selected.push(uid);
+                if (selected.length > input.limit) {
+                  input.onLimited?.();
+                  return [];
+                }
+              }
+            }
+          } else {
+            for (const [uid, fact] of await fetchFacts(client, selected)) facts.set(uid, fact);
+          }
+
           const readable = selected.flatMap((uid) => {
             const size = facts.get(uid)?.size;
             if (size !== undefined && size <= MAX_MESSAGE_BYTES) return [{ uid, size }];
@@ -671,9 +727,12 @@ export class ImapSmtpProvider implements MailboxProvider {
         } catch (error) {
           // At the time limit, keep what was read. Any other failure must not look like a complete result.
           if (session.remainingMs() > 0) throw error;
-          for (const uid of selected) if (!results.has(uid)) skip(uid, "time_limit");
+          const unchecked = input.arrivedSince
+            ? candidateUids.filter((uid) => !ignored.has(uid) && !results.has(uid)).slice(0, input.limit)
+            : selected.filter((uid) => !results.has(uid));
+          for (const uid of unchecked) skip(uid, "time_limit");
         }
-        return selected.toReversed().flatMap((uid) => results.get(uid) ?? []);
+        return candidateUids.toReversed().flatMap((uid) => results.get(uid) ?? []);
       } finally {
         lock.release();
       }
