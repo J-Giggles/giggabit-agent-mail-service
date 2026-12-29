@@ -1,13 +1,14 @@
 import {
   constants,
   createCipheriv,
+  createHash,
   createPublicKey,
   publicEncrypt,
   randomBytes,
   randomUUID,
 } from "node:crypto";
 
-import { MailCircuitBreaker, uncertainSend } from "./circuit-breaker.js";
+import { MailCircuitBreaker, SendRefusal, uncertainSend } from "./circuit-breaker.js";
 import type { AttachmentInspector } from "./attachment-inspector.js";
 import { ProcessAttachmentChecker, type AttachmentChecker } from "./attachment-checker.js";
 import { AttachmentExportRefusal, type ExportableAttachment } from "./attachment-export.js";
@@ -15,7 +16,7 @@ import type { AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
 import { SendOutcomeUnknownError } from "./provider.js";
 import type { MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
-import { recipientAddress, type SenderInfo } from "./recipients.js";
+import { MISLEADING_NAME, recipientAddress, type SenderInfo } from "./recipients.js";
 import { QuarantineRefusal, type AttachmentContentScanner, type AttachmentQuarantine } from "./quarantine.js";
 
 const DEFAULT_SEARCH_LIMIT = 20;
@@ -128,6 +129,12 @@ function recipients(input: ToolArguments, field: "to" | "cc" | "bcc", required: 
   });
 }
 
+/** Tells whether a repeated idempotency key comes with the same message. */
+function requestDigest(input: ToolArguments, to: string[], cc: string[], bcc: string[]): string {
+  const people = [to, cc, bcc].map((list) => list.map((address) => address.toLowerCase()).sort());
+  return createHash("sha256").update(JSON.stringify([input.action, input.idempotency_key, people, input.subject ?? null, input.body])).digest("base64url");
+}
+
 function requiredDate(input: ToolArguments, field: string): Date {
   const value = requiredString(input, field);
   const date = new Date(value);
@@ -141,9 +148,12 @@ function sameAddress(actual: string, expected: string): boolean {
   return normalized === target || normalized.endsWith(`<${target}>`);
 }
 
-/** Compares with the parsed sender, never with the displayed text, and refuses any unusual message. */
+/**
+ * Compares with the parsed sender, never with the displayed text, and refuses any unusual message. A misleading name
+ * does not matter here, because the address is certain and has to be the expected one.
+ */
 function isExactSender(sender: SenderInfo | undefined, expected: string): boolean {
-  if (!sender?.address || sender.warning) return false;
+  if (!sender?.address || (sender.warning && sender.warning !== MISLEADING_NAME)) return false;
   return sender.address.toLowerCase() === recipientAddress(expected)?.toLowerCase();
 }
 
@@ -346,7 +356,9 @@ export class HostMailGateway {
         const folder = optionalString(input, "folder", "INBOX");
         const query = optionalString(input, "query", "UNSEEN");
         const limit = searchLimit(input);
-        const { messages, skipped } = await this.#search(provider, { folder, query, limit });
+        const { messages, skipped } = await this.#auditUnreadable(principal, grantId, "messages.search", undefined, () =>
+          this.#search(provider, { folder, query, limit }),
+        );
         await this.#recordAll(principal, grantId, [
           { action: "messages.search" },
           ...skipped.map((message) => ({ action: `messages.search.skipped.${message.skipped}`, targetRef: message.messageRef })),
@@ -478,11 +490,9 @@ export class HostMailGateway {
       ) {
         throw new Error("public_key must be RSA-2048 or stronger");
       }
-      const { messages, skipped } = await this.#search(provider, {
-        folder,
-        query: "ALL",
-        limit: MAX_SEARCH_LIMIT,
-      });
+      const { messages, skipped } = await this.#auditUnreadable(principal, grantId, "magic_link.claim", undefined, () =>
+        this.#search(provider, { folder, query: "ALL", limit: MAX_SEARCH_LIMIT }),
+      );
       // A skipped message, or one with a cut address list, could be a second match. The expected one is then uncertain.
       if (messages.some((message) => message.truncated)) throw new Error("magic link message correlation failed");
       if (skipped.length > 0) {
@@ -501,7 +511,8 @@ export class HostMailGateway {
       );
       if (candidates.length !== 1) throw new Error("magic link message correlation failed");
       assertRunning();
-      const message = await provider.read({ folder, messageRef: candidates[0]!.messageRef });
+      const { messageRef } = candidates[0]!;
+      const message = await this.#auditUnreadable(principal, grantId, "magic_link.claim", messageRef, () => provider.read({ folder, messageRef }));
       // A claim of an ended run would only block the message.
       assertRunning();
       if (
@@ -512,7 +523,7 @@ export class HostMailGateway {
         throw new Error("magic link message identity changed");
       }
       // Links in the missing part could make the expected one ambiguous.
-      if (message.truncated) throw new Error("magic link message is ambiguous or invalid");
+      if (message.truncated || message.htmlTruncated) throw new Error("magic link message is ambiguous or invalid");
       const currentTime = this.#now().getTime();
       for (const [existingClaimId, existingClaim] of this.#magicLinkClaims) {
         if (new Date(existingClaim.expiresAt).getTime() <= currentTime) {
@@ -667,25 +678,33 @@ export class HostMailGateway {
       const cc = recipients(input, "cc", false);
       const bcc = recipients(input, "bcc", false);
       const body = requiredString(input, "body");
-      const previous = this.#circuitBreaker.previousResult(grantId, idempotencyKey);
-      if (previous) return { ...previous, deduplicated: true };
-      let to: string[];
-      let replyToRef: string | undefined;
-      let automaticResponse = false;
+      const namesRecipient = input.action === "new" || input.to !== undefined;
+      const to = namesRecipient ? recipients(input, "to", true) : [];
+      const request = requestDigest(input, to, cc, bcc);
+      const replyToRef = input.action === "reply" ? requiredString(input, "message_ref") : undefined;
+      const refused = (reason: string) => this.#record(principal, grantId, `send.${input.action}.refused.${reason}`, replyToRef ?? idempotencyKey);
+      const previous = this.#circuitBreaker.previousResult(grantId, idempotencyKey, request, replyToRef);
+      const answerRepeated = async (answer: Record<string, unknown>) => {
+        if (answer.outcome === "key_reused") await refused("key_reused");
+        return answer;
+      };
+      if (previous) return answerRepeated(previous);
       let original:
         | Awaited<ReturnType<MailboxProvider["read"]>>
         | undefined;
-      if (input.action === "reply") {
-        const messageRef = requiredString(input, "message_ref");
+      if (replyToRef) {
+        const messageRef = replyToRef;
         const folder = optionalString(input, "folder", "INBOX");
-        replyToRef = messageRef;
         original = await this.#auditUnreadable(principal, grantId, "send.reply", messageRef, () =>
           provider.read({ folder, messageRef }),
         );
-        automaticResponse = original.autoSubmitted === true;
-        if (input.to === undefined) {
+        if (original.autoSubmitted) {
+          await refused("automatic");
+          throw new SendRefusal("automatic");
+        }
+        if (!namesRecipient) {
           // The sender controls the message, so it never decides where a reply goes. The caller names the recipient.
-          await this.#record(principal, grantId, "send.reply.refused.recipient_needed", messageRef);
+          await refused("recipient_needed");
           return {
             action: "reply",
             grant_id: grantId,
@@ -695,23 +714,24 @@ export class HostMailGateway {
             ...(original.sender ? { sender: original.sender } : {}),
           };
         }
-        to = recipients(input, "to", true);
-      } else {
-        to = recipients(input, "to", true);
       }
       // Reading the original of a reply takes a while.
       assertRunning();
-      const reservation = this.#circuitBreaker.reserve({
-        grantId,
-        idempotencyKey,
-        recipientCount: to.length + cc.length + bcc.length,
-        ...(replyToRef ? { replyToRef } : {}),
-        ...(automaticResponse ? { automaticResponse: true } : {}),
-        ...(provider.grant.outboundLimits ? { providerLimits: provider.grant.outboundLimits } : {}),
-      });
-      if (reservation.status === "duplicate") {
-        return { ...reservation.result, deduplicated: true };
+      let reservation;
+      try {
+        reservation = this.#circuitBreaker.reserve({
+          grantId,
+          idempotencyKey,
+          recipientCount: to.length + cc.length + bcc.length,
+          ...(replyToRef ? { replyToRef } : {}),
+          request,
+          ...(provider.grant.outboundLimits ? { providerLimits: provider.grant.outboundLimits } : {}),
+        });
+      } catch (error) {
+        if (error instanceof SendRefusal) await refused(error.reason);
+        throw error;
       }
+      if (reservation.status === "duplicate") return answerRepeated(reservation.result);
       try {
         const result =
           input.action === "reply"
@@ -795,12 +815,12 @@ export class HostMailGateway {
     };
   }
 
-  /** Runs an operation on one message and records when the message itself was refused. */
+  /** Runs an operation and records when the gateway refused a message, or was too busy to look for one. */
   async #auditUnreadable<T>(
     principal: AgentPrincipal,
     grantId: string,
     action: string,
-    targetRef: string,
+    targetRef: string | undefined,
     operation: () => Promise<T>,
   ): Promise<T> {
     try {

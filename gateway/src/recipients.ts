@@ -53,14 +53,37 @@ export interface SenderInfo {
 /**
  * Describes the sender for a caller that has to name the recipient of a reply. Mail programs disagree about unusual From
  * lines, so the address comes without a warning only when the line is an ordinary one and the mail parser agrees.
+ * `shown` is the decoded text that a mail program displays.
  */
-export function describeSender(fromLine: string | undefined, parsedSender: string | undefined): SenderInfo {
+export function describeSender(fromLine: string | undefined, parsedSender: string | undefined, shown = ""): SenderInfo {
   const agreed = agreedSender(fromLine, parsedSender);
-  if (agreed) return { address: agreed };
+  if (agreed && !misleads(shown, parsedSender!)) return { address: agreed };
+  if (agreed) return { address: agreed, warning: MISLEADING_NAME };
   const address = parsedSender === undefined ? undefined : recipientAddress(parsedSender);
   return address
     ? { address, warning: "The From line is unusual. This address may not be the real sender. Confirm it before you reply." }
     : { warning: "This message does not have one clear sender. Confirm the address before you reply." };
+}
+
+/** Says that only the shown name is misleading. The address itself is certain. */
+export const MISLEADING_NAME = "The sender's name shows another address, or hides the order of its letters. Confirm the address before you reply.";
+
+/** Tells whether the name shows an address that is not the sender's, or changes the order in which text is shown. */
+function misleads(shown: string, sender: string): boolean {
+  if (/[\u202a-\u202e\u2066-\u2069]/.test(shown)) return true;
+  const plain = (text: string) => text.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFKC").toLowerCase();
+  const own = plain(sender).replace(/^['.]|['.]$/g, "");
+  // Some programs write the address in single quotes, or an at sign before it.
+  const bare = (text: string) => text.replace(/^['.]|['.]$/g, "");
+  const isOwn = (text: string) => [own, `@${own}`].includes(bare(text));
+  const isOther = (text: string) => {
+    const word = bare(text);
+    const at = word.search(/[^@]@/) + 1;
+    return at > 0 && !isOwn(word) && /[.\u3002][\p{L}\p{N}]/u.test(word.slice(at));
+  };
+  // A vertical bar may join the sender's own address to a word, but in any other place it may pass for a letter.
+  return plain(shown).split(/[\s<>"(),;:[\]]+/).some((part) =>
+    isOther(part) && isOther(part.split("|").filter((piece) => !isOwn(piece)).join("|")));
 }
 
 function agreedSender(fromLine: string | undefined, parsedSender: string | undefined): string | undefined {

@@ -5,7 +5,8 @@ import { z } from "zod";
 
 import type { HostMailGateway } from "./gateway.js";
 import type { AgentIdentityAuthority, AgentPrincipal } from "./identity.js";
-import { FolderCreateRefusal } from "./provider.js";
+import { UnreadableMessageError, type UnreadableReason } from "./message-parser.js";
+import { ReadableRefusal } from "./provider.js";
 import { BUSY_FOR_AGENTS, FULL_FOR_AGENTS, QuarantineRefusal } from "./quarantine.js";
 import { packageVersion } from "./package-version.js";
 
@@ -46,9 +47,18 @@ const commonInputSchema = {
 /** These follow from the file alone, so trying again cannot help. `too_large` depends on the operator's limit instead. */
 const NEVER_EXPORTED: ReadonlySet<AttachmentExportRefusalReason> = new Set(["invalid_content", "type_mismatch", "type_not_allowed"]);
 
+const UNREADABLE: Record<UnreadableReason, string> = {
+  busy: "The gateway is reading too many messages now. Try again in a minute.",
+  time_limit: "This message took too long to read.",
+  too_large: "This message is larger than the gateway reads.",
+  unavailable: "The mail server did not return this message.",
+  unparseable: "This message is malformed and cannot be read.",
+};
+
 /** Most failures say the same, because their reason belongs to the operator. A few say what the agent can do. */
 export function messageForAgents(error: unknown): string {
-  if (error instanceof FolderCreateRefusal) return error.message;
+  if (error instanceof ReadableRefusal) return error.message;
+  if (error instanceof UnreadableMessageError) return `${UNREADABLE[error.reason]} (${error.reason})`;
   if (error instanceof QuarantineRefusal) return error.reason === "busy" ? BUSY_FOR_AGENTS : FULL_FOR_AGENTS;
   if (error instanceof AttachmentExportRefusal) {
     if (error.reason === "busy") return BUSY_FOR_AGENTS;

@@ -11,8 +11,10 @@ const folderCreateRefusals = {
   rateLimited: "The folder creation rate limit reached its maximum of 10 per minute for this mailbox. Wait a minute, then try again.",
 };
 
-/** Its messages are fixed and hold nothing private, so agents and operators may read them. */
-export class FolderCreateRefusal extends Error {
+/** A refusal with a fixed text that holds nothing private, so agents may read it. All other errors stay hidden from them. */
+export class ReadableRefusal extends Error {}
+
+export class FolderCreateRefusal extends ReadableRefusal {
   constructor(readonly reason: keyof typeof folderCreateRefusals) {
     super(folderCreateRefusals[reason]);
   }
@@ -80,8 +82,10 @@ export interface MailMessageDetail extends Omit<MailMessageSummary, "snippet"> {
   references?: string[];
   attachments: MailAttachmentSummary[];
   autoSubmitted?: boolean;
-  /** Text, HTML, an address list, or the attachment list was cut to what the gateway returns. */
+  /** Text, an address list, or the attachment list was cut to what the gateway returns. */
   truncated?: boolean;
+  /** The HTML was cut. Agents never get it, but the magic-link check reads it. */
+  htmlTruncated?: boolean;
 }
 
 export interface SearchMailInput {

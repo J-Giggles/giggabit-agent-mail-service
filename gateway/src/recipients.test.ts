@@ -65,8 +65,24 @@ describe("Reply recipients", () => {
 describe("Sender of a real message", () => {
   it.each<[string, string | Buffer, string | undefined]>([
     ["a plain address", "a@example.invalid", "a@example.invalid"],
-    ["an encoded name with a second address", "=?utf-8?Q?b=40example.invalid=2C_x?= <a@example.invalid>", "a@example.invalid"],
-    ["a quoted name with a comma and an address", '"b@example.invalid, x" <a@example.invalid>', "a@example.invalid"],
+    ["an encoded name with a second address", "=?utf-8?Q?b=40example.invalid=2C_x?= <a@example.invalid>", undefined],
+    ["a quoted name with a comma and an address", '"b@example.invalid, x" <a@example.invalid>', undefined],
+    ["a name that is the address itself", '"a@example.invalid" <a@example.invalid>', "a@example.invalid"],
+    ["a name that is almost the address", '"a@example.invalid.two" <a@example.invalid>', undefined],
+    ["a name whose address goes on where the real one ends", '"boss@example.invalid" <boss@example.inv>', undefined],
+    ["an invisible character in the address of a name", '"b\u200b@example.invalid" <a@example.invalid>', undefined],
+    ["a name with one more at sign", '"@boss@example.invalid" <a@example.invalid>', undefined],
+    ["the own address after an at sign as the name", '"@a@example.invalid" <a@example.invalid>', "a@example.invalid"],
+    ["a name joined to the own address by a vertical bar", '"Jane|a@example.invalid" <a@example.invalid>', "a@example.invalid"],
+    ["the own address joined to a word by a vertical bar", '"a@example.invalid|Sales" <a@example.invalid>', "a@example.invalid"],
+    ["another address joined to the own one by a vertical bar", '"a@example.invalid|boss@example.invalid" <a@example.invalid>', undefined],
+    ["a vertical bar that passes for a letter in another address", '"boss@examp|e.invalid" <a@example.invalid>', undefined],
+    ["a vertical bar beside the at sign of another address", '"boss@|example.invalid" <a@example.invalid>', undefined],
+    ["a vertical bar in the mailbox name", "a|b@example.invalid", "a|b@example.invalid"],
+    ["a full-width at sign in a name", '"b\uff20example.invalid" <a@example.invalid>', undefined],
+    ["a name with a company after the at sign", '"Login@Example" <a@example.invalid>', "a@example.invalid"],
+    ["a name with an at sign that is no address", '"Shop @ Example" <a@example.invalid>', "a@example.invalid"],
+    ["a name that turns the text around", "\u202eelpmaxe <a@example.invalid>", undefined],
     ["a comment with an address", "a@example.invalid (b@example.invalid)", undefined],
     ["a non-ASCII name and domain", "J\u00fcrgen <a@ex\u00e4mple.invalid>", "a@xn--exmple-cua.invalid"],
     ["two addresses", "a@example.invalid, b@example.invalid", undefined],
@@ -77,7 +93,7 @@ describe("Sender of a real message", () => {
     ["a second From line with a null byte", "a@one.invalid\r\nFrom\0: b@two.invalid", undefined],
     ["a second From line with a space", "a@one.invalid\r\nFrom : b@two.invalid", undefined],
     ["a group", "team: a@example.invalid, b@example.invalid;", undefined],
-    ["a second address inside a quoted name", '"x\\" <b@example.invalid>, \\"y" <a@example.invalid>', "a@example.invalid"],
+    ["a second address inside a quoted name", '"x\\" <b@example.invalid>, \\"y" <a@example.invalid>', undefined],
     ["encoded text that hides two addresses", "=?utf-8?Q?a=40example.invalid=2Cb=40example.invalid?=", undefined],
     ["an invisible character", "a\u200b@example.invalid", undefined],
     ["a folded name", "Jane\r\n Doe <a@example.invalid>", "a@example.invalid"],
@@ -97,7 +113,7 @@ describe("Sender of a real message", () => {
     ["an escaped dot", "a@evil%2einvalid", undefined],
     ["a number as the domain", "a@0x7f000001", undefined],
     ["an address as the domain", "a@127.0.0.1", undefined],
-    ["a quote that ends the name early", '"evil@two.invalid\\" (via Real" <real@one.invalid>', "real@one.invalid"],
+    ["a quote that ends the name early", '"evil@two.invalid\\" (via Real" <real@one.invalid>', undefined],
     ["a name that ends in a backslash before a second sender", '"x\\\\" <real@one.invalid>, "\\"" <evil@two.invalid>', undefined],
     ["quotes as names around three senders", '"\\"" <a@one.invalid>, b@one.invalid, "\\"" <evil@two.invalid>', undefined],
     ["an encoded name that looks like an address", "=?utf-8?Q?=22evil=40two.invalid?=", undefined],
@@ -112,7 +128,7 @@ describe("Sender of a real message", () => {
     const parser = new MessageParser();
     try {
       const parsed = await parser.parse(Buffer.concat([Buffer.from("From: "), Buffer.from(from as string), Buffer.from("\r\nSubject: x\r\n\r\nx")]));
-      const sender = describeSender(parsed.fromLine, parsed.sender);
+      const sender = describeSender(parsed.fromLine, parsed.sender, parsed.from);
       if (expected) expect(sender).toEqual({ address: expected });
       else expect(sender.warning).toContain("Confirm");
     } finally {

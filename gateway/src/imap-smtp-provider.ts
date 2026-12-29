@@ -4,7 +4,7 @@ import { z } from "zod";
 
 import { Limiter } from "./limiter.js";
 import { sharedMessageParser, UnreadableMessageError, type MessageParser } from "./message-parser.js";
-import { findFolder, FolderCreateRefusal, SendOutcomeUnknownError } from "./provider.js";
+import { findFolder, FolderCreateRefusal, ReadableRefusal, SendOutcomeUnknownError } from "./provider.js";
 import { describeSender } from "./recipients.js";
 import type {
   DownloadAttachmentInput,
@@ -459,14 +459,19 @@ export function isAutomaticResponse(headers: Record<string, string[]>, from = ""
 /** Checks the size before the download, and again after it in case the server reported it wrongly. */
 async function fetchSource(client: ImapFlow, reference: MessageReferencePayload): Promise<{ source: Buffer; arrivedAt?: string }> {
   if (currentUidValidity(client).toString() !== reference.uidValidity) {
-    throw new Error("message reference expired because the mailbox identity changed");
+    throw new ReadableRefusal("message reference expired because the mailbox identity changed. Search again.");
   }
+  // The client also answers without a message when the connection ends. That says nothing about the message.
+  const notFound = () => {
+    assertConnected(client);
+    return new ReadableRefusal("message was not found. It may have been moved or deleted. Search again.");
+  };
   const envelope = await client.fetchOne(reference.uid, FACTS, { uid: true });
-  if (!envelope) throw new Error("message was not found");
+  if (!envelope) throw notFound();
   const { size, ...facts } = messageFacts(envelope);
   if (size > MAX_MESSAGE_BYTES) throw new UnreadableMessageError("too_large");
   const message = await client.fetchOne(reference.uid, { source: SOURCE_LIMIT }, { uid: true });
-  if (!message || !message.source) throw new Error("message was not found");
+  if (!message || !message.source) throw notFound();
   if (message.source.length > MAX_MESSAGE_BYTES) throw new UnreadableMessageError("too_large");
   return { source: message.source, ...facts };
 }
@@ -686,7 +691,7 @@ export class ImapSmtpProvider implements MailboxProvider {
       folder,
       subject: parsed.subject,
       from: parsed.from,
-      sender: describeSender(parsed.fromLine, parsed.sender),
+      sender: describeSender(parsed.fromLine, parsed.sender, parsed.from),
       ...(arrivedAt === undefined ? {} : { arrivedAt }),
       to: parsed.to === undefined ? [] : [parsed.to],
       receivedAt: parsed.receivedAt,
@@ -707,7 +712,7 @@ export class ImapSmtpProvider implements MailboxProvider {
           folder: input.folder,
           subject: parsed.subject,
           from: parsed.from,
-          sender: describeSender(parsed.fromLine, parsed.sender),
+          sender: describeSender(parsed.fromLine, parsed.sender, parsed.from),
           ...(arrivedAt === undefined ? {} : { arrivedAt }),
           to: parsed.to === undefined ? [] : [parsed.to],
           ...(parsed.cc === undefined ? {} : { cc: [parsed.cc] }),
@@ -715,6 +720,7 @@ export class ImapSmtpProvider implements MailboxProvider {
           text: parsed.text,
           ...(parsed.truncated ? { truncated: true } : {}),
           ...(parsed.html === undefined ? {} : { html: parsed.html }),
+          ...(parsed.htmlTruncated ? { htmlTruncated: true } : {}),
           ...(parsed.messageId === undefined ? {} : { messageId: parsed.messageId }),
           ...(parsed.inReplyTo === undefined ? {} : { inReplyTo: parsed.inReplyTo }),
           ...(parsed.references === undefined ? {} : { references: parsed.references }),

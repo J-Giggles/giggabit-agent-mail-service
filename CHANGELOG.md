@@ -58,6 +58,12 @@ notes.
 - let agents discard a downloaded attachment, which frees its space in quarantine;
 - send no reply for a run that ended while the gateway was reading the original
   message;
+- tell agents why a message cannot be read or a send was refused, and do not call a
+  message missing when the connection ended;
+- say so when an idempotency key comes back with another message, instead of returning
+  the first answer;
+- warn about a sender whose display name shows another address;
+- let `admin revoke` finish when Google had already ended the access;
 - run at most two malware scans at once, and keep at most 100 MiB in quarantine for
   one run and 300 MiB in total, also when export is off;
 - make text previews of attachments work in the installed service, whose unit forbade

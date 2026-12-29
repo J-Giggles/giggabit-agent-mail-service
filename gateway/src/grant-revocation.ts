@@ -9,6 +9,13 @@ function refreshToken(auth: JsonValue | undefined): string {
   return auth.refreshToken;
 }
 
+/** An earlier attempt may have been cut off after Google accepted it. Google then no longer knows the token. */
+async function alreadyRevoked(response: Response): Promise<boolean> {
+  if (response.status !== 400) return false;
+  const answer = await response.json().catch(() => undefined) as { error?: unknown } | null | undefined;
+  return answer?.error === "invalid_token";
+}
+
 export async function revokeMailboxGrant(
   vault: RevocationVault,
   grantId: string,
@@ -32,7 +39,7 @@ export async function revokeMailboxGrant(
       body: new URLSearchParams({ token: refreshToken(secret.auth) }),
       redirect: "error",
     });
-    if (!response.ok) throw new Error("mailbox provider revocation failed");
+    if (!response.ok && !(await alreadyRevoked(response))) throw new Error("mailbox provider revocation failed");
   }
   return vault.revoke(grantId) ? "revoked" : "not_found";
 }

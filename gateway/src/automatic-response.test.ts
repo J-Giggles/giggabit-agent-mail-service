@@ -7,10 +7,13 @@ describe("automatic response detection", () => {
   it.each<[Record<string, string[]>, string?]>([
     [{ "auto-submitted": ["auto-replied"] }],
     [{ precedence: ["bulk"] }],
+    [{ precedence: ["junk"] }],
     [{ "list-id": ["list.example.invalid"] }],
     [{ "return-path": ["<>"] }],
+    [{ "return-path": ["< >"] }],
     [{ "x-autoreply": ["yes"] }],
     [{}, "MAILER-DAEMON@example.invalid"],
+    [{}, "Mail <postmaster@example.invalid>"],
   ])("rejects automatic or robot mail: %o", (headers, from) => {
     expect(isAutomaticResponse(headers, from)).toBe(true);
   });
