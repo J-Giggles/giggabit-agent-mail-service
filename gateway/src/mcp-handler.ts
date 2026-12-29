@@ -7,7 +7,7 @@ import type { HostMailGateway } from "./gateway.js";
 import type { AgentIdentityAuthority, AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError, type UnreadableReason } from "./message-parser.js";
 import { ReadableRefusal } from "./provider.js";
-import { BUSY_FOR_AGENTS, FULL_FOR_AGENTS, QuarantineRefusal } from "./quarantine.js";
+import { BUSY_FOR_AGENTS, FULL_FOR_AGENTS, QuarantineRefusal, RUN_FULL_FOR_AGENTS, SHARED_FULL_FOR_AGENTS } from "./quarantine.js";
 import { packageVersion } from "./package-version.js";
 
 export interface TailnetIdentityVerifier {
@@ -59,7 +59,12 @@ const UNREADABLE: Record<UnreadableReason, string> = {
 export function messageForAgents(error: unknown): string {
   if (error instanceof ReadableRefusal) return error.message;
   if (error instanceof UnreadableMessageError) return `${UNREADABLE[error.reason]} (${error.reason})`;
-  if (error instanceof QuarantineRefusal) return error.reason === "busy" ? BUSY_FOR_AGENTS : FULL_FOR_AGENTS;
+  if (error instanceof QuarantineRefusal) {
+    if (error.reason === "busy") return BUSY_FOR_AGENTS;
+    if (error.scope === "run") return RUN_FULL_FOR_AGENTS;
+    if (error.scope === "shared_empty") return SHARED_FULL_FOR_AGENTS;
+    return FULL_FOR_AGENTS;
+  }
   if (error instanceof AttachmentExportRefusal) {
     if (error.reason === "busy") return BUSY_FOR_AGENTS;
     if (NEVER_EXPORTED.has(error.reason)) return "This file cannot be exported, and trying again does not help. A person can open it in a mail client.";

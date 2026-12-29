@@ -137,11 +137,16 @@ describe("Attachment quarantine seam", () => {
     const store = (runId: string, attachmentRef: string, size: number) =>
       quarantine.store({ runId, attachmentRef, filename: "a", contentType: "text/plain", content: Buffer.alloc(size) });
     await store("run-1", "a", 60);
-    await expect(store("run-1", "b", 60)).rejects.toThrow("quarantine is full");
+    await expect(store("run-1", "b", 60)).rejects.toMatchObject({ reason: "quarantine_full", scope: "run" });
     await store("run-1", "b", 40);
     // Until a new copy has passed the scan, both copies need space.
-    await expect(store("run-1", "b", 40)).rejects.toThrow("quarantine is full");
-    await expect(store("run-2", "a", 60)).rejects.toThrow("quarantine is full");
+    await expect(store("run-1", "b", 40)).rejects.toMatchObject({ reason: "quarantine_full", scope: "run" });
+    // A run with no files of its own hitting the shared limit gets shared_empty scope.
+    await expect(store("run-2", "a", 60)).rejects.toMatchObject({ reason: "quarantine_full", scope: "shared_empty" });
+    // A run with existing files hitting the shared limit (within its own 100-byte run limit) gets shared scope.
+    await store("run-2", "a", 20);
+    await expect(store("run-2", "b", 40)).rejects.toMatchObject({ reason: "quarantine_full", scope: "shared" });
+    await quarantine.cleanupRun("run-2");
     await quarantine.cleanupRun("run-1");
     // What is still being scanned counts too.
     blocked = new Promise((resolve) => { finish = resolve; });

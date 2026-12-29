@@ -52,6 +52,7 @@ export interface VaultMailboxConnectionSourceOptions {
   other?: CredentialVault;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
+  tokenTimeoutMs?: number;
 }
 
 function requiredString(value: JsonValue | undefined, label: string): string {
@@ -117,6 +118,7 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
   readonly #renewals = new Map<string, Promise<string>>();
   readonly #fetch: typeof globalThis.fetch;
   readonly #now: () => Date;
+  readonly #tokenTimeoutMs: number;
   readonly #vault: CredentialVault;
   readonly #other: CredentialVault | undefined;
 
@@ -125,6 +127,11 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
     this.#other = options.other;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? (() => new Date());
+    const tokenTimeoutMs = options.tokenTimeoutMs ?? TOKEN_TIMEOUT_MS;
+    if (!Number.isSafeInteger(tokenTimeoutMs) || tokenTimeoutMs <= 0 || tokenTimeoutMs > 2_147_483_647) {
+      throw new Error("tokenTimeoutMs must be a positive integer");
+    }
+    this.#tokenTimeoutMs = tokenTimeoutMs;
   }
 
   /** Makes the next connection get a new access token. A renewal that is running counts as one. */
@@ -194,7 +201,7 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form,
       redirect: "error",
-      signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+      signal: AbortSignal.timeout(this.#tokenTimeoutMs),
     }).catch(() => {
       throw new CheckFailure("unreachable", REFRESH_FAILED);
     });
