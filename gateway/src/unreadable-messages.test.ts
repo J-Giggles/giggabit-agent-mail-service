@@ -51,11 +51,16 @@ vi.mock("imapflow", async () => ({
       this.usable = false;
       this.#fail?.(new Error("connection closed"));
     }
+    capabilities = new Map<string, boolean>();
     async getMailboxLock() {
       return { release() {} };
     }
     async list() {
-      return [{ path: "INBOX", name: "INBOX" }, { path: "Archive", name: "Archive" }, { path: "Trash", name: "Trash", specialUse: "\\Trash" }];
+      return [
+        { path: "INBOX", name: "INBOX", flags: new Set<string>() },
+        { path: "Archive", name: "Archive", flags: new Set<string>() },
+        { path: "Trash", name: "Trash", specialUse: "\\Trash", flags: new Set(["\\Trash"]) },
+      ];
     }
     async messageMove() {
       mailbox.moved += 1;
