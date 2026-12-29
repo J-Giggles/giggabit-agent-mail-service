@@ -156,6 +156,10 @@ describe("system package templates", () => {
     expect(skill).toMatch(/`authenticated_and_consumed`\s+only\s+when\s+`consume`\s+also\s+succeeds/);
     expect(skill).toMatch(/`authenticated_consume_failed`\s+and\s+do\s+not\s+retry/);
     expect(skill).toMatch(/emit\s+`invalid_link_rejected`/);
+    expect(skill).toMatch(/No\s+matching\s+magic-link\s+message\s+has\s+arrived\s+yet\./);
+    expect(skill).toMatch(/Do\s+not\s+retry\s+any\s+other\s+failure[\s\S]*?emit\s+`claim_failed`\s+and\s+stop/);
+    expect(skill).toMatch(/For\s+\*\*not\s+signed\s+in\*\*[\s\S]*?call\s+`magic_link\s+release`[\s\S]*?Emit\s+`released_after_failure`\s+if\s+`release`\s+succeeded,\s+or\s+`release_failed`\s+if\s+`release`\s+failed/);
+    expect(skill).toMatch(/Catch\s+any\s+exception\s+thrown\s+by\s+`preview_navigate`,\s+browser\s+state\s+inspection,\s+sign-out,\s+`consume`,\s+or\s+`release`/);
     // Early check: probes via release with a made-up claim ID before requesting a link, reads no mail, and notes unknown-grant ambiguity.
     const checkIndex = skill.search(/Check\s+that\s+the\s+capability\s+is\s+on/);
     const submitIndex = skill.search(/Submit\s+one\s+request\s+only/);

@@ -599,8 +599,8 @@ describe("Messages that cannot be read", () => {
       return claimMagicLink(setup().gateway);
     };
     await expect(claimed(link)).resolves.toMatchObject({ action: "claim" });
-    await expect(claimed(link.replace("2026 10:00:00", "2044 10:00:00"), "2026-07-11T09:00:00.000Z")).rejects.toThrow("correlation failed");
-    await expect(claimed(link.replace("From: ", "From: evil@attacker.invalid, Site <").replace("invalid\r\nTo", "invalid>\r\nTo"))).rejects.toThrow("correlation failed");
+    await expect(claimed(link.replace("2026 10:00:00", "2044 10:00:00"), "2026-07-11T09:00:00.000Z")).rejects.toThrow("No matching magic-link message has arrived yet.");
+    await expect(claimed(link.replace("From: ", "From: evil@attacker.invalid, Site <").replace("invalid\r\nTo", "invalid>\r\nTo"))).rejects.toThrow("No matching magic-link message has arrived yet.");
   });
 
   it("claims no link from a message whose HTML was cut, and records a claim that finds the gateway busy", async () => {
@@ -659,7 +659,7 @@ describe("Messages that cannot be read", () => {
     mailbox.messages.set(1, { source: plain("Sign in", "https://example.invalid/login") });
     const { gateway } = setup();
     const beforeCall = Date.now();
-    await expect(claimMagicLink(gateway, undefined, "2099-01-01T00:00:00Z")).rejects.toThrow("correlation failed");
+    await expect(claimMagicLink(gateway, undefined, "2099-01-01T00:00:00Z")).rejects.toThrow("No matching magic-link message has arrived yet.");
     const afterCall = Date.now();
     const { since } = mailbox.lastSearchQuery as { since: Date };
     expect(since).toBeInstanceOf(Date);
