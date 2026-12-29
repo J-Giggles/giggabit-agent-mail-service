@@ -12,6 +12,7 @@ interface StoredMessage {
   source: string;
   size?: number;
   onFetch?: () => Promise<void>;
+  onFacts?: () => Promise<void>;
   dropConnection?: boolean;
   /** The server leaves the message out of one reply, or refuses to send it. */
   omit?: "size" | "source";
@@ -68,7 +69,7 @@ vi.mock("imapflow", async () => ({
       mailbox.moved += 1;
       return { uidValidity: mailbox.uidValidity, uidMap: new Map([[1, 2]]) };
     }
-    async search(query?: unknown) {
+    async search(query?: { since?: Date }) {
       mailbox.lastSearchQuery = query;
       // The real client answers false when the connection fails during a search.
       if (mailbox.hang === "search") {
@@ -77,7 +78,16 @@ vi.mock("imapflow", async () => ({
         });
         return false;
       }
-      return [...mailbox.messages.keys()];
+      const since = query?.since;
+      if (!(since instanceof Date)) return [...mailbox.messages.keys()];
+      // Simulate RFC 3501 IMAP date-only SINCE comparison on INTERNALDATE.
+      const sinceDay = Date.UTC(since.getUTCFullYear(), since.getUTCMonth(), since.getUTCDate());
+      return [...mailbox.messages.entries()].flatMap(([uid, message]) => {
+        if (message.omitArrival) return [uid];
+        const arrived = new Date(message.arrivedAt ?? "2026-07-11T10:00:00.000Z");
+        const arrivedDay = Date.UTC(arrived.getUTCFullYear(), arrived.getUTCMonth(), arrived.getUTCDate());
+        return arrivedDay >= sinceDay ? [uid] : [];
+      });
     }
     async *fetch(uids: number[], query: { source?: unknown }) {
       if (!query.source && uids.some((uid) => mailbox.messages.get(uid)?.refuseSize)) throw new Error("NO refused");
@@ -100,6 +110,14 @@ vi.mock("imapflow", async () => ({
     async #item(uid: number, message: StoredMessage, query: { source?: unknown }) {
       const size = message.size ?? message.source.length;
       if (!query.source) {
+        if (message.onFacts) {
+          await Promise.race([
+            message.onFacts(),
+            new Promise((_resolve, reject) => {
+              this.#fail = reject;
+            }),
+          ]);
+        }
         return {
           uid,
           size,
@@ -177,12 +195,16 @@ function setup(options: { parseTimeoutMs?: number; searchTimeoutMs?: number; max
 
 type SearchResult = { messages: Array<{ subject: string; message_ref: string }>; skipped?: Array<{ message_ref: string; reason: string }> };
 
-const claimMagicLink = async (gateway: HostMailGateway, hasEnded?: () => boolean) =>
+const claimMagicLink = async (
+  gateway: HostMailGateway,
+  hasEnded?: () => boolean,
+  requestTime = "2026-07-11T09:59:00.000Z",
+) =>
   gateway.callTool(principal, "magic_link", {
       action: "claim",
       grant_id: "mailbox-1",
       attempt_id: "attempt-1",
-      request_time: "2026-07-11T09:59:00.000Z",
+      request_time: requestTime,
       recipient_alias: "owner@example.invalid",
       expected_sender: "sender@example.invalid",
       expected_hostname: "example.invalid",
@@ -620,12 +642,26 @@ describe("Messages that cannot be read", () => {
     mailbox.messages.set(2, { source: plain("Huge", "x"), size: 30 * 1024 * 1024, arrivedAt: beforeRequest });
     mailbox.messages.set(3, { source: link.replace("To: ", `To: ${others},\r\n `), arrivedAt: beforeRequest });
     mailbox.messages.set(4, { source: link, arrivedAt: "2026-07-11T10:00:00.000Z" });
+    // Even older mail is omitted at the IMAP SINCE filter before fact fetching.
+    mailbox.messages.set(5, { source: UNPARSEABLE, arrivedAt: "2026-07-01T00:00:00.000Z" });
     const { events, gateway } = setup();
     await expect(claimMagicLink(gateway)).resolves.toMatchObject({ action: "claim" });
     // Only the post-request message (UID 4) was downloaded (once for search, once for read).
     expect(mailbox.downloaded).toEqual([4, 4]);
     expect(events.map((event) => event.action)).toEqual(["magic_link.claim"]);
-    expect(mailbox.lastSearchQuery).toEqual({ since: expect.any(Date) });
+    expect(mailbox.lastSearchQuery).toEqual({ since: new Date("2026-07-09T09:59:00.000Z") });
+  });
+
+  it("clamps the IMAP SINCE bound to current time minus two days for a future request_time", async () => {
+    mailbox.messages.set(1, { source: plain("Sign in", "https://example.invalid/login") });
+    const { gateway } = setup();
+    const beforeCall = Date.now();
+    await expect(claimMagicLink(gateway, undefined, "2099-01-01T00:00:00Z")).rejects.toThrow("correlation failed");
+    const afterCall = Date.now();
+    const { since } = mailbox.lastSearchQuery as { since: Date };
+    expect(since).toBeInstanceOf(Date);
+    expect(since.getTime()).toBeGreaterThanOrEqual(beforeCall - 2 * 86_400_000 - 1_000);
+    expect(since.getTime()).toBeLessThanOrEqual(afterCall - 2 * 86_400_000 + 1_000);
   });
 
   it("still fails closed when a skipped message has no arrival time from the server", async () => {
@@ -636,17 +672,34 @@ describe("Messages that cannot be read", () => {
     expect(events.map((event) => event.action)).toEqual(["magic_link.claim.skipped.unparseable"]);
   });
 
-  it("finds a magic-link match outside the newest 100 folder messages when newer UIDs arrived earlier", async () => {
+  it("finds a magic-link match across multiple fact batches even when over 1,000 older messages exist in the SINCE window", async () => {
     const link = plain("Sign in", "https://example.invalid/login");
     const old = plain("Old", "archived");
-    // UID 10 is the genuine post-request message; UIDs 11..130 are 120 older messages copied in with higher UIDs.
-    mailbox.messages.set(10, { source: link, arrivedAt: "2026-07-11T10:00:00.000Z" });
-    for (let uid = 11; uid <= 130; uid += 1) {
+    // UID 1 is the genuine post-request message (in the final facts batch); UIDs 2..1051 are 1,050 older messages in the SINCE window.
+    mailbox.messages.set(1, { source: link, arrivedAt: "2026-07-11T10:00:00.000Z" });
+    for (let uid = 2; uid <= 1_051; uid += 1) {
       mailbox.messages.set(uid, { source: old, arrivedAt: "2026-07-11T09:00:00.000Z" });
     }
     const { gateway } = setup();
     await expect(claimMagicLink(gateway)).resolves.toMatchObject({ action: "claim" });
-    expect(mailbox.downloaded).toEqual([10, 10]);
+    expect(mailbox.downloaded).toEqual([1, 1]);
+  });
+
+  it("fails closed with time_limit skips when arrival-time fact fetching stalls after a genuine match was already selected", async () => {
+    const link = plain("Sign in", "https://example.invalid/login");
+    const old = plain("Old", "archived");
+    // UID 250 (newest, batch 1) is a genuine match; batch 2 stalls at UID 1 past searchTimeoutMs.
+    mailbox.messages.set(1, { source: old, arrivedAt: "2026-07-11T10:00:00.000Z", onFacts: never });
+    for (let uid = 2; uid <= 249; uid += 1) {
+      mailbox.messages.set(uid, { source: old, arrivedAt: "2026-07-11T09:00:00.000Z" });
+    }
+    mailbox.messages.set(250, { source: link, arrivedAt: "2026-07-11T10:00:00.000Z" });
+    const { events, gateway } = setup({ searchTimeoutMs: 60 });
+    await expect(claimMagicLink(gateway)).rejects.toThrow("magic link message correlation failed");
+    const timeLimitEvents = events.filter((event) => event.action === "magic_link.claim.skipped.time_limit");
+    expect(timeLimitEvents.length).toBeGreaterThan(0);
+    expect(timeLimitEvents.length).toBeLessThanOrEqual(100);
+    expect(mailbox.downloaded).toEqual([]);
   });
 
   it("fails closed and reports search_limited when more than 100 messages arrived since the request", async () => {
@@ -655,19 +708,6 @@ describe("Messages that cannot be read", () => {
     mailbox.messages.set(1, { source: link, arrivedAt: "2026-07-11T10:00:00.000Z" });
     for (let uid = 2; uid <= 101; uid += 1) {
       mailbox.messages.set(uid, { source: noise, arrivedAt: "2026-07-11T10:00:01.000Z" });
-    }
-    const { events, gateway } = setup();
-    const error = await claimMagicLink(gateway).catch((value) => value);
-    expect(error).toBeInstanceOf(ReadableRefusal);
-    expect(messageForAgents(error)).toContain("message limit");
-    expect(events.map((event) => event.action)).toEqual(["magic_link.claim.refused.search_limited"]);
-    expect(mailbox.downloaded).toEqual([]);
-  });
-
-  it("fails closed and reports search_limited when the recent search window exceeds 1,000 messages", async () => {
-    const old = plain("Old", "archived");
-    for (let uid = 1; uid <= 1_001; uid += 1) {
-      mailbox.messages.set(uid, { source: old, arrivedAt: "2026-07-11T09:00:00.000Z" });
     }
     const { events, gateway } = setup();
     const error = await claimMagicLink(gateway).catch((value) => value);

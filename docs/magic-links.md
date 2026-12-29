@@ -35,18 +35,22 @@ capability is not required; existing `rules` may stay in the file when
 `/etc/giggabit-agent-mail-service`, `operator.json`, and `attachment-export.json`
 (when present) must be owned by `root`, must not be symlinks, and must be
 writable only by `root` (for example `0750` on the directory and `0640` on the
-files). Otherwise the service refuses to start and `check-state` reports
-`operator_policy`.
+files). Every ancestor directory above `/etc/giggabit-agent-mail-service` must
+also be owned by `root` and not writable by non-root (unless sticky). Otherwise
+the service refuses to start (`operator configuration is not trusted: check
+owner and mode`) and `check-state` reports `operator_policy`.
 
 A claim requires `request_time` to be an ISO 8601 timestamp with an explicit
-time zone (for example `Z` or `+02:00`). It needs exactly one message that the
-mail server received at or after `request_time`, from the expected sender, to
-the recipient alias. The gateway compares the parsed sender address, refuses a
-message whose From line is unusual, and ignores the date that the sender wrote.
-Messages whose mail-server arrival time is before `request_time` are ignored
-even when unreadable or truncated; unreadable or truncated messages without an
-earlier arrival time still fail the claim closed. If the search hits its message
-limit, the claim fails closed and reports that the search was limited.
+time zone (for example `2026-07-12T07:59:00Z`, `2026-07-12T07:59Z`,
+`2026-07-12T09:59:00+02:00`, or `2026-07-12T09:59:00+0200`). It needs exactly
+one message that the mail server received at or after `request_time`, from the
+expected sender, to the recipient alias. The gateway compares the parsed sender
+address, refuses a message whose From line is unusual, and ignores the date that
+the sender wrote. Messages whose mail-server arrival time is before
+`request_time` are ignored even when unreadable or truncated; unreadable or
+truncated messages without an earlier arrival time still fail the claim closed.
+If more than 100 messages arrived at or after `request_time`, the claim fails
+closed and reports that the search was limited.
 
 When no mailbox is enabled in `operator.json`, the `magic_link` tool is not
 advertised at all. When `magic_link` is enabled for another mailbox, calling it

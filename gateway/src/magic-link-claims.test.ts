@@ -650,14 +650,23 @@ describe("Magic-link claim gateway seam", () => {
     const error = await claim([signIn("genuine")], { requestTime: badRequestTime }).catch((value) => value);
     expect(error).toBeInstanceOf(ReadableRefusal);
     expect(messageForAgents(error)).toContain("time zone");
+    expect(messageForAgents(error)).toContain("2026-07-12T07:59:00Z");
   });
 
-  it("accepts request_time with an explicit numeric time-zone offset", async () => {
-    // 09:59:00+02:00 equals 07:59:00Z, before the message's 07:59:30Z arrival.
-    const { url } = await claim([signIn("genuine")], { requestTime: "2026-07-12T09:59:00+02:00" });
-    expect(url).toContain("token=genuine");
-    // 10:00:00+02:00 equals 08:00:00Z, after the message's 07:59:30Z arrival.
+  it("accepts request_time with optional seconds, compact offset, positive offset, and negative offset", async () => {
+    // All four resolve to 07:59:00Z, before the message's 07:59:30Z arrival.
+    for (const valid of [
+      "2026-07-12T07:59Z",
+      "2026-07-12T09:59:00+02:00",
+      "2026-07-12T09:59:00+0200",
+      "2026-07-12T02:59:00-05:00",
+    ]) {
+      const { url } = await claim([signIn("genuine")], { requestTime: valid });
+      expect(url).toContain("token=genuine");
+    }
+    // 10:00:00+02:00 and 03:00:00-05:00 both equal 08:00:00Z, after the message's 07:59:30Z arrival.
     await expect(claim([signIn("genuine")], { requestTime: "2026-07-12T10:00:00+02:00" })).rejects.toThrow("correlation failed");
+    await expect(claim([signIn("genuine")], { requestTime: "2026-07-12T03:00:00-05:00" })).rejects.toThrow("correlation failed");
   });
 
   it("ignores pre-request truncated and skipped messages, while failing closed on undated or post-request ones", async () => {

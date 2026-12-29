@@ -58,6 +58,8 @@ export interface ReadOperatorConfigOptions {
   ownerUid?: number;
 }
 
+class OperatorPolicyTrustError extends Error {}
+
 async function assertPathHierarchy(targetDir: string, ownerUid: number, allowSymlinkAncestors: boolean): Promise<void> {
   const { root } = parse(targetDir);
   const rest = targetDir.slice(root.length).split("/").filter(Boolean);
@@ -71,21 +73,21 @@ async function assertPathHierarchy(targetDir: string, ownerUid: number, allowSym
     const info = await lstat(prefix);
     if (isParent) {
       if (!info.isDirectory() || info.uid !== ownerUid || (info.mode & 0o022) !== 0) {
-        throw new Error("operator configuration directory is not trusted");
+        throw new OperatorPolicyTrustError("operator configuration directory is not trusted");
       }
       continue;
     }
     if (info.uid !== 0 && info.uid !== ownerUid) {
-      throw new Error("operator configuration ancestor is not trusted");
+      throw new OperatorPolicyTrustError("operator configuration ancestor is not trusted");
     }
     if (info.isSymbolicLink()) {
-      if (!allowSymlinkAncestors) throw new Error("operator configuration ancestor is a symlink");
+      if (!allowSymlinkAncestors) throw new OperatorPolicyTrustError("operator configuration ancestor is a symlink");
       continue;
     }
-    if (!info.isDirectory()) throw new Error("operator configuration ancestor is not a directory");
+    if (!info.isDirectory()) throw new OperatorPolicyTrustError("operator configuration ancestor is not a directory");
     // Ancestors above the policy directory must not be writable by non-root unless sticky (for example /tmp).
     if ((info.mode & 0o022) !== 0 && (info.mode & 0o1000) === 0) {
-      throw new Error("operator configuration ancestor is writable");
+      throw new OperatorPolicyTrustError("operator configuration ancestor is writable");
     }
   }
 }
@@ -105,13 +107,18 @@ async function readTrustedPolicyFile(path: string, ownerUid: number, optional = 
   try {
     handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   } catch (error) {
-    if (optional && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (optional && code === "ENOENT") return undefined;
+    if (code === "ELOOP") throw new OperatorPolicyTrustError("operator configuration file is a symlink");
     throw error;
   }
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.uid !== ownerUid || (info.mode & 0o022) !== 0 || info.size > MAX_POLICY_BYTES) {
-      throw new Error("operator configuration file is not trusted");
+    if (!info.isFile() || info.uid !== ownerUid || (info.mode & 0o022) !== 0) {
+      throw new OperatorPolicyTrustError("operator configuration file is not trusted");
+    }
+    if (info.size > MAX_POLICY_BYTES) {
+      throw new Error("operator configuration file is too large");
     }
     return await handle.readFile("utf8");
   } finally {
@@ -160,7 +167,10 @@ export async function readOperatorConfig(
           }
         : {}),
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof OperatorPolicyTrustError) {
+      throw new Error("operator configuration is not trusted: check owner and mode");
+    }
     throw new Error("operator configuration is invalid");
   }
 }

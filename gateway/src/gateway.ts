@@ -136,28 +136,29 @@ function requestDigest(input: ToolArguments, to: string[], cc: string[], bcc: st
 }
 
 const ISO_TIMESTAMP_WITH_TIMEZONE =
-  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:[Zz]|([+-])(\d{2}):?(\d{2}))$/;
 
 function requiredDate(input: ToolArguments, field: string): Date {
   const value = requiredString(input, field).trim();
   const match = ISO_TIMESTAMP_WITH_TIMEZONE.exec(value);
-  if (!match) throw new ReadableRefusal(`${field} must be an ISO timestamp with a time zone`);
+  const invalid = `${field} must be an ISO 8601 timestamp with a time zone (for example 2026-07-12T07:59:00Z or 2026-07-12T09:59:00+02:00)`;
+  if (!match) throw new ReadableRefusal(invalid);
   const year = Number.parseInt(match[1]!, 10);
   const month = Number.parseInt(match[2]!, 10);
   const day = Number.parseInt(match[3]!, 10);
   const hour = Number.parseInt(match[4]!, 10);
   const minute = Number.parseInt(match[5]!, 10);
-  const second = Number.parseInt(match[6]!, 10);
+  const second = match[6] ? Number.parseInt(match[6], 10) : 0;
   const frac = match[7];
   const sign = match[8];
   const offHour = match[9] ? Number.parseInt(match[9], 10) : 0;
   const offMinute = match[10] ? Number.parseInt(match[10], 10) : 0;
   if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 || offHour > 23 || offMinute > 59) {
-    throw new ReadableRefusal(`${field} must be an ISO timestamp with a time zone`);
+    throw new ReadableRefusal(invalid);
   }
   const calendar = new Date(Date.UTC(year, month - 1, day));
   if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) {
-    throw new ReadableRefusal(`${field} must be an ISO timestamp with a time zone`);
+    throw new ReadableRefusal(invalid);
   }
   const ms = frac ? Number.parseInt(frac.slice(0, 3).padEnd(3, "0"), 10) : 0;
   const offsetMs = sign ? (sign === "+" ? 1 : -1) * (offHour * 60 + offMinute) * 60_000 : 0;

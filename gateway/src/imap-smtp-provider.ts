@@ -152,7 +152,6 @@ function folderRole(path: string, flags: Iterable<string | Buffer | undefined>):
   return path.toUpperCase() === "INBOX" ? "inbox" : undefined;
 }
 
-const MAX_RECENT_FACTS = 1_000;
 const FACTS_BATCH_SIZE = 200;
 /** Wide margin for IMAP date-only SINCE and timezone differences before exact INTERNALDATE filtering. */
 const SEARCH_SINCE_MARGIN_MS = 2 * 86_400_000;
@@ -664,11 +663,7 @@ export class ImapSmtpProvider implements MailboxProvider {
         let candidateUids: number[];
         let selected: number[];
         if (input.arrivedSince) {
-          if (uids.length > MAX_RECENT_FACTS) {
-            input.onLimited?.();
-            return [];
-          }
-          candidateUids = uids.slice(-MAX_RECENT_FACTS).reverse();
+          candidateUids = uids.toReversed();
           selected = [];
         } else {
           if (uids.length > input.limit) input.onLimited?.();

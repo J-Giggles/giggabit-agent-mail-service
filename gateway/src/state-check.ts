@@ -21,7 +21,7 @@ export interface StateReport {
 export async function checkState(
   vault: CredentialVault,
   stateDirectory: string,
-  options: { adoptJuly?: boolean; closed?: CredentialVault; operatorConfig?: string | undefined } = {},
+  options: { adoptJuly?: boolean; closed?: CredentialVault; operatorConfig?: string | undefined; policyOwnerUid?: number } = {},
 ): Promise<StateReport> {
   const problems: StateProblem[] = [];
   const check = async (problem: StateProblem, work: () => unknown) => {
@@ -44,7 +44,12 @@ export async function checkState(
     // The key is never used, because nothing is recorded.
     new SqliteGatewayAudit({ path: join(stateDirectory, "audit.sqlite"), hashKey: Buffer.alloc(32) }).close();
   });
-  await check("operator_policy", () => readOperatorConfig(options.operatorConfig));
+  await check("operator_policy", () =>
+    readOperatorConfig(
+      options.operatorConfig,
+      options.policyOwnerUid === undefined ? {} : { ownerUid: options.policyOwnerUid },
+    ),
+  );
   await check("send_limits", () => {
     const { labels } = vault.checkLogins();
     for (const [grantId, label] of Object.entries(labels)) if (label !== "unreadable") readOutboundLimits(vault, grantId);
