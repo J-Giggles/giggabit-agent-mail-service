@@ -703,7 +703,8 @@ describe("Magic-link claim gateway seam", () => {
     expect(url).toContain("token=genuine");
 
     // Undated truncated or skipped messages cannot be proved older and still fail closed.
-    const undatedTruncated: MailMessageSummary = { ...genuine, messageRef: "INBOX:no-date-trunc", arrivedAt: undefined, truncated: true, snippet: "" };
+    const { arrivedAt: _omittedArrival, ...genuineWithoutArrival } = genuine;
+    const undatedTruncated: MailMessageSummary = { ...genuineWithoutArrival, messageRef: "INBOX:no-date-trunc", truncated: true, snippet: "" };
     await expect(runSearch([undatedTruncated, { ...genuine, snippet: "" }])).rejects.toThrow("correlation failed");
 
     const undatedSkipped: SkippedMessage = { messageRef: "INBOX:no-date-skip", folder: "INBOX", skipped: "unparseable" };

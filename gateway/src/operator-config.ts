@@ -103,7 +103,7 @@ async function assertTrustedDirectory(directory: string, ownerUid: number): Prom
 async function readTrustedPolicyFile(path: string, ownerUid: number, optional = false): Promise<string | undefined> {
   let handle;
   try {
-    handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   } catch (error) {
     if (optional && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;

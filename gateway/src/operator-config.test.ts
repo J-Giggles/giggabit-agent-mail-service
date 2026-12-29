@@ -167,6 +167,20 @@ describe("Operator Configuration file seam", () => {
       await symlink(directory, dirLink);
       await expect(readOperatorConfig(join(dirLink, "operator.json"), { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
 
+      // Symlink ancestor above the policy directory is allowed only when the real target hierarchy is also trusted.
+      const realRoot = join(base, "real-root");
+      const realSub = join(realRoot, "policy");
+      await mkdir(realSub, { recursive: true, mode: 0o750 });
+      await chmod(realRoot, 0o750);
+      await chmod(realSub, 0o750);
+      await writeSafe(join(realSub, "operator.json"), "{}");
+      const ancestorLink = join(base, "ancestor-link");
+      await symlink(realRoot, ancestorLink);
+      await expect(readOperatorConfig(join(ancestorLink, "policy", "operator.json"), { ownerUid: currentUid })).resolves.toEqual({});
+      await chmod(realRoot, 0o770);
+      await expect(readOperatorConfig(join(ancestorLink, "policy", "operator.json"), { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+      await chmod(realRoot, 0o750);
+
       // Symlink operator.json is refused.
       const realPolicy = join(base, "real-operator.json");
       await writeSafe(realPolicy, "{}");

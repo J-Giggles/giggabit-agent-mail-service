@@ -664,6 +664,19 @@ describe("Messages that cannot be read", () => {
     expect(mailbox.downloaded).toEqual([]);
   });
 
+  it("fails closed and reports search_limited when the recent search window exceeds 1,000 messages", async () => {
+    const old = plain("Old", "archived");
+    for (let uid = 1; uid <= 1_001; uid += 1) {
+      mailbox.messages.set(uid, { source: old, arrivedAt: "2026-07-11T09:00:00.000Z" });
+    }
+    const { events, gateway } = setup();
+    const error = await claimMagicLink(gateway).catch((value) => value);
+    expect(error).toBeInstanceOf(ReadableRefusal);
+    expect(messageForAgents(error)).toContain("message limit");
+    expect(events.map((event) => event.action)).toEqual(["magic_link.claim.refused.search_limited"]);
+    expect(mailbox.downloaded).toEqual([]);
+  });
+
   it("refuses to read or reply to an unparseable message, with an audit record", async () => {
     mailbox.messages.set(2, { source: UNPARSEABLE });
     const { events, gateway, messages } = setup();
