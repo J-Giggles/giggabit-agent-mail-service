@@ -29,7 +29,8 @@ own non-secret policy identifiers:
 
 Restart the service after policy changes. Keep `enabled` false when the
 capability is not required; existing `rules` may stay in the file when
-`enabled` is `false`.
+`enabled` is `false`. Before you install an older version, remove `rules` from
+`operator.json` while magic links are off.
 
 `/etc/giggabit-agent-mail-service`, `operator.json`, and `attachment-export.json`
 (when present) must be owned by `root`, must not be symlinks, and must be
