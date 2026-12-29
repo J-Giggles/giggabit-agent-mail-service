@@ -1,11 +1,10 @@
 import type { SenderInfo } from "./recipients.js";
 
 const folderCreateRefusals = {
+  unsupportedProvider: "Creating folders is not supported for mailboxes connected with a password.",
   unsupportedNamespace: "Unsupported IMAP personal namespace.",
   namespaceUnavailable: "The server did not answer which namespace it has. Try again.",
-  outsidePersonalNamespace: "The requested path is outside the personal namespace.",
   invalidPath: "Use slash only as a folder separator and supply valid namespace-relative segments.",
-  delimiterInSegment: "A folder segment cannot contain the server hierarchy delimiter. Use slash to separate segments.",
   unconfirmedPath: "A selectable mailbox has a different spelling. Use the exact path from folders.list.",
   creationUnconfirmed: "The server did not confirm folder creation. Check folders.list before retrying.",
   rateLimited: "The folder creation rate limit reached its maximum of 10 per minute for this mailbox. Wait a minute, then try again.",
@@ -162,6 +161,8 @@ export interface DownloadAttachmentResult {
 export interface MailboxProvider {
   grant: MailboxGrantDescriptor;
   listFolders(options?: { selectableOnly?: boolean }): Promise<MailFolder[]>;
+  /** Validates the folder path and provider support before consuming a rate-limit slot. */
+  validateFolderCreate?(folder: string): void;
   ensureFolder?(folder: string): Promise<string>;
   search(input: SearchMailInput): Promise<Array<MailMessageSummary | SkippedMessage>>;
   read(input: ReadMailInput): Promise<MailMessageDetail>;

@@ -365,6 +365,7 @@ export class HostMailGateway {
       if (input.action === "create") {
         if (!provider.ensureFolder) throw new Error("mailbox provider does not support creating folders");
         const folder = requiredString(input, "folder");
+        provider.validateFolderCreate?.(folder);
         this.#circuitBreaker.reserveFolderCreation(grantId);
         await this.#record(principal, grantId, "folders.create.requested", folder);
         let resolvedFolder: string;

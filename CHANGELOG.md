@@ -6,6 +6,13 @@ notes.
 
 ## Unreleased
 
+- add folder creation follow-ups: validate folder names and provider support
+  before counting against the 10-per-minute folder creation limit, state in the
+  `folders` tool description and refusal that password mailboxes do not support
+  folder creation, treat `NAMESPACE` `NO` refusals as temporary retries instead
+  of unsupported servers, allow selectable `Drafts`/`Trash` fallback folders in
+  `admin verify` (matching normal draft/trash behavior), and remove unreachable
+  namespace-shape checks and the obsolete ImapFlow `listOnly` cast;
 - update `cross-spawn`, `domutils`, `hono`, and `vite` to clear published
   security advisories;
 - parse messages in separate processes with size, time, and memory limits,
