@@ -207,6 +207,15 @@ describe("Gateway outbound safety seam", () => {
     expect(badRecipient).toBeInstanceOf(ReadableRefusal);
     expect(messageForAgents(badRecipient)).toContain("exactly one address");
 
+    const emptyRecipients = await gateway
+      .callTool(principal, "send", {
+        action: "new", grant_id: "mailbox-1", idempotency_key: "valid-key-0001",
+        to: [], subject: "Synthetic", body: "Hello",
+      })
+      .catch((error: unknown) => error);
+    expect(emptyRecipients).toBeInstanceOf(ReadableRefusal);
+    expect(messageForAgents(emptyRecipients)).toContain("non-empty string array");
+
     const badKey = await gateway
       .callTool(principal, "send", {
         action: "new", grant_id: "mailbox-1", idempotency_key: "short",
