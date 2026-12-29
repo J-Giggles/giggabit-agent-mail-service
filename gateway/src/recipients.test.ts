@@ -106,6 +106,7 @@ describe("Sender of a real message", () => {
     ["an encoded domain as its own name", '"a@xn--exmple-cua.invalid" <a@ex\u00e4mple.invalid>', "a@xn--exmple-cua.invalid"],
     ["a name joined to an encoded own address", '"Jane|a@xn--exmple-cua.invalid" <a@xn--exmple-cua.invalid>', "a@xn--exmple-cua.invalid"],
     ["another encoded domain in the name", '"b@xn--exmple-cua.invalid" <a@xn--exmple-cua.invalid>', undefined],
+    ["a distinct encoded domain in the name", '"a@xn--bcher-kva.invalid" <a@xn--exmple-cua.invalid>', undefined],
     ["an ASCII lookalike in the name of an encoded domain", '"a@example.invalid" <a@xn--exmple-cua.invalid>', undefined],
     ["a nested comment", '"Real" (x (y) <evil@two.invalid>) <real@one.invalid>', undefined],
     ["an escaped parenthesis in a comment", "Real (x \\) <evil@two.invalid>) <real@one.invalid>", undefined],

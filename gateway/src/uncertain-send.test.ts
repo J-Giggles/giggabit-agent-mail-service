@@ -265,17 +265,24 @@ describe("Sends with an uncertain outcome", () => {
       to: ["sender@example.invalid"],
       body: "Synthetic",
     };
-    expect(await send({ ...reply, idempotency_key: "reply-0001" })).toMatchObject({ outcome: "uncertain" });
+    const firstUncertain = await send({ ...reply, idempotency_key: "reply-0001" });
+    expect(firstUncertain).toMatchObject({
+      outcome: "uncertain",
+      detail: expect.stringMatching(/may have accepted.*proves nothing.*Ask the recipient or the operator/),
+    });
+    expect(String(firstUncertain.detail)).not.toContain("Check the Sent folder");
     await expect(send({ ...reply, idempotency_key: "reply-0002" })).rejects.toThrow(
       /already replied.*proves nothing.*Ask the recipient or the operator/,
     );
     // The stored answer does not depend on the original message still being there.
-    expect(await send({ ...reply, message_ref: "moved", idempotency_key: "reply-0001" })).toMatchObject({
+    const movedReplay = await send({ ...reply, message_ref: "moved", idempotency_key: "reply-0001" });
+    expect(movedReplay).toMatchObject({
       outcome: "uncertain",
       deduplicated: true,
       reply_to_ref: "message-1",
-      detail: expect.stringMatching(/may have accepted.*was not found, it is probably the same message/),
+      detail: expect.stringMatching(/may have accepted.*proves nothing.*was not found, it is probably the same message/),
     });
+    expect(String(movedReplay.detail).split("proves nothing")).toHaveLength(2);
     // A reworded reply to the moved message must not pass for another message either.
     expect(await send({ ...reply, message_ref: "moved", body: "Reworded", idempotency_key: "reply-0001" })).toMatchObject({
       success: false,
@@ -291,5 +298,55 @@ describe("Sends with an uncertain outcome", () => {
     expect(events.map((event) => event.action)).toEqual([
       "send.reply.uncertain", "send.reply.refused.already_replied", "send.reply.refused.key_reused", "send.reply.refused.key_reused",
     ]);
+  });
+
+  it("refreshes stale Sent-folder advice on legacy persisted uncertain sends", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "mail-legacy-uncertain-"));
+    directories.push(directory);
+    const store = new SqliteMailCircuitStateStore(join(directory, "outbound-state.sqlite"));
+    try {
+      store.save({
+        events: [],
+        frozenGrantIds: [],
+        repliedMessages: [{ grantId: "mailbox-1", messageRefs: ["message-1"] }],
+        idempotency: [
+          {
+            key: "mailbox-1:legacy-reply-0001",
+            entry: {
+              status: "complete",
+              replyToRef: "message-1",
+              result: {
+                action: "reply",
+                grant_id: "mailbox-1",
+                success: false,
+                outcome: "uncertain",
+                detail: "The mail server may have accepted this message. Check the Sent folder or recipient before sending it again.",
+                deduplicated: false,
+              },
+            },
+          },
+        ],
+      });
+      const breaker = new MailCircuitBreaker({ stateStore: store });
+      const direct = breaker.previousResult("mailbox-1", "legacy-reply-0001", undefined, "message-1");
+      expect(direct).toMatchObject({
+        outcome: "uncertain",
+        deduplicated: true,
+        detail: expect.stringMatching(/may have accepted.*proves nothing.*Ask the recipient or the operator/),
+      });
+      expect(String(direct?.detail)).not.toContain("Check the Sent folder");
+
+      const moved = breaker.previousResult("mailbox-1", "legacy-reply-0001", undefined, "moved");
+      expect(moved).toMatchObject({
+        outcome: "uncertain",
+        deduplicated: true,
+        reply_to_ref: "message-1",
+        detail: expect.stringMatching(/may have accepted.*proves nothing.*was not found, it is probably the same message/),
+      });
+      expect(String(moved?.detail)).not.toContain("Check the Sent folder");
+      expect(String(moved?.detail).split("proves nothing")).toHaveLength(2);
+    } finally {
+      store.close();
+    }
   });
 });

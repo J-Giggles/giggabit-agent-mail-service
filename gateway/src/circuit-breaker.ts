@@ -20,6 +20,7 @@ export class SendRefusal extends ReadableRefusal {
 }
 
 const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{7,127}$/;
+export const IDEMPOTENCY_KEY_FORMAT = "use 8 to 128 ASCII letters, digits, or . _ : -, starting with a letter or digit.";
 const FOLDER_CREATES_PER_MINUTE = 10;
 const MINUTE_MS = 60_000;
 
@@ -170,6 +171,8 @@ interface ReserveInput {
 
 export type Reservation = { status: "reserved" } | { status: "duplicate"; result: Record<string, unknown> };
 
+const UNCERTAIN_SEND_DETAIL = "The mail server may have accepted this message. A Sent folder without it proves nothing, because not every provider stores one. Ask the recipient or the operator before sending it again.";
+
 /** Answer for a send that may or may not have happened. Repeating its key returns this and never sends. */
 export function uncertainSend(grantId: string, action: "new" | "reply"): Record<string, unknown> {
   return {
@@ -177,13 +180,15 @@ export function uncertainSend(grantId: string, action: "new" | "reply"): Record<
     grant_id: grantId,
     success: false,
     outcome: "uncertain",
-    detail: "The mail server may have accepted this message. Check the Sent folder or recipient before sending it again.",
+    detail: UNCERTAIN_SEND_DETAIL,
     deduplicated: false,
   };
 }
 
 /** The original may only have moved, which gives it another reference. The gateway cannot tell. */
-const MAY_HAVE_MOVED = "This key was used for the reply to `reply_to_ref`. A moved message gets another reference, so that may be the message you are answering now. Nothing was sent now. If a read of `reply_to_ref` in the folder it came from says that the message was not found, it is probably the same message. A Sent folder without the reply proves nothing, because not every provider stores one. If you cannot tell, ask the recipient or the operator. Use a new key only if you are really answering another message.";
+const MAY_HAVE_MOVED_CORE = "This key was used for the reply to `reply_to_ref`. A moved message gets another reference, so that may be the message you are answering now. Nothing was sent now. If a read of `reply_to_ref` in the folder it came from says that the message was not found, it is probably the same message.";
+const MAY_HAVE_MOVED_RETRY = "Use a new key only if you are really answering another message.";
+const MAY_HAVE_MOVED = `${MAY_HAVE_MOVED_CORE} A Sent folder without the reply proves nothing, because not every provider stores one. If you cannot tell, ask the recipient or the operator. ${MAY_HAVE_MOVED_RETRY}`;
 
 /** Answer for a key that was used for something else. It must not look as if this message had been sent. */
 function reusedKey(first: Record<string, unknown>, answeredRef?: string): Record<string, unknown> {
@@ -249,18 +254,22 @@ export class MailCircuitBreaker {
   previousResult(grantId: string, idempotencyKey: string, request?: string, replyToRef?: string): Record<string, unknown> | undefined {
     const existing = this.#idempotency.get(`${grantId}:${idempotencyKey}`);
     if (!existing) return undefined;
-    const result = existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
+    const raw = existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
+    // Refresh legacy persisted uncertain-send text so old entries never keep stale Sent-folder advice.
+    const result = raw.outcome === "uncertain" ? { ...raw, detail: UNCERTAIN_SEND_DETAIL } : raw;
     const answeredRef = replyToRef && existing.replyToRef !== replyToRef ? existing.replyToRef : undefined;
     if (request && existing.request && existing.request !== request) return reusedKey(result, answeredRef);
     if (!answeredRef) return { ...result, deduplicated: true };
-    return { ...result, deduplicated: true, reply_to_ref: answeredRef, detail: [result.detail, MAY_HAVE_MOVED].filter(Boolean).join(" ") };
+    const movedDetail =
+      result.outcome === "uncertain"
+        ? `${UNCERTAIN_SEND_DETAIL} ${MAY_HAVE_MOVED_CORE} ${MAY_HAVE_MOVED_RETRY}`
+        : [result.detail, MAY_HAVE_MOVED].filter(Boolean).join(" ");
+    return { ...result, deduplicated: true, reply_to_ref: answeredRef, detail: movedDetail };
   }
 
   reserve(input: ReserveInput): Reservation {
     if (!IDEMPOTENCY_KEY_PATTERN.test(input.idempotencyKey)) {
-      throw new ReadableRefusal(
-        "idempotency key is invalid: use 8 to 128 ASCII letters, digits, or . _ : -, starting with a letter or digit.",
-      );
+      throw new ReadableRefusal(`idempotency key is invalid: ${IDEMPOTENCY_KEY_FORMAT}`);
     }
     const entryKey = `${input.grantId}:${input.idempotencyKey}`;
     const previous = this.previousResult(input.grantId, input.idempotencyKey, input.request, input.replyToRef);

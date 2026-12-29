@@ -28,6 +28,7 @@ const mailbox = vi.hoisted(() => ({
   closeAfterDownloads: Number.POSITIVE_INFINITY,
   hang: undefined as "connect" | "search" | "logout" | undefined,
   uidValidity: 7n,
+  moved: 0,
 }));
 const never = () => new Promise<never>(() => {});
 
@@ -50,8 +51,20 @@ vi.mock("imapflow", async () => ({
       this.usable = false;
       this.#fail?.(new Error("connection closed"));
     }
+    capabilities = new Map<string, boolean>();
     async getMailboxLock() {
       return { release() {} };
+    }
+    async list() {
+      return [
+        { path: "INBOX", name: "INBOX", flags: new Set<string>() },
+        { path: "Archive", name: "Archive", flags: new Set<string>() },
+        { path: "Trash", name: "Trash", specialUse: "\\Trash", flags: new Set(["\\Trash"]) },
+      ];
+    }
+    async messageMove() {
+      mailbox.moved += 1;
+      return { uidValidity: mailbox.uidValidity, uidMap: new Map([[1, 2]]) };
     }
     async search() {
       // The real client answers false when the connection fails during a search.
@@ -177,6 +190,7 @@ beforeEach(() => {
   mailbox.closeAfterDownloads = Number.POSITIVE_INFINITY;
   mailbox.hang = undefined;
   mailbox.uidValidity = 7n;
+  mailbox.moved = 0;
 });
 afterEach(async () => {
   await Promise.all(parsers.splice(0).map((parser) => parser.close()));
@@ -372,7 +386,7 @@ describe("Messages that cannot be read", () => {
     await expect(attempt()).rejects.toThrow("was not found");
   });
 
-  it("returns an agent-readable refusal without downloading when mailbox UIDVALIDITY changes", async () => {
+  it("returns an agent-readable refusal without downloading or moving when mailbox UIDVALIDITY changes", async () => {
     mailbox.messages.set(1, { source: plain("first") });
     const { messages, provider } = setup();
     const { messages: found } = (await messages("search")) as unknown as SearchResult;
@@ -383,12 +397,15 @@ describe("Messages that cannot be read", () => {
     for (const attempt of [
       () => provider.read({ folder: "INBOX", messageRef }),
       () => provider.downloadAttachment({ folder: "INBOX", messageRef, attachmentRef }),
+      () => provider.move({ fromFolder: "INBOX", toFolder: "Archive", messageRef }),
+      () => provider.trash({ folder: "INBOX", messageRef }),
     ]) {
       const error = await attempt().catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(ReadableRefusal);
       expect(messageForAgents(error)).toContain("identity changed");
     }
     expect(mailbox.downloaded).toHaveLength(before);
+    expect(mailbox.moved).toBe(0);
   });
 
   it("does not inline cid images into HTML or mark a short HTML message as truncated", async () => {

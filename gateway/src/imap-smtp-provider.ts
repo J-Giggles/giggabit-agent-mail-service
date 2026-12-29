@@ -456,11 +456,15 @@ export function isAutomaticResponse(headers: Record<string, string[]>, from = ""
   );
 }
 
-/** Checks the size before the download, and again after it in case the server reported it wrongly. */
-async function fetchSource(client: ImapFlow, reference: MessageReferencePayload): Promise<{ source: Buffer; arrivedAt?: string }> {
+function assertUidValidity(client: ImapFlow, reference: MessageReferencePayload): void {
   if (currentUidValidity(client).toString() !== reference.uidValidity) {
     throw new ReadableRefusal("message reference expired because the mailbox identity changed. Search again.");
   }
+}
+
+/** Checks the size before the download, and again after it in case the server reported it wrongly. */
+async function fetchSource(client: ImapFlow, reference: MessageReferencePayload): Promise<{ source: Buffer; arrivedAt?: string }> {
+  assertUidValidity(client, reference);
   // The client also answers without a message when the connection ends. That says nothing about the message.
   const notFound = () => {
     assertConnected(client);
@@ -797,9 +801,7 @@ export class ImapSmtpProvider implements MailboxProvider {
       const reference = parseMessageReference(input.messageRef, input.fromFolder);
       const lock = await client.getMailboxLock(input.fromFolder);
       try {
-        if (currentUidValidity(client).toString() !== reference.uidValidity) {
-          throw new Error("message reference expired because the mailbox identity changed");
-        }
+        assertUidValidity(client, reference);
         const result = await client.messageMove(reference.uid, input.toFolder, { uid: true });
         if (!result) throw new Error("message could not be moved");
         const destinationUid = result.uidMap?.get(reference.uid);
@@ -825,9 +827,7 @@ export class ImapSmtpProvider implements MailboxProvider {
       const reference = parseMessageReference(input.messageRef, input.folder);
       const lock = await client.getMailboxLock(input.folder);
       try {
-        if (currentUidValidity(client).toString() !== reference.uidValidity) {
-          throw new Error("message reference expired because the mailbox identity changed");
-        }
+        assertUidValidity(client, reference);
         const result = await client.messageMove(reference.uid, trashFolder, { uid: true });
         if (!result) throw new Error("message could not be moved to trash");
         const destinationUid = result.uidMap?.get(reference.uid);
