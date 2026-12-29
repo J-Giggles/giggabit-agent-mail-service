@@ -55,7 +55,10 @@ notes.
 - accept full-length IMAP attachment references in quarantine, which previously
   refused references over 128 characters, so that downloads and previews from
   ordinary mailboxes work;
-- let agents discard a downloaded attachment, which frees its space in quarantine;
+- let agents discard a downloaded attachment, which frees its space in quarantine,
+  clarify quarantine-full advice when other runs hold space, report synchronous
+  attachment-check fork failures as busy with late-error protection, and re-check
+  run/identity expiry after attachment downloads before scanning;
 - send no reply for a run that ended while the gateway was reading the original
   message;
 - tell agents why a message cannot be read or a send was refused (including malformed

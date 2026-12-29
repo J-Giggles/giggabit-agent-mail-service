@@ -585,6 +585,10 @@ describe("Messages that cannot be read", () => {
   it("claims nothing for a run that ends while the message is read", async () => {
     mailbox.messages.set(1, { source: plain("Sign in", "https://example.invalid/login") });
     const { gateway } = setup();
+    // Ending between search and read skips the read download altogether.
+    await expect(claimMagicLink(gateway, () => mailbox.downloaded.length >= 1)).rejects.toThrow("the run has ended");
+    expect(mailbox.downloaded).toHaveLength(1);
+    mailbox.downloaded = [];
     // The first download belongs to the search, the second to the read.
     await expect(claimMagicLink(gateway, () => mailbox.downloaded.length >= 2)).rejects.toThrow("the run has ended");
     await expect(claimMagicLink(gateway)).resolves.toMatchObject({ action: "claim" });

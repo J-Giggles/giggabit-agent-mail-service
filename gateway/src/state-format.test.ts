@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
@@ -205,6 +205,21 @@ describe("Built admin command", () => {
     expect(built).toContain(`"${LABELS.july}"`);
     expect(built).toContain(`"${LABELS.public}"`);
   });
+
+  it("checks an attachment through the compiled .js check process", async () => {
+    const { ProcessAttachmentChecker } = await import(pathToFileURL(join(build, "attachment-checker.js")).href) as typeof import("./attachment-checker.js");
+    const checker = new ProcessAttachmentChecker();
+    await expect(checker.check({
+      filename: "table.csv",
+      contentType: "text/csv",
+      content: Buffer.from("a,b\n1,2\n"),
+    })).resolves.toMatchObject({ contentType: "text/csv", spreadsheetFormulaRisk: false });
+    await expect(checker.check({
+      filename: "table.csv",
+      contentType: "text/csv",
+      content: Buffer.from([0x00, 0x01, 0x02]),
+    })).rejects.toMatchObject({ reason: "invalid_content" });
+  }, 20_000);
 
   it("runs when started through a symlink", async () => {
     const { directory } = await setup();
