@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createCipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { deriveAuditKey } from "./audit-key.js";
 import { revokeMailboxGrant } from "./grant-revocation.js";
+import { checkState } from "./state-check.js";
 import { lockState, StateInUseError } from "./state-lock.js";
 import { CredentialVault } from "./vault.js";
 
@@ -323,6 +324,52 @@ describe("Built admin command", () => {
     const { status, stdout } = await admin(state.directory, "check-state", ...options);
     expect(status).toBe(1);
     expect(JSON.parse(stdout)).toMatchObject({ ok: false, problems: expect.arrayContaining([problem]) });
+  });
+
+  it("checks operator policy content as well as file permissions in checkState", async () => {
+    const { directory, open } = await setup();
+    const operatorConfig = join(directory, "operator.json");
+    const exportConfig = join(directory, "attachment-export.json");
+    const policyOwnerUid = process.getuid?.() ?? 0;
+    const vault = open();
+    try {
+      await writeFile(operatorConfig, "{}", { mode: 0o640 });
+      await chmod(operatorConfig, 0o640);
+      await writeFile(exportConfig, JSON.stringify({ enabled: true, grant_ids: ["a"] }), { mode: 0o640 });
+      await chmod(exportConfig, 0o640);
+      // Positive control: valid policies with trusted owner and mode pass cleanly.
+      await expect(checkState(vault, directory, { operatorConfig, policyOwnerUid })).resolves.toMatchObject({
+        ok: true,
+        problems: [],
+      });
+
+      // Broken export policy content fails operator_policy even when permissions are trusted.
+      await writeFile(exportConfig, "{", { mode: 0o640 });
+      await chmod(exportConfig, 0o640);
+      await expect(checkState(vault, directory, { operatorConfig, policyOwnerUid })).resolves.toMatchObject({
+        ok: false,
+        problems: ["operator_policy"],
+      });
+
+      // Broken operator policy content fails operator_policy even when permissions are trusted.
+      await rm(exportConfig);
+      await writeFile(operatorConfig, "{", { mode: 0o640 });
+      await chmod(operatorConfig, 0o640);
+      await expect(checkState(vault, directory, { operatorConfig, policyOwnerUid })).resolves.toMatchObject({
+        ok: false,
+        problems: ["operator_policy"],
+      });
+
+      // Valid JSON with group-writable mode fails operator_policy.
+      await writeFile(operatorConfig, "{}", { mode: 0o660 });
+      await chmod(operatorConfig, 0o660);
+      await expect(checkState(vault, directory, { operatorConfig, policyOwnerUid })).resolves.toMatchObject({
+        ok: false,
+        problems: ["operator_policy"],
+      });
+    } finally {
+      vault.close();
+    }
   });
 
   it("does not adopt July when anything else is wrong", async () => {

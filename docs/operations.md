@@ -209,11 +209,14 @@ A search returns the other matches and lists the rest under `skipped`, with
 `time_limit`, `busy`, or `unavailable`. The last means that the mail server did
 not return the message, for example because it was just deleted. A search fails
 as a whole when the connection to the mail server is lost. Moving or trashing a skipped message still works. A
-magic-link claim fails when its search skips any message.
+magic-link claim fails when its search skips a message that arrived at or after
+`request_time` (or has no known arrival time), or when more than 100 messages
+arrived since `request_time`.
 
 Audit records name the action and reason, for example
-`messages.search.skipped.too_large` or `messages.read.refused.unparseable`, with
-a hashed message reference. A search that found the gateway too busy is
+`messages.search.skipped.too_large`, `messages.read.refused.unparseable`, or
+`magic_link.claim.refused.search_limited`, with a hashed message reference when
+one applies. A search that found the gateway too busy is
 `messages.search.refused.busy`. The agent reads the reason of a refusal, too.
 
 ## Recipients

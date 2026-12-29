@@ -16,12 +16,17 @@ notes.
   a warning when the message is unusual;
 - match magic links by parsed sender and by the mail server's arrival time, and
   say so when an operator has not turned them on for a mailbox;
-- harden magic-link claims and operator policy loading: require root-owned,
-  root-only-writable policy files and directories, accept `magic_link.enabled: false`
-  with existing `rules`, require a time zone in `request_time`, ignore
-  pre-request messages even when unreadable or truncated, search beyond the
-  newest 100 folder messages using arrival times, and report when the search
-  limit is reached;
+- **breaking:** harden magic-link claims and operator policy loading: require
+  root-owned, root-only-writable policy files, parent directory, and ancestor
+  directories (not symlinks), accept `magic_link.enabled: false` with existing
+  `rules`, require an explicit time zone in `request_time`, ignore pre-request
+  messages even when unreadable or truncated, search beyond the newest 100
+  folder messages using arrival times, and report when more than 100 post-request
+  messages trigger the search limit. Migration: before upgrading, replace any
+  policy symlinks with regular files, ensure `/etc/giggabit-agent-mail-service`
+  is owned by `root` with mode `0750`, set `operator.json` and
+  `attachment-export.json` (when present) to `root` ownership with mode `0640`,
+  and pass timezone-qualified ISO 8601 values for `request_time`;
 - refuse replies to mailing lists and to messages without a return address, which
   were not recognised before;
 - tell agents in the magic-link skill to stop when the capability is off, and to

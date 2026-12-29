@@ -112,10 +112,10 @@ describe("Operator Configuration file seam", () => {
     ]) {
       await expect(read(invalid)).rejects.toThrow("operator configuration is invalid");
     }
-    // A file that cannot be read is a mistake, not the same as no file.
+    // A non-regular file is a mistake, not the same as no file.
     await rm(exportPath);
     await mkdir(exportPath);
-    await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+    await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is not trusted: check owner, mode, and symlinks");
   });
 
   it("keeps the export policy out of the file that older versions read", async () => {
@@ -131,41 +131,42 @@ describe("Operator Configuration file seam", () => {
     const directory = join(base, "policy");
     const path = join(directory, "operator.json");
     const exportPath = join(directory, "attachment-export.json");
+    const untrusted = "operator configuration is not trusted: check owner, mode, and symlinks";
     try {
       await mkdir(directory, { mode: 0o750 });
       await chmod(directory, 0o750);
       await writeSafe(path, "{}");
 
-      // Default requires root (uid 0); a non-root owner is refused.
+      // Default requires root (uid 0); a non-root owner is refused with the trust error.
       if (currentUid !== 0) {
-        await expect(readOperatorConfig(path)).rejects.toThrow("operator configuration is invalid");
+        await expect(readOperatorConfig(path)).rejects.toThrow(untrusted);
       }
-      await expect(readOperatorConfig(path, { ownerUid: currentUid + 1 })).rejects.toThrow("operator configuration is invalid");
+      await expect(readOperatorConfig(path, { ownerUid: currentUid + 1 })).rejects.toThrow(untrusted);
       await expect(readOperatorConfig(path, { ownerUid: currentUid })).resolves.toEqual({});
 
       // Group-writable or world-writable operator.json is refused.
       for (const mode of [0o660, 0o642, 0o666]) {
         await chmod(path, mode);
-        await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+        await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
       }
       await chmod(path, 0o640);
 
       // Group-writable, world-writable, or sticky-writable parent directory is refused.
       for (const mode of [0o770, 0o752, 0o1777]) {
         await chmod(directory, mode);
-        await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+        await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
       }
       await chmod(directory, 0o750);
 
       // Writable ancestor directory (without sticky bit) is refused.
       await chmod(base, 0o770);
-      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
       await chmod(base, 0o700);
 
       // Symlink parent directory is refused.
       const dirLink = join(base, "policy-link");
       await symlink(directory, dirLink);
-      await expect(readOperatorConfig(join(dirLink, "operator.json"), { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+      await expect(readOperatorConfig(join(dirLink, "operator.json"), { ownerUid: currentUid })).rejects.toThrow(untrusted);
 
       // Symlink ancestor above the policy directory is allowed only when the real target hierarchy is also trusted.
       const realRoot = join(base, "real-root");
@@ -178,7 +179,7 @@ describe("Operator Configuration file seam", () => {
       await symlink(realRoot, ancestorLink);
       await expect(readOperatorConfig(join(ancestorLink, "policy", "operator.json"), { ownerUid: currentUid })).resolves.toEqual({});
       await chmod(realRoot, 0o770);
-      await expect(readOperatorConfig(join(ancestorLink, "policy", "operator.json"), { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+      await expect(readOperatorConfig(join(ancestorLink, "policy", "operator.json"), { ownerUid: currentUid })).rejects.toThrow(untrusted);
       await chmod(realRoot, 0o750);
 
       // Symlink operator.json is refused.
@@ -186,7 +187,7 @@ describe("Operator Configuration file seam", () => {
       await writeSafe(realPolicy, "{}");
       await rm(path);
       await symlink(realPolicy, path);
-      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
       await rm(path);
       await writeSafe(path, "{}");
 
@@ -196,16 +197,29 @@ describe("Operator Configuration file seam", () => {
         attachmentExportPolicy: { grantIds: ["test-grant"] },
       });
       await chmod(exportPath, 0o660);
-      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
       await chmod(exportPath, 0o642);
-      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
       await rm(exportPath);
       await symlink(realPolicy, exportPath);
-      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
+      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
       await rm(exportPath);
       await symlink(join(base, "missing.json"), exportPath);
+      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
+      await rm(exportPath);
+
+      // Unreadable policy file (EACCES) surfaces the trust error when run as non-root.
+      if (currentUid !== 0) {
+        await chmod(path, 0o000);
+        await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
+        await chmod(path, 0o640);
+      }
+
+      // Oversized regular policy file surfaces invalid configuration rather than trust error.
+      await writeSafe(path, `{"magic_link":{"enabled":false},"pad":"${"a".repeat(1024 * 1024)}"}`);
       await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
     } finally {
+      await chmod(path, 0o640).catch(() => undefined);
       await chmod(base, 0o700).catch(() => undefined);
       await chmod(directory, 0o700).catch(() => undefined);
       await rm(base, { recursive: true, force: true });
