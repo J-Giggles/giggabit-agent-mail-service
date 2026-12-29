@@ -14,7 +14,7 @@ import { ProcessAttachmentChecker, type AttachmentChecker } from "./attachment-c
 import { AttachmentExportRefusal, type ExportableAttachment } from "./attachment-export.js";
 import type { AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
-import { ReadableRefusal, SendOutcomeUnknownError } from "./provider.js";
+import { FolderCreateRefusal, ReadableRefusal, SendOutcomeUnknownError } from "./provider.js";
 import type { MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
 import { MISLEADING_NAME, recipientAddress, type SenderInfo } from "./recipients.js";
 import { QuarantineRefusal, type AttachmentContentScanner, type AttachmentQuarantine } from "./quarantine.js";
@@ -365,7 +365,13 @@ export class HostMailGateway {
       if (input.action === "create") {
         if (!provider.ensureFolder) throw new Error("mailbox provider does not support creating folders");
         const folder = requiredString(input, "folder");
-        provider.validateFolderCreate?.(folder);
+        try {
+          provider.validateFolderCreate?.(folder);
+        } catch (error) {
+          const reason = error instanceof FolderCreateRefusal ? `.${error.reason}` : "";
+          await this.#record(principal, grantId, `folders.create.refused${reason}`);
+          throw error;
+        }
         this.#circuitBreaker.reserveFolderCreation(grantId);
         await this.#record(principal, grantId, "folders.create.requested", folder);
         let resolvedFolder: string;

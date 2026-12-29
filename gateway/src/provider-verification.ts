@@ -4,7 +4,7 @@ import { HostMailGateway } from "./gateway.js";
 import type { GatewayAuditEvent } from "./gateway.js";
 import type { MailCircuitBreaker } from "./circuit-breaker.js";
 import type { AgentPrincipal } from "./identity.js";
-import { findFolder, FolderCreateRefusal, type MailMessageDetail, type MailboxProvider } from "./provider.js";
+import { findFolder, FolderCreateRefusal, type MailFolder, type MailMessageDetail, type MailboxProvider } from "./provider.js";
 
 const TEST_FOLDER = "Agent Gateway Test";
 
@@ -183,17 +183,13 @@ export class ProviderVerificationHarness {
     }
 
     const selectablePaths = new Set(folders.map((folder) => folder.path));
-    let hasDrafts = Boolean(findFolder(folders, "drafts") ?? folders.find((folder) => folder.path === "Drafts"));
-    let hasTrash = Boolean(findFolder(folders, "trash") ?? folders.find((folder) => folder.path === "Trash"));
-    if (!hasDrafts || !hasTrash) {
-      const allFolders = await this.#provider.listFolders();
-      const fallbackDrafts = findFolder(allFolders, "drafts");
-      const fallbackTrash = findFolder(allFolders, "trash");
-      hasDrafts ||= Boolean(fallbackDrafts && selectablePaths.has(fallbackDrafts));
-      hasTrash ||= Boolean(fallbackTrash && selectablePaths.has(fallbackTrash));
+    let allFolders: MailFolder[] | undefined;
+    for (const [role, fallback] of [["drafts", "Drafts"], ["trash", "Trash"]] as const) {
+      if (findFolder(folders, role)) continue;
+      allFolders ??= await this.#provider.listFolders();
+      const target = findFolder(allFolders, role) ?? fallback;
+      if (!selectablePaths.has(target)) throw new VerificationTestFolderError(fallback);
     }
-    if (!hasDrafts) throw new VerificationTestFolderError("Drafts");
-    if (!hasTrash) throw new VerificationTestFolderError("Trash");
     try {
       const testFolder = await gateway.callTool(principal, "folders", {
         action: "create", grant_id: this.#provider.grant.grantId, folder: TEST_FOLDER,

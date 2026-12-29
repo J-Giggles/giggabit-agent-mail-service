@@ -13,12 +13,14 @@ notes.
   service export policy/scanner wiring, OAuth token refresh timeouts, and
   provider verification handling of uncertain sends and skipped search results;
 - add folder creation follow-ups: validate folder names and provider support
-  before counting against the 10-per-minute folder creation limit, state in the
-  `folders` tool description and refusal that password mailboxes do not support
-  folder creation, treat `NAMESPACE` `NO` refusals as temporary retries instead
-  of unsupported servers, allow selectable `Drafts`/`Trash` fallback folders in
-  `admin verify` (matching normal draft/trash behavior), and remove unreachable
-  namespace-shape checks and the obsolete ImapFlow `listOnly` cast;
+  before counting against the 10-per-minute folder creation limit (recording
+  `folders.create.refused` / `folders.create.refused.*` metadata-only audit
+  events without consuming quota), state in the `folders` tool description and
+  refusal that password mailboxes do not support folder creation, treat
+  `NAMESPACE` `NO` refusals as temporary retries instead of unsupported servers,
+  resolve selectable `Drafts`/`Trash` folders in `admin verify` in the same
+  order as normal draft/trash behavior, and remove unreachable namespace-shape
+  checks and the obsolete ImapFlow `listOnly` cast;
 - update `cross-spawn`, `domutils`, `hono`, and `vite` to clear published
   security advisories;
 - parse messages in separate processes with size, time, and memory limits,
