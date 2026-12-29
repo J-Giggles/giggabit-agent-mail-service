@@ -171,6 +171,8 @@ interface ReserveInput {
 
 export type Reservation = { status: "reserved" } | { status: "duplicate"; result: Record<string, unknown> };
 
+const UNCERTAIN_SEND_DETAIL = "The mail server may have accepted this message. A Sent folder without it proves nothing, because not every provider stores one. Ask the recipient or the operator before sending it again.";
+
 /** Answer for a send that may or may not have happened. Repeating its key returns this and never sends. */
 export function uncertainSend(grantId: string, action: "new" | "reply"): Record<string, unknown> {
   return {
@@ -178,7 +180,7 @@ export function uncertainSend(grantId: string, action: "new" | "reply"): Record<
     grant_id: grantId,
     success: false,
     outcome: "uncertain",
-    detail: "The mail server may have accepted this message. A Sent folder without it proves nothing, because not every provider stores one. Ask the recipient or the operator before sending it again.",
+    detail: UNCERTAIN_SEND_DETAIL,
     deduplicated: false,
   };
 }
@@ -252,13 +254,15 @@ export class MailCircuitBreaker {
   previousResult(grantId: string, idempotencyKey: string, request?: string, replyToRef?: string): Record<string, unknown> | undefined {
     const existing = this.#idempotency.get(`${grantId}:${idempotencyKey}`);
     if (!existing) return undefined;
-    const result = existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
+    const raw = existing.result ?? uncertainSend(grantId, existing.replyToRef ? "reply" : "new");
+    // Refresh legacy persisted uncertain-send text so old entries never keep stale Sent-folder advice.
+    const result = raw.outcome === "uncertain" ? { ...raw, detail: UNCERTAIN_SEND_DETAIL } : raw;
     const answeredRef = replyToRef && existing.replyToRef !== replyToRef ? existing.replyToRef : undefined;
     if (request && existing.request && existing.request !== request) return reusedKey(result, answeredRef);
     if (!answeredRef) return { ...result, deduplicated: true };
     const movedDetail =
-      typeof result.detail === "string" && result.detail.includes("proves nothing")
-        ? `${result.detail} ${MAY_HAVE_MOVED_CORE} ${MAY_HAVE_MOVED_RETRY}`
+      result.outcome === "uncertain"
+        ? `${UNCERTAIN_SEND_DETAIL} ${MAY_HAVE_MOVED_CORE} ${MAY_HAVE_MOVED_RETRY}`
         : [result.detail, MAY_HAVE_MOVED].filter(Boolean).join(" ");
     return { ...result, deduplicated: true, reply_to_ref: answeredRef, detail: movedDetail };
   }
