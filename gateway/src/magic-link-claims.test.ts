@@ -730,6 +730,7 @@ describe("Magic-link claim gateway seam", () => {
   });
 
   it("supports the early capability check via release with an unknown claim ID without reading mail", async () => {
+    const listFolders = vi.fn(async () => []);
     const search = vi.fn(async () => []);
     const read = vi.fn(async () => {
       throw new Error("should not read mail");
@@ -739,7 +740,7 @@ describe("Magic-link claim gateway seam", () => {
     });
     const provider: MailboxProvider = {
       grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
-      listFolders: async () => [],
+      listFolders,
       search,
       read,
       trash,
@@ -761,7 +762,6 @@ describe("Magic-link claim gateway seam", () => {
     expect(allowedError).toBeInstanceOf(Error);
     expect((allowedError as Error).message).toBe("magic link claim was not found");
     expect(messageForAgents(allowedError)).toBe("Mail gateway operation failed.");
-    expect(allowedEvents).toEqual([]);
 
     // Unknown mailbox grant: produces the same generic agent failure, so the early check cannot tell it from an allowed one.
     const unknownError = await allowedGateway
@@ -770,6 +770,7 @@ describe("Magic-link claim gateway seam", () => {
     expect(unknownError).toBeInstanceOf(Error);
     expect((unknownError as Error).message).toBe("mailbox grant was not found");
     expect(messageForAgents(unknownError)).toBe("Mail gateway operation failed.");
+    expect(allowedEvents).toEqual([]);
 
     // Connected mailbox without a magic-link policy (while another mailbox is allowed): returns disabled and reads no mail.
     const disabledEvents: string[] = [];
@@ -780,6 +781,7 @@ describe("Magic-link claim gateway seam", () => {
       },
       magicLinkPolicy: { rules: [{ ...magicLinkPolicy.rules[0]!, grantId: "mailbox-2" }] },
     });
+    expect(disabledGateway.magicLinkEnabled).toBe(true);
     await expect(
       disabledGateway.callTool(principal, "magic_link", { action: "release", grant_id: "mailbox-1", claim_id: "probe-claim-id" }),
     ).resolves.toEqual({
@@ -790,6 +792,7 @@ describe("Magic-link claim gateway seam", () => {
       detail: expect.stringContaining("turned off"),
     });
     expect(disabledEvents).toEqual(["magic_link.refused.disabled"]);
+    expect(listFolders).not.toHaveBeenCalled();
     expect(search).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
     expect(trash).not.toHaveBeenCalled();

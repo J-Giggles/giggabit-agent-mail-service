@@ -138,6 +138,7 @@ describe("system package templates", () => {
       "authenticated_consume_failed",
       "capability_off",
       "claim_failed",
+      "invalid_link_rejected",
       "wrong_account",
       "wrong_account_signout_failed",
       "released_after_failure",
@@ -145,18 +146,24 @@ describe("system package templates", () => {
     ]) {
       expect(skill).toContain(`- \`${label}\`:`);
     }
-    // Three-way account check: only not-signed-in may be retried; another/unknown account signs out, releases, and never retries.
-    expect(skill).toMatch(/three results/);
-    expect(skill).toMatch(/another or unknown account/);
-    expect(skill).toMatch(/not signed in/);
-    expect(skill).toMatch(/For \*\*another or unknown account\*\*, sign out, call `magic_link release`, and never retry/);
-    expect(skill).toMatch(/`authenticated_and_consumed` only when `consume` also succeeds/);
+    // Three-way account check: only not-signed-in may be retried; another/unknown account signs out, confirms sign-out, releases, and never retries.
+    expect(skill).toMatch(/three\s+results/);
+    expect(skill).toMatch(/another\s+or\s+unknown\s+account/);
+    expect(skill).toMatch(/browser's\s+signed-in\s+state\s+cannot\s+be\s+confirmed/);
+    expect(skill).toMatch(/Only\s+\*\*not\s+signed\s+in\*\*[\s\S]*?may\s+be\s+retried/);
+    expect(skill).toMatch(/For\s+\*\*another\s+or\s+unknown\s+account\*\*,\s+sign\s+out,\s+confirm\s+the\s+browser\s+is\s+signed\s+out,\s+call\s+`magic_link\s+release`,\s+and\s+never\s+retry/);
+    expect(skill).toMatch(/if\s+sign-out\s+fails\s+or\s+cannot\s+be\s+confirmed,\s+emit\s+`wrong_account_signout_failed`/);
+    expect(skill).toMatch(/`authenticated_and_consumed`\s+only\s+when\s+`consume`\s+also\s+succeeds/);
+    expect(skill).toMatch(/`authenticated_consume_failed`\s+and\s+do\s+not\s+retry/);
+    expect(skill).toMatch(/emit\s+`invalid_link_rejected`/);
     // Early check: probes via release with a made-up claim ID before requesting a link, reads no mail, and notes unknown-grant ambiguity.
-    expect(skill.indexOf("Check that the capability is on")).toBeGreaterThan(0);
-    expect(skill.indexOf("Check that the capability is on")).toBeLessThan(skill.indexOf("Submit one request only"));
-    expect(skill).toMatch(/Call `magic_link release` with the\s+Grant ID and a claim ID that you made up/);
-    expect(skill).toMatch(/cannot tell an unknown or closed mailbox grant from an allowed one/);
-    expect(skill).toMatch(/This call reads\s+no mail/);
+    const checkIndex = skill.search(/Check\s+that\s+the\s+capability\s+is\s+on/);
+    const submitIndex = skill.search(/Submit\s+one\s+request\s+only/);
+    expect(checkIndex).toBeGreaterThan(0);
+    expect(submitIndex).toBeGreaterThan(checkIndex);
+    expect(skill).toMatch(/Call\s+`magic_link\s+release`\s+with\s+the\s+Grant\s+ID\s+and\s+a\s+claim\s+ID\s+that\s+you\s+made\s+up/);
+    expect(skill).toMatch(/cannot\s+tell\s+an\s+unknown,\s+revoked,\s+or\s+closed-to-agents\s+mailbox\s+grant\s+from\s+an\s+allowed\s+one/);
+    expect(skill).toMatch(/This\s+call\s+reads\s+no\s+mail/);
   });
 
   it("packages the loopback-only staging harness entrypoint and workflow contract", async () => {

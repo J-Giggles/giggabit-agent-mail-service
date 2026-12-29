@@ -55,31 +55,37 @@ not authorize. Pause for owner input when any precondition is missing.
    Grant ID and a claim ID that you made up. If the tool is missing or the result is
    `outcome: "disabled"`, report `capability_off` and stop. The general failure
    `Mail gateway operation failed.` is expected here and does not mean that it is off, but this
-   early check cannot tell an unknown or closed mailbox grant from an allowed one. This call reads
+   early check cannot tell an unknown, revoked, or closed-to-agents mailbox grant from an allowed
+   one (and checks grant-level enablement only, not sender or hostname allowlists). This call reads
    no mail.
 3. Navigate to the owner-authorized request page. Confirm the visible application and exact origin.
 4. Record the UTC request time as an ISO 8601 timestamp with an explicit time zone (for example
-   ending in `Z`) in ephemeral task state immediately before submitting the dedicated alias. Submit
-   one request only.
+   ending in `Z`) in ephemeral task state immediately before submitting the dedicated alias.
+   Submit one request only.
 5. Start one fresh `functions.exec` isolate. Within it:
    - Generate a non-extractable 2048-bit RSA-OAEP/SHA-256 private key and export only the SPKI public key.
    - Find the installed `magic_link` MCP tool from `ALL_TOOLS` and call `claim` with the Grant ID,
      Inbox folder, unique attempt ID, request time, recipient alias, exact sender, exact hostname,
      and public key.
-   - Retry only a missing-message result with the same correlation fields, using a bounded wait.
-     Do not retry ambiguity, identity, hostname, authorization, search-limit, or ownership failures.
-     If no claim succeeds, emit `claim_failed` and stop (there is no claim to release).
+   - If the `magic_link` tool is missing or `claim` returns `outcome: "disabled"`, emit
+     `capability_off` and stop. Retry only a missing-message result with the same correlation fields,
+     using a bounded wait. Do not retry ambiguity, identity, hostname, authorization, search-limit,
+     or ownership failures. If no claim succeeds for any other reason, emit `claim_failed` and stop
+     (there is no claim to release).
    - Require `RSA-OAEP-256+A256GCM`; unwrap `encrypted_key`, then decrypt `ciphertext` with AES-GCM
      using `iv` and `auth_tag`.
    - Parse the decrypted value as a URL. Require protocol `https:` and an exact, case-insensitive
      hostname match. Reject credentials, fragments, or any second candidate.
+   - Catch any algorithm, decryption, or URL-validation failure inside the isolate without letting
+     exception or URL text escape, attempt `magic_link release` (best effort), never retry the
+     rejected link, and emit `invalid_link_rejected`.
    - Call the collaborative browser's `preview_navigate` from inside the isolate. Never return the
      URL or nested navigation result.
    - Inspect the resulting browser state inside the isolate and classify the account check into
      exactly one of three results (never returning page content):
      - **expected account**: the page confirms the expected test account is signed in;
-     - **another or unknown account**: a different account is signed in, or someone is signed in
-       whose identity cannot be confirmed; or
+     - **another or unknown account**: a different account is signed in, someone is signed in
+       whose identity cannot be confirmed, or the browser's signed-in state cannot be confirmed; or
      - **not signed in**: the browser is confirmed not signed in.
      Only **not signed in** (including a failed navigation where you confirmed the browser is still
      not signed in) may be retried.
@@ -87,9 +93,10 @@ not authorize. Pause for owner input when any precondition is missing.
      marks the attempt consumed and recoverably trashes the test message. Emit
      `authenticated_and_consumed` only when `consume` also succeeds; if `consume` fails, emit
      `authenticated_consume_failed` and do not retry the sign-in.
-   - For **another or unknown account**, sign out, call `magic_link release`, and never retry. Emit
-     `wrong_account` if sign-out succeeded, or `wrong_account_signout_failed` if sign-out failed
-     (even if `release` succeeded or failed).
+   - For **another or unknown account**, sign out, confirm the browser is signed out, call
+     `magic_link release`, and never retry. Emit `wrong_account` only when sign-out is confirmed;
+     if sign-out fails or cannot be confirmed, emit `wrong_account_signout_failed` (even if
+     `release` succeeded or failed).
    - For **not signed in** (including a failed navigation where you confirmed the browser is still
      not signed in), call `magic_link release` so a controlled retry with a new link is possible.
      Emit `released_after_failure` if `release` succeeded, or `release_failed` if `release` failed.
@@ -98,12 +105,14 @@ not authorize. Pause for owner input when any precondition is missing.
      - `authenticated_consume_failed`: the expected test account is signed in, but `consume` failed. Do not retry; ask the owner to check or trash the test message.
      - `capability_off`: the operator has not allowed this mailbox. Ask the owner to sign in.
      - `claim_failed`: no claim succeeded (timeout, correlation, policy, or search-limit failure). No claim is held.
-     - `wrong_account`: another or unknown account was signed in, sign-out succeeded, and the attempt was stopped. Never retry, and tell the owner at once.
-     - `wrong_account_signout_failed`: another or unknown account was signed in and signing out failed. Never retry, and tell the owner immediately.
+     - `invalid_link_rejected`: the claimed envelope or URL failed decryption or validation inside the isolate (best-effort release attempted). Do not retry the rejected link.
+     - `wrong_account`: another or unknown account (or unconfirmable signed-in state) was detected, sign-out was confirmed, and the attempt was stopped. Never retry, and tell the owner at once.
+     - `wrong_account_signout_failed`: another or unknown account (or unconfirmable signed-in state) was detected and sign-out failed or could not be confirmed. Never retry, and tell the owner immediately.
      - `released_after_failure`: the browser was confirmed not signed in, and the claim was released so a retry with a new link is possible.
      - `release_failed`: the browser was confirmed not signed in, and the claim could not be released.
-6. Confirm the browser remains signed in at a stable, non-bearer application page. Record only the
-   attempt ID, expected hostname, result label, and timestamps in Linear.
+6. On `authenticated_and_consumed`, confirm the browser remains signed in at a stable, non-bearer
+   application page. Record only the attempt ID, expected hostname, result label, and timestamps in
+   Linear.
 
 ## Loopback staging harness
 
