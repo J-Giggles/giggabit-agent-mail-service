@@ -180,7 +180,7 @@ export async function readOperatorConfig(
     };
   } catch (error) {
     if (error instanceof OperatorPolicyTrustError) {
-      throw new Error("operator configuration is not trusted: check owner, mode, and symlinks");
+      throw new Error("operator configuration is not trusted: check owner (root:<service-group>), mode, and symlinks");
     }
     throw new Error("operator configuration is invalid");
   }
