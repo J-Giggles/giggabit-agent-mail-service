@@ -1,9 +1,12 @@
-import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { basename, dirname, join, parse, resolve } from "node:path";
 
 import { z } from "zod";
 
 import { MAX_ATTACHMENT_EXPORT_BYTES, type AttachmentExportPolicy, type MagicLinkPolicy } from "./gateway.js";
+
+const MAX_POLICY_BYTES = 1024 * 1024;
 
 const sender = z.string().trim().min(3).max(320).refine(
   (value) => /^[^\s@]+@[^\s@]+$/.test(value),
@@ -23,7 +26,8 @@ const rule = z.object({
 
 const configSchema = z.object({
   magic_link: z.union([
-    z.object({ enabled: z.literal(false) }).strict(),
+    // Existing rules may stay and are not checked, so that switching magic links off changes one word and always works.
+    z.object({ enabled: z.literal(false), rules: z.unknown().optional() }).strict(),
     z.object({ enabled: z.literal(true), rules: z.array(rule).min(1) }).strict(),
   ]).optional(),
 }).strict();
@@ -49,14 +53,75 @@ export interface OperatorConfig {
   magicLinkPolicy?: MagicLinkPolicy;
 }
 
-async function readExportPolicy(path: string): Promise<AttachmentExportPolicy | undefined> {
-  let text: string;
+export interface ReadOperatorConfigOptions {
+  /** Required UID for policy files and their directory. Production always uses root (0). */
+  ownerUid?: number;
+}
+
+async function assertPathHierarchy(targetDir: string, ownerUid: number, allowSymlinkAncestors: boolean): Promise<void> {
+  const { root } = parse(targetDir);
+  const rest = targetDir.slice(root.length).split("/").filter(Boolean);
+  const prefixes = [root];
+  for (const segment of rest) {
+    prefixes.push(join(prefixes.at(-1)!, segment));
+  }
+  for (let index = 0; index < prefixes.length; index += 1) {
+    const prefix = prefixes[index]!;
+    const isParent = index === prefixes.length - 1;
+    const info = await lstat(prefix);
+    if (isParent) {
+      if (!info.isDirectory() || info.uid !== ownerUid || (info.mode & 0o022) !== 0) {
+        throw new Error("operator configuration directory is not trusted");
+      }
+      continue;
+    }
+    if (info.uid !== 0 && info.uid !== ownerUid) {
+      throw new Error("operator configuration ancestor is not trusted");
+    }
+    if (info.isSymbolicLink()) {
+      if (!allowSymlinkAncestors) throw new Error("operator configuration ancestor is a symlink");
+      continue;
+    }
+    if (!info.isDirectory()) throw new Error("operator configuration ancestor is not a directory");
+    // Ancestors above the policy directory must not be writable by non-root unless sticky (for example /tmp).
+    if ((info.mode & 0o022) !== 0 && (info.mode & 0o1000) === 0) {
+      throw new Error("operator configuration ancestor is writable");
+    }
+  }
+}
+
+async function assertTrustedDirectory(directory: string, ownerUid: number): Promise<string> {
+  const fullDir = resolve(directory);
+  await assertPathHierarchy(fullDir, ownerUid, true);
+  const resolvedDir = await realpath(fullDir);
+  if (resolvedDir !== fullDir) {
+    await assertPathHierarchy(resolvedDir, ownerUid, false);
+  }
+  return resolvedDir;
+}
+
+async function readTrustedPolicyFile(path: string, ownerUid: number, optional = false): Promise<string | undefined> {
+  let handle;
   try {
-    text = await readFile(path, "utf8");
+    handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (optional && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.uid !== ownerUid || (info.mode & 0o022) !== 0 || info.size > MAX_POLICY_BYTES) {
+      throw new Error("operator configuration file is not trusted");
+    }
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readExportPolicy(path: string, ownerUid: number): Promise<AttachmentExportPolicy | undefined> {
+  const text = await readTrustedPolicyFile(path, ownerUid, true);
+  if (text === undefined) return undefined;
   const policy = exportSchema.parse(JSON.parse(text));
   if (!policy.enabled) return undefined;
   return { grantIds: policy.grant_ids, ...(policy.max_bytes === undefined ? {} : { maxBytes: policy.max_bytes }) };
@@ -67,13 +132,20 @@ export function countUnknownExportGrants(policy: AttachmentExportPolicy | undefi
   return [...new Set(policy?.grantIds)].filter((grantId) => !known.includes(grantId)).length;
 }
 
-/** Reads the operator policy, and the export policy in the same directory. */
-export async function readOperatorConfig(path: string | undefined): Promise<OperatorConfig> {
+/** Reads the operator policy, and the export policy in the same directory, only when root controls them. */
+export async function readOperatorConfig(
+  path: string | undefined,
+  options: ReadOperatorConfigOptions = {},
+): Promise<OperatorConfig> {
   if (!path) return {};
+  const ownerUid = options.ownerUid ?? 0;
   try {
-    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    const fullPath = resolve(path);
+    const trustedDir = await assertTrustedDirectory(dirname(fullPath), ownerUid);
+    const text = await readTrustedPolicyFile(join(trustedDir, basename(fullPath)), ownerUid);
+    const value: unknown = JSON.parse(text!);
     const config = configSchema.parse(value);
-    const attachmentExportPolicy = await readExportPolicy(join(dirname(path), EXPORT_POLICY_FILE));
+    const attachmentExportPolicy = await readExportPolicy(join(trustedDir, EXPORT_POLICY_FILE), ownerUid);
     return {
       ...(attachmentExportPolicy ? { attachmentExportPolicy } : {}),
       ...(config.magic_link?.enabled

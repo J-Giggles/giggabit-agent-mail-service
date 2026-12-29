@@ -311,6 +311,12 @@ describe("Built admin command", () => {
       await writeFile(join(directory, "operator.json"), "{");
       return ["--operator-config", join(directory, "operator.json")];
     }],
+    ...(process.getuid?.() !== 0
+      ? [["a valid operator policy not owned by root", "operator_policy", async ({ directory }) => {
+          await writeFile(join(directory, "operator.json"), "{}", { mode: 0o640 });
+          return ["--operator-config", join(directory, "operator.json")];
+        }] as [string, string, (state: Awaited<ReturnType<typeof setup>>) => Promise<string[] | void>]]
+      : []),
   ])("fails the check for %s", async (_name, problem, prepare) => {
     const state = await setup();
     const options = (await prepare(state)) ?? [];

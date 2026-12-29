@@ -3,7 +3,8 @@ import { constants, createDecipheriv, generateKeyPairSync, privateDecrypt, type 
 import { describe, expect, it, vi } from "vitest";
 
 import { HostMailGateway } from "./gateway.js";
-import type { MailMessageDetail, MailboxProvider } from "./provider.js";
+import { messageForAgents } from "./mcp-handler.js";
+import { ReadableRefusal, type MailMessageDetail, type MailMessageSummary, type MailboxProvider, type SkippedMessage } from "./provider.js";
 
 const magicLinkPolicy = {
   rules: [
@@ -637,5 +638,83 @@ describe("Magic-link claim gateway seam", () => {
     });
     expect(search).not.toHaveBeenCalled();
     expect(events).toEqual(["magic_link.refused.disabled"]);
+  });
+
+  it.each([
+    ["a local timestamp without a time zone", "2026-07-12T07:59:00"],
+    ["a bare date", "2026-07-12"],
+    ["a non-ISO date string", "July 12, 2026 07:59:00"],
+    ["an invalid calendar date", "2026-02-30T07:59:00Z"],
+    ["an out-of-range offset", "2026-07-12T07:59:00+25:00"],
+  ])("rejects request_time with %s as a readable refusal", async (_label, badRequestTime) => {
+    const error = await claim([signIn("genuine")], { requestTime: badRequestTime }).catch((value) => value);
+    expect(error).toBeInstanceOf(ReadableRefusal);
+    expect(messageForAgents(error)).toContain("time zone");
+  });
+
+  it("accepts request_time with an explicit numeric time-zone offset", async () => {
+    // 09:59:00+02:00 equals 07:59:00Z, before the message's 07:59:30Z arrival.
+    const { url } = await claim([signIn("genuine")], { requestTime: "2026-07-12T09:59:00+02:00" });
+    expect(url).toContain("token=genuine");
+    // 10:00:00+02:00 equals 08:00:00Z, after the message's 07:59:30Z arrival.
+    await expect(claim([signIn("genuine")], { requestTime: "2026-07-12T10:00:00+02:00" })).rejects.toThrow("correlation failed");
+  });
+
+  it("ignores pre-request truncated and skipped messages, while failing closed on undated or post-request ones", async () => {
+    const genuine = signIn("genuine");
+    const runSearch = async (entries: Array<MailMessageSummary | SkippedMessage>, onLimited?: boolean, events: string[] = []) => {
+      const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+      const gateway = new HostMailGateway({
+        providers: [{
+          grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
+          listFolders: async () => [],
+          search: async (input) => {
+            if (onLimited) input.onLimited?.();
+            return entries;
+          },
+          read: async () => genuine,
+        }],
+        audit: (event) => {
+          events.push(event.action);
+        },
+        magicLinkPolicy,
+        now: () => new Date("2026-07-12T08:00:00.000Z"),
+      });
+      const result = await gateway.callTool(
+        { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-12T09:00:00.000Z" },
+        "magic_link",
+        {
+          action: "claim",
+          grant_id: "mailbox-1",
+          attempt_id: "attempt-1",
+          request_time: "2026-07-12T07:59:00.000Z",
+          recipient_alias: "test-alias@example.invalid",
+          expected_sender: "login@example.invalid",
+          expected_hostname: "staging.example.invalid",
+          public_key: publicKey.export({ type: "spki", format: "pem" }).toString(),
+        },
+      );
+      return { events, url: decryptMagicLink(result, privateKey) };
+    };
+
+    const oldTruncated: MailMessageSummary = { ...genuine, messageRef: "INBOX:old-trunc", arrivedAt: "2026-07-12T07:58:59.000Z", truncated: true, snippet: "" };
+    const oldSkipped: SkippedMessage = { messageRef: "INBOX:old-skip", folder: "INBOX", skipped: "unparseable", arrivedAt: "2026-07-12T07:58:59.000Z" };
+    const { url } = await runSearch([oldTruncated, oldSkipped, { ...genuine, snippet: "" }]);
+    expect(url).toContain("token=genuine");
+
+    // Undated truncated or skipped messages cannot be proved older and still fail closed.
+    const { arrivedAt: _omittedArrival, ...genuineWithoutArrival } = genuine;
+    const undatedTruncated: MailMessageSummary = { ...genuineWithoutArrival, messageRef: "INBOX:no-date-trunc", truncated: true, snippet: "" };
+    await expect(runSearch([undatedTruncated, { ...genuine, snippet: "" }])).rejects.toThrow("correlation failed");
+
+    const undatedSkipped: SkippedMessage = { messageRef: "INBOX:no-date-skip", folder: "INBOX", skipped: "unparseable" };
+    await expect(runSearch([undatedSkipped, { ...genuine, snippet: "" }])).rejects.toThrow("correlation failed");
+
+    // A limited search fails closed with a readable refusal and an audit record, even if one candidate was returned.
+    const limitedEvents: string[] = [];
+    const limitedError = await runSearch([{ ...genuine, snippet: "" }], true, limitedEvents).catch((value) => value);
+    expect(limitedError).toBeInstanceOf(ReadableRefusal);
+    expect(messageForAgents(limitedError)).toContain("message limit");
+    expect(limitedEvents).toEqual(["magic_link.claim.refused.search_limited"]);
   });
 });

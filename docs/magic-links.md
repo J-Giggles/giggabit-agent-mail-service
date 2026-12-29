@@ -28,13 +28,30 @@ own non-secret policy identifiers:
 ```
 
 Restart the service after policy changes. Keep `enabled` false when the
-capability is not required.
+capability is not required; existing `rules` may stay in the file when
+`enabled` is `false`. Before you install an older version, remove `rules` from
+`operator.json` while magic links are off.
 
-A claim needs exactly one message that the mail server received after the
-request, from the expected sender, to the recipient alias. The gateway compares
-the parsed sender address, and refuses a message whose From line is unusual. It
-ignores the date that the sender wrote. When a mailbox is not in the policy, the
-result says `outcome: "disabled"` and no messages are read.
+`/etc/giggabit-agent-mail-service`, `operator.json`, and `attachment-export.json`
+(when present) must be owned by `root`, must not be symlinks, and must be
+writable only by `root` (for example `0750` on the directory and `0640` on the
+files). Otherwise the service refuses to start and `check-state` reports
+`operator_policy`.
+
+A claim requires `request_time` to be an ISO 8601 timestamp with an explicit
+time zone (for example `Z` or `+02:00`). It needs exactly one message that the
+mail server received at or after `request_time`, from the expected sender, to
+the recipient alias. The gateway compares the parsed sender address, refuses a
+message whose From line is unusual, and ignores the date that the sender wrote.
+Messages whose mail-server arrival time is before `request_time` are ignored
+even when unreadable or truncated; unreadable or truncated messages without an
+earlier arrival time still fail the claim closed. If the search hits its message
+limit, the claim fails closed and reports that the search was limited.
+
+When no mailbox is enabled in `operator.json`, the `magic_link` tool is not
+advertised at all. When `magic_link` is enabled for another mailbox, calling it
+for a mailbox outside the policy returns `outcome: "disabled"` and reads no
+messages.
 
 **A claim cannot tell a well-forged sender from the real one.** The gateway does
 not check whether the mail provider verified the sender. A forged message that
