@@ -707,44 +707,62 @@ describe("Messages that cannot be read", () => {
       mailbox.messages.set(uid, { source: old, arrivedAt: "2026-07-11T09:00:00.000Z" });
     }
     mailbox.messages.set(400, { source: link, arrivedAt: "2026-07-11T10:00:00.000Z" });
-    const { events, gateway } = setup({ searchTimeoutMs: 60 });
+    const { events, gateway } = setup({ searchTimeoutMs: 300 });
     await expect(claimMagicLink(gateway)).rejects.toThrow("magic link message correlation failed");
     const timeLimitEvents = events.filter((event) => event.action === "magic_link.claim.skipped.time_limit");
+    expect(mailbox.factsFetched).toBe(400);
     expect(timeLimitEvents).toHaveLength(100);
     expect(mailbox.downloaded).toEqual([]);
   });
 
-  it("fails closed and reports search_limited without fetching facts when more than 20,000 messages fall in the recent SINCE window", async () => {
+  it("allows a claim at exactly 20,000 recent-window messages and fails closed with search_limited at 20,001 without fetching facts", async () => {
     const link = plain("Sign in", "https://example.invalid/login");
     const old = plain("Old", "archived");
     mailbox.messages.set(1, { source: link, arrivedAt: "2026-07-11T10:00:00.000Z" });
     const olderEntry: StoredMessage = { source: old, arrivedAt: "2026-07-11T09:00:00.000Z" };
-    for (let uid = 2; uid <= 20_001; uid += 1) {
+    for (let uid = 2; uid <= 20_000; uid += 1) {
       mailbox.messages.set(uid, olderEntry);
     }
-    const { events, gateway } = setup();
-    const error = await claimMagicLink(gateway).catch((value) => value);
+    const exact = setup();
+    await expect(claimMagicLink(exact.gateway)).resolves.toMatchObject({ action: "claim" });
+    expect(exact.events.map((event) => event.action)).toEqual(["magic_link.claim"]);
+    // 20,000 fact fetches during search + 1 during provider.read of the matched candidate.
+    expect(mailbox.factsFetched).toBe(20_001);
+    expect(mailbox.downloaded).toEqual([1, 1]);
+
+    mailbox.factsFetched = 0;
+    mailbox.downloaded = [];
+    mailbox.messages.set(20_001, olderEntry);
+    const over = setup();
+    const error = await claimMagicLink(over.gateway).catch((value) => value);
     expect(error).toBeInstanceOf(ReadableRefusal);
     expect(messageForAgents(error)).toContain("message limit");
-    expect(events.map((event) => event.action)).toEqual(["magic_link.claim.refused.search_limited"]);
+    expect(over.events.map((event) => event.action)).toEqual(["magic_link.claim.refused.search_limited"]);
     expect(mailbox.factsFetched).toBe(0);
     expect(mailbox.downloaded).toEqual([]);
   });
 
-  it("fails closed and reports search_limited when more than 100 messages arrived since the request", async () => {
+  it("allows a claim at exactly 100 post-request messages and fails closed with search_limited at 101", async () => {
     const link = plain("Sign in", "https://example.invalid/login");
-    const noise = plain("Noise", "hello");
+    const noise = plain("Noise", "hello").replace("sender@example.invalid", "other@example.invalid");
     mailbox.messages.set(1, { source: link, arrivedAt: "2026-07-11T10:00:00.000Z" });
-    for (let uid = 2; uid <= 101; uid += 1) {
-      mailbox.messages.set(uid, { source: noise, arrivedAt: "2026-07-11T10:00:01.000Z" });
+    const noiseEntry: StoredMessage = { source: noise, arrivedAt: "2026-07-11T10:00:01.000Z" };
+    for (let uid = 2; uid <= 100; uid += 1) {
+      mailbox.messages.set(uid, noiseEntry);
     }
-    const { events, gateway } = setup();
-    const error = await claimMagicLink(gateway).catch((value) => value);
+    const exact = setup();
+    await expect(claimMagicLink(exact.gateway)).resolves.toMatchObject({ action: "claim" });
+    expect(exact.events.map((event) => event.action)).toEqual(["magic_link.claim"]);
+
+    mailbox.downloaded = [];
+    mailbox.messages.set(101, noiseEntry);
+    const over = setup();
+    const error = await claimMagicLink(over.gateway).catch((value) => value);
     expect(error).toBeInstanceOf(ReadableRefusal);
     expect(messageForAgents(error)).toContain("message limit");
-    expect(events.map((event) => event.action)).toEqual(["magic_link.claim.refused.search_limited"]);
+    expect(over.events.map((event) => event.action)).toEqual(["magic_link.claim.refused.search_limited"]);
     expect(mailbox.downloaded).toEqual([]);
-  });
+  }, 15_000);
 
   it("refuses to read or reply to an unparseable message, with an audit record", async () => {
     mailbox.messages.set(2, { source: UNPARSEABLE });
