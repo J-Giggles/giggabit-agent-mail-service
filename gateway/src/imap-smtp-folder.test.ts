@@ -131,9 +131,16 @@ describe("IMAP folder creation", () => {
     expect(create).toHaveBeenCalledExactlyOnceWith(path);
   });
 
-  it("refuses a provider whose live shape was unverified even if the synthetic namespace matches", async () => {
+  it("refuses a password provider clearly before connecting or counting against the rate limit", async () => {
     const { provider, list, create } = imapProvider(supported, [supported], { provider: "imap-smtp" });
-    await expect(provider.ensureFolder("Archive")).rejects.toThrow("Unsupported IMAP personal namespace");
+    await expect(provider.ensureFolder("Archive")).rejects.toThrow("Creating folders is not supported for mailboxes connected with a password.");
+    const gateway = new HostMailGateway({ providers: [provider], audit: () => undefined });
+    const principal = { tokenId: "test", runId: "test", nodeId: "synthetic", expiresAt: "" };
+    for (let index = 0; index < 11; index += 1) {
+      await expect(
+        gateway.callTool(principal, "folders", { action: "create", grant_id: "synthetic", folder: `Archive/${index}` }),
+      ).rejects.toThrow("Creating folders is not supported for mailboxes connected with a password.");
+    }
     expect(ImapFlow.prototype.connect).not.toHaveBeenCalled();
     expect(list).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
@@ -204,14 +211,14 @@ describe("IMAP folder creation", () => {
     expect(create).toHaveBeenCalledWith("Archive");
   });
 
-  it("does not take a failed NAMESPACE command for an unsupported server", async () => {
-    const { provider, create } = imapProvider({ prefix: "", delimiter: "/" }, [], { namespaceFails: "lost" });
-    await expect(provider.ensureFolder("Archive")).rejects.toThrow("The server did not answer which namespace it has");
+  it.each(["lost", "NO"] as const)("treats a %s NAMESPACE failure as temporary rather than unsupported", async (namespaceFails) => {
+    const { provider, create } = imapProvider({ prefix: "", delimiter: "/" }, [], { namespaceFails });
+    await expect(provider.ensureFolder("Archive")).rejects.toThrow("The server did not answer which namespace it has. Try again.");
     expect(create).not.toHaveBeenCalled();
   });
 
-  it.each(["NO", "BAD"] as const)("takes a NAMESPACE command that the server refuses with %s for unsupported", async (namespaceFails) => {
-    const { provider, create } = imapProvider({ prefix: "", delimiter: "/" }, [], { namespaceFails });
+  it("takes a NAMESPACE command that the server refuses with BAD for unsupported", async () => {
+    const { provider, create } = imapProvider({ prefix: "", delimiter: "/" }, [], { namespaceFails: "BAD" });
     await expect(provider.ensureFolder("Archive")).rejects.toThrow("Unsupported IMAP personal namespace");
     expect(create).not.toHaveBeenCalled();
   });
@@ -401,5 +408,52 @@ describe("IMAP folder creation", () => {
 
     await expect(provider.ensureFolder("Archive/2021")).rejects.toThrow("The server did not confirm folder creation.");
     expect(create).toHaveBeenCalledWith(path);
+  });
+
+  it("resolves drafts and trash via selectable special-use roles (skipping \\Noselect), then full-list roles, then fallback names", async () => {
+    const { provider, mergedList } = imapProvider(supported);
+    const append = vi.spyOn(ImapFlow.prototype, "append").mockResolvedValue({
+      destination: "", uid: 42, uidValidity: 9n,
+    });
+    const lock = vi.spyOn(ImapFlow.prototype, "getMailboxLock").mockImplementation(async function (this: ImapFlow, path: string | string[]) {
+      Object.assign(this, { mailbox: { uidValidity: 9n } });
+      return { path: Array.isArray(path) ? path.join("/") : path, release: () => undefined };
+    });
+    const messageMove = vi.spyOn(ImapFlow.prototype, "messageMove").mockResolvedValue({
+      path: "", destination: "", uidValidity: 9n, uidMap: new Map([[1, 2]]),
+    });
+
+    const draftInput = { to: ["person@example.invalid"], cc: [], bcc: [], subject: "Hi", text: "Body" };
+
+    // 1. OAuth prefers selectable special-use roles (omitting specialUse on listOnly responses and skipping \Noselect).
+    mergedList.mockResolvedValue([
+      mailbox("Hidden/Drafts", "\\Noselect", "\\Drafts"),
+      mailbox("[Gmail]/Drafts", "\\Drafts"),
+      mailbox("Hidden/Trash", "\\Noselect", "\\Trash"),
+      mailbox("[Gmail]/Trash", "\\Trash"),
+    ]);
+    await expect(provider.createDraft(draftInput)).resolves.toMatchObject({ folder: "[Gmail]/Drafts" });
+    expect(append).toHaveBeenLastCalledWith("[Gmail]/Drafts", expect.any(Buffer), ["\\Draft", "\\Seen"], expect.any(Date));
+
+    const ref = `imap1:${Buffer.from(JSON.stringify({ version: 1, folder: "INBOX", uidValidity: "9", uid: 1 })).toString("base64url")}`;
+    await expect(provider.trash({ folder: "INBOX", messageRef: ref })).resolves.toMatchObject({ folder: "[Gmail]/Trash" });
+    expect(messageMove).toHaveBeenLastCalledWith(1, "[Gmail]/Trash", { uid: true });
+    expect(mergedList.mock.calls).toEqual([[{ listOnly: true }], [{ listOnly: true }]]);
+
+    // 2. When no selectable special-use role exists, falls back to non-listOnly specialUse then default Drafts/Trash.
+    mergedList.mockClear();
+    mergedList
+      .mockResolvedValueOnce([mailbox("Drafts"), mailbox("Trash")]) // selectableOnly (no flags)
+      .mockResolvedValueOnce([{ ...mailbox("CustomDrafts"), specialUse: "\\Drafts" }]) // listMailFolders(false)
+      .mockResolvedValueOnce([mailbox("Drafts"), mailbox("Trash")]) // selectableOnly for trash
+      .mockResolvedValueOnce([mailbox("Drafts"), mailbox("Trash")]); // listMailFolders(false) without specialUse -> fallback "Trash"
+
+    await expect(provider.createDraft(draftInput)).resolves.toMatchObject({ folder: "CustomDrafts" });
+    await expect(provider.trash({ folder: "INBOX", messageRef: ref })).resolves.toMatchObject({ folder: "Trash" });
+    expect(mergedList.mock.calls).toEqual([[{ listOnly: true }], [undefined], [{ listOnly: true }], [undefined]]);
+    expect(lock).toHaveBeenCalled();
+
+    // 3. Non-ASCII INBOX lookalikes (e.g. U+0131 dotless i) are refused before connecting.
+    await expect(provider.ensureFolder("\u0131nbox")).rejects.toThrow("Use slash only as a folder separator");
   });
 });

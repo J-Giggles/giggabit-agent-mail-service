@@ -337,9 +337,9 @@ async function folderCreateNamespace(client: ImapFlow) {
   try {
     replies = await rawImapReplies(client, "NAMESPACE", false);
   } catch (error) {
-    // A refusal is an answer and will not change. Anything else, such as a lost connection, may work the next time.
+    // BAD means the server does not support NAMESPACE; NO (for example throttling or NO [UNAVAILABLE]) and transport failures are temporary.
     const status = (error as { responseStatus?: unknown } | undefined)?.responseStatus;
-    throw new FolderCreateRefusal(status === "NO" || status === "BAD" ? "unsupportedNamespace" : "namespaceUnavailable");
+    throw new FolderCreateRefusal(status === "BAD" ? "unsupportedNamespace" : "namespaceUnavailable");
   }
   if (replies.length !== 1) throw new FolderCreateRefusal("unsupportedNamespace");
 
@@ -358,15 +358,9 @@ async function folderCreateNamespace(client: ImapFlow) {
     typeof activeNamespace !== "object" || !("prefix" in activeNamespace) || !("delimiter" in activeNamespace)) {
     throw new FolderCreateRefusal("unsupportedNamespace");
   }
-  // Both pinned ImapFlow versions can omit a literal during their initial NAMESPACE parse.
+  // ImapFlow can omit a literal prefix during its initial NAMESPACE parse.
   Object.assign(activeNamespace, { prefix, delimiter });
-  const utf8 = client.enabled.has("UTF8=ACCEPT");
-  const nonPersonalPrefixes = [...(otherUsers ?? []), ...(shared ?? [])].map(([wireName]) => {
-    const name = decodeListedName(wireText(wireName), utf8);
-    if (name === undefined) throw new FolderCreateRefusal("unsupportedNamespace");
-    return name;
-  });
-  return { prefix, delimiter, nonPersonalPrefixes, utf8 };
+  return { utf8: client.enabled.has("UTF8=ACCEPT") };
 }
 
 // ImapFlow's decoded path can drop a leading delimiter. Decode the raw LIST name without path normalization.
@@ -411,9 +405,7 @@ async function selectableMailboxNames(client: ImapFlow, path: string, utf8: bool
 }
 
 async function listMailFolders(client: ImapFlow, selectableOnly: boolean): Promise<MailFolder[]> {
-  // ImapFlow 1.4.7 supports listOnly but omits it from ListOptions.
-  const listOnly: ListOptions & { listOnly: true } = { listOnly: true };
-  const folders = await listMailboxes(client, selectableOnly ? listOnly : undefined);
+  const folders = await listMailboxes(client, selectableOnly ? { listOnly: true } : undefined);
   return folders.filter((folder) => !selectableOnly || isSelectableMailbox(folder.flags)).map((folder) => {
     // ImapFlow fills specialUse after the LIST-only return.
     const role = folderRole(folder.path, selectableOnly ? folder.flags : [folder.specialUse]);
@@ -594,28 +586,23 @@ export class ImapSmtpProvider implements MailboxProvider {
     return findFolder(await listMailFolders(client, false), role) ?? fallback;
   }
 
-  async ensureFolder(folder: string): Promise<string> {
+  validateFolderCreate(folder: string): void {
+    if (!folderCreateProviders.has(this.grant.provider)) throw new FolderCreateRefusal("unsupportedProvider");
     const segments = folder.split("/");
+    // isFolderSegment allows ASCII only, so asciiFold(folder) === "inbox" matches folder.toUpperCase() === "INBOX".
     if (!segments.every(isFolderSegment)) throw new FolderCreateRefusal("invalidPath");
-    if (!folderCreateProviders.has(this.grant.provider)) throw new FolderCreateRefusal("unsupportedNamespace");
+  }
+
+  async ensureFolder(folder: string): Promise<string> {
+    this.validateFolderCreate(folder);
     return this.#withImap(async (client) => {
-      const { prefix, delimiter, nonPersonalPrefixes, utf8 } = await folderCreateNamespace(client);
-      if (segments.some((segment) => segment.includes(delimiter))) {
-        throw new FolderCreateRefusal("delimiterInSegment");
-      }
-      const inbox = asciiFold(folder) === "inbox";
-      const path = inbox ? "INBOX" : prefix + segments.join(delimiter);
-      if (!inbox && path.toUpperCase() === "INBOX") throw new FolderCreateRefusal("invalidPath");
+      // folderCreateNamespace pins prefix="" and delimiter="/" with no other-user or shared namespaces.
+      const { utf8 } = await folderCreateNamespace(client);
+      const path = asciiFold(folder) === "inbox" ? "INBOX" : folder;
       const foldedPath = asciiFold(path);
-      if (nonPersonalPrefixes.some((name) => path.startsWith(name))) {
-        throw new FolderCreateRefusal("outsidePersonalNamespace");
-      }
 
       const listed = await selectableMailboxNames(client, path, utf8);
       if (listed.includes(path)) return path;
-      if (folder !== path && delimiter !== "/" && folder.includes("/") && listed.includes(folder)) {
-        throw new FolderCreateRefusal("invalidPath");
-      }
       try {
         await client.mailboxCreate(path);
       } catch {

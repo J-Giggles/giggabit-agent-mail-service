@@ -120,7 +120,7 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
     );
   };
 
-  register("folders", "List or create folders for an explicitly connected mailbox grant. Use / for nested paths.");
+  register("folders", "List or create folders for an explicitly connected mailbox grant. Use / for nested paths. Creating folders works only for Google and Microsoft OAuth mailboxes, not mailboxes connected with a password.");
   register("messages", "Search, read, move, and recoverably trash mailbox messages.");
   if (gateway.magicLinkEnabled) {
     register(

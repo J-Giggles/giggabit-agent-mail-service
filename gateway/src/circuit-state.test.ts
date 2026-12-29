@@ -76,6 +76,23 @@ describe("persistent outbound safety state", () => {
     }
   });
 
+  it("enforces the folder creation rate limit using the real Linux boot clock across store instances", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "mail-real-boot-clock-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "state.sqlite");
+    const first = new SqliteMailCircuitStateStore(path);
+    const second = new SqliteMailCircuitStateStore(path);
+    try {
+      for (let count = 0; count < 10; count += 1) {
+        expect(first.reserveFolderCreation("mailbox-boot")).toBe(true);
+      }
+      expect(second.reserveFolderCreation("mailbox-boot")).toBe(false);
+    } finally {
+      second.close();
+      first.close();
+    }
+  });
+
   it("survives restart without allowing a duplicate send or bypassing an opened circuit", async () => {
     const directory = await mkdtemp(join(tmpdir(), "mail-circuit-"));
     temporaryDirectories.push(directory);

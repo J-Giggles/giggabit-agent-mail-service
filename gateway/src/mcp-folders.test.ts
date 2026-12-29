@@ -73,6 +73,40 @@ describe("Folders through MCP", () => {
     expect(result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("Wait a minute") }] });
   });
 
+  it("documents in tools/list that folder creation does not work for mailboxes with a password", async () => {
+    const now = new Date("2026-07-11T10:00:00.000Z");
+    const authority = new AgentIdentityAuthority({ signingKey: Buffer.alloc(32, 3), now: () => now });
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const token = authority.issue({ runId: "run-1", nodeId: "node-1", publicKey, lifetimeMs: 60_000 });
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" },
+      listFolders: async () => [],
+      search: async () => [],
+      read: async () => { throw new Error("not used"); },
+    };
+    const handler = new GatewayMcpHandler({
+      authority,
+      gateway: new HostMailGateway({ providers: [provider], audit: () => undefined }),
+      tailnet: { identify: async () => ({ nodeId: "node-1" }) },
+    });
+    const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }));
+    const proof = { method: "POST", path: "/mcp", body, timestamp: now.toISOString(), nonce: `nonce-${randomUUID()}` };
+    const response = await handler.handle(new Request("https://mail-host.tailnet.invalid/mcp", {
+      method: "POST",
+      headers: {
+        authorization: `Agent ${token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "x-agent-timestamp": proof.timestamp,
+        "x-agent-nonce": proof.nonce,
+        "x-agent-proof": signAgentRequest(privateKey, proof),
+      },
+      body,
+    }), "100.64.0.1");
+    const text = await response.text();
+    expect(text).toContain("not mailboxes connected with a password");
+  });
+
   it("hides every other error, and refuses an unknown action", async () => {
     const ensureFolder = vi.fn(async () => {
       throw new Error("private server text");

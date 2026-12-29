@@ -76,6 +76,67 @@ describe("Gateway mailbox write seam", () => {
     expect(audit).toHaveBeenNthCalledWith(3, expect.objectContaining({ action: "folders.create" }));
   });
 
+  it("audits folders.create.failed when folder creation throws after reservation", async () => {
+    const ensureFolder = vi.fn(async () => {
+      throw new Error("server refused create");
+    });
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
+      ensureFolder,
+      listFolders: async () => [],
+      search: async () => [],
+      read: async () => { throw new Error("not used"); },
+    };
+    const audit = vi.fn();
+    const gateway = new HostMailGateway({ providers: [provider], audit });
+    const principal = { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" };
+
+    await expect(
+      gateway.callTool(principal, "folders", { action: "create", grant_id: "mailbox-1", folder: "Finance/2026" }),
+    ).rejects.toThrow("server refused create");
+    expect(audit).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      grantId: "mailbox-1", action: "folders.create.requested", targetRef: "Finance/2026",
+    }));
+    expect(audit).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      grantId: "mailbox-1", action: "folders.create.failed", targetRef: "Finance/2026",
+    }));
+  });
+
+  it("checks the folder name and provider support before counting against the folder creation rate limit", async () => {
+    const ensureFolder = vi.fn(async (folder: string) => folder);
+    const validateFolderCreate = vi.fn((folder: string) => {
+      if (folder.includes("..")) throw new Error("invalid folder name");
+    });
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
+      validateFolderCreate,
+      ensureFolder,
+      listFolders: async () => [],
+      search: async () => [],
+      read: async () => { throw new Error("not used"); },
+    };
+    const audit = vi.fn();
+    const gateway = new HostMailGateway({ providers: [provider], audit });
+    const principal = { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" };
+
+    // 11 rejected pre-checks must not consume any of the 10-per-minute slots or write create audit records.
+    for (let index = 0; index < 11; index += 1) {
+      await expect(
+        gateway.callTool(principal, "folders", { action: "create", grant_id: "mailbox-1", folder: `../bad-${index}` }),
+      ).rejects.toThrow("invalid folder name");
+    }
+    expect(ensureFolder).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
+
+    // All 10 rate-limit slots remain available for valid requests.
+    for (let index = 0; index < 10; index += 1) {
+      await expect(
+        gateway.callTool(principal, "folders", { action: "create", grant_id: "mailbox-1", folder: `Archive/${index}` }),
+      ).resolves.toMatchObject({ action: "create", folder: `Archive/${index}` });
+    }
+    expect(ensureFolder).toHaveBeenCalledTimes(10);
+  });
+
   it("creates drafts, moves messages, and exposes recoverable trash without permanent deletion", async () => {
     const createDraft = vi.fn(async () => ({ draftRef: "Drafts:1:7", folder: "Drafts" }));
     const move = vi.fn(async () => ({ messageRef: "Archive:1:9", folder: "Archive" }));

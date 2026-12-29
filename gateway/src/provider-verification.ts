@@ -14,7 +14,7 @@ export class VerificationTestFolderError extends Error {
       ? `The folder "${TEST_FOLDER}" could not be created. ${specialUse.message}${specialUse.reason !== "unsupportedNamespace" ? "" :
         ` ${duplicate ? "Keep only" : "Create"} one selectable folder with this name in the mailbox, then rerun admin verify.`}`
       : specialUse
-      ? `Set up a selectable ${specialUse} folder with its IMAP special-use role, then rerun admin verify.`
+      ? `Set up a selectable ${specialUse} folder (named "${specialUse}" or with its IMAP special-use role), then rerun admin verify.`
       : `Create or fix the folder "${TEST_FOLDER}" in this mailbox, then rerun admin verify. It must be selectable.`);
   }
 }
@@ -182,8 +182,18 @@ export class ProviderVerificationHarness {
       return { testFolder: folder.path, folderCreation: "unsupported (unpinned namespace)" };
     }
 
-    if (!findFolder(folders, "drafts")) throw new VerificationTestFolderError("Drafts");
-    if (!findFolder(folders, "trash")) throw new VerificationTestFolderError("Trash");
+    const selectablePaths = new Set(folders.map((folder) => folder.path));
+    let hasDrafts = Boolean(findFolder(folders, "drafts") ?? folders.find((folder) => folder.path === "Drafts"));
+    let hasTrash = Boolean(findFolder(folders, "trash") ?? folders.find((folder) => folder.path === "Trash"));
+    if (!hasDrafts || !hasTrash) {
+      const allFolders = await this.#provider.listFolders();
+      const fallbackDrafts = findFolder(allFolders, "drafts");
+      const fallbackTrash = findFolder(allFolders, "trash");
+      hasDrafts ||= Boolean(fallbackDrafts && selectablePaths.has(fallbackDrafts));
+      hasTrash ||= Boolean(fallbackTrash && selectablePaths.has(fallbackTrash));
+    }
+    if (!hasDrafts) throw new VerificationTestFolderError("Drafts");
+    if (!hasTrash) throw new VerificationTestFolderError("Trash");
     try {
       const testFolder = await gateway.callTool(principal, "folders", {
         action: "create", grant_id: this.#provider.grant.grantId, folder: TEST_FOLDER,
