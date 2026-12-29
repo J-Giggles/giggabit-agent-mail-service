@@ -80,6 +80,7 @@ function onlySender(value: AddressObject | undefined): string | undefined {
 
 async function parse({ source, attachmentIndex, summary }: ParseRequest): Promise<ParsedMessage> {
   const parsed = await simpleParser(Buffer.from(source.buffer, source.byteOffset, source.byteLength), {
+    keepCidLinks: true,
     skipHtmlToText: attachmentIndex !== undefined,
     skipTextToHtml: true,
   });

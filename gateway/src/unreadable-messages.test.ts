@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostMailGateway, type GatewayAuditEvent } from "./gateway.js";
 import { ImapSmtpProvider } from "./imap-smtp-provider.js";
+import { messageForAgents } from "./mcp-handler.js";
 import { MessageParser, UnreadableMessageError } from "./message-parser.js";
+import { ReadableRefusal } from "./provider.js";
 
 interface StoredMessage {
   source: string;
@@ -25,13 +27,16 @@ const mailbox = vi.hoisted(() => ({
   unhandledErrors: 0,
   closeAfterDownloads: Number.POSITIVE_INFINITY,
   hang: undefined as "connect" | "search" | "logout" | undefined,
+  uidValidity: 7n,
 }));
 const never = () => new Promise<never>(() => {});
 
 // A mailbox held in memory. Everything after the IMAP client, including the parser process, is real.
 vi.mock("imapflow", async () => ({
   ImapFlow: class extends (await import("node:events")).EventEmitter {
-    mailbox = { uidValidity: 7n };
+    get mailbox() {
+      return { uidValidity: mailbox.uidValidity };
+    }
     #fail: ((error: Error) => void) | undefined;
     usable = true;
     async connect() {
@@ -171,6 +176,7 @@ beforeEach(() => {
   mailbox.unhandledErrors = 0;
   mailbox.closeAfterDownloads = Number.POSITIVE_INFINITY;
   mailbox.hang = undefined;
+  mailbox.uidValidity = 7n;
 });
 afterEach(async () => {
   await Promise.all(parsers.splice(0).map((parser) => parser.close()));
@@ -364,6 +370,54 @@ describe("Messages that cannot be read", () => {
     mailbox.closeAfterDownloads = Number.POSITIVE_INFINITY;
     mailbox.messages.clear();
     await expect(attempt()).rejects.toThrow("was not found");
+  });
+
+  it("returns an agent-readable refusal without downloading when mailbox UIDVALIDITY changes", async () => {
+    mailbox.messages.set(1, { source: plain("first") });
+    const { messages, provider } = setup();
+    const { messages: found } = (await messages("search")) as unknown as SearchResult;
+    const messageRef = found[0]!.message_ref;
+    const before = mailbox.downloaded.length;
+    mailbox.uidValidity = 8n;
+    const attachmentRef = `imap-att1:${Buffer.from(JSON.stringify({ version: 1, messageRef, index: 0 })).toString("base64url")}`;
+    for (const attempt of [
+      () => provider.read({ folder: "INBOX", messageRef }),
+      () => provider.downloadAttachment({ folder: "INBOX", messageRef, attachmentRef }),
+    ]) {
+      const error = await attempt().catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ReadableRefusal);
+      expect(messageForAgents(error)).toContain("identity changed");
+    }
+    expect(mailbox.downloaded).toHaveLength(before);
+  });
+
+  it("does not inline cid images into HTML or mark a short HTML message as truncated", async () => {
+    const inlineImage = Buffer.alloc(900_000, 0x41).toString("base64");
+    const source = [
+      "From: sender@example.invalid",
+      "To: owner@example.invalid",
+      "Subject: Inline",
+      "Content-Type: multipart/related; boundary=rel",
+      "",
+      "--rel",
+      "Content-Type: text/html",
+      "",
+      '<p>Short message</p><img src="cid:img1">',
+      "--rel",
+      "Content-Type: image/png",
+      "Content-ID: <img1>",
+      "Content-Transfer-Encoding: base64",
+      "",
+      inlineImage,
+      "--rel--",
+      "",
+    ].join("\r\n");
+    const { parser } = setup();
+    const parsed = await parser.parse(Buffer.from(source));
+    expect(parsed.truncated).toBe(false);
+    expect(parsed.htmlTruncated).toBeUndefined();
+    expect(parsed.html).toContain('cid:img1');
+    expect(parsed.html).not.toContain("data:image/png");
   });
 
   it("records a search that is refused because the gateway is busy", async () => {

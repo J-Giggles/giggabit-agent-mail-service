@@ -4,11 +4,12 @@
 import { execFile, execFileSync } from "node:child_process";
 import { chmodSync, chownSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import type { AccountView, MailServer } from "./account-manager.js";
+import { isMainModule } from "./cli-options.js";
 import type { LoginCount } from "./key-worker.js";
 import { checkPageSettings, readPageSettings, type PageSettings, type Passkey } from "./operator-access.js";
 import { newKey, NewKeyError, removeOldKey, type KeyTools } from "./new-key.js";
@@ -368,7 +369,7 @@ async function main(): Promise<void> {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   void main().catch((error: unknown) => {
     process.stderr.write(`${error instanceof CliError || error instanceof NewKeyError ? error.message : error instanceof PromptCancelled ? "Cancelled. Nothing was changed." : "The command could not be completed."}\n`);
     process.exitCode = 1;

@@ -197,7 +197,7 @@ to parse: 3 seconds in a search, or 10 seconds in a read or download. One search
 has 30 seconds in total, and reading one message has 60. The gateway parses at
 most two messages and downloads at most six at a time.
 
-Each parse runs in its own process. The service writes no core dumps, so a failed
+Each parse runs in a reused child process. The service writes no core dumps, so a failed
 parse leaves no message content on disk.
 
 A read returns at most 1 MiB of text, 500 attachments, and 20,000 characters of
@@ -243,7 +243,8 @@ gateway hears about it, or the gateway can stop during a send. The send then ret
 idempotency key returns the same answer without sending, including after a
 restart. A reply keeps its lock on the original message.
 
-Check the Sent folder or ask the recipient before sending again with a new key.
+A Sent folder without the message proves nothing, because not every provider stores one.
+Ask the recipient or the operator before sending again with a new key.
 A send still fails as an error, and can be retried with the same key, when the
 server clearly refused it or when connecting and signing in failed. The gateway
 tests both before each send. If a sent message cannot be recorded, the result

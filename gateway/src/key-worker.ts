@@ -3,10 +3,9 @@
 // that account owns the files and could have put links there. It prints counts, never names.
 
 import { closeSync, existsSync, fsyncSync, openSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
-import { commandOption } from "./cli-options.js";
+import { commandOption, isMainModule } from "./cli-options.js";
 import { readSystemdCredential } from "./credential-file.js";
 import { lockState } from "./state-lock.js";
 import { CredentialVault } from "./vault.js";
@@ -62,7 +61,7 @@ export function writeWithNextKey(state: string, key: Buffer, next: Buffer): Logi
   return { counts, readable: true };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try {
     const state = commandOption(process.argv, "--state-dir");
     if (!state) throw new Error("--state-dir is required");

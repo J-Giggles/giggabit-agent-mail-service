@@ -14,7 +14,7 @@ import { ProcessAttachmentChecker, type AttachmentChecker } from "./attachment-c
 import { AttachmentExportRefusal, type ExportableAttachment } from "./attachment-export.js";
 import type { AgentPrincipal } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
-import { SendOutcomeUnknownError } from "./provider.js";
+import { ReadableRefusal, SendOutcomeUnknownError } from "./provider.js";
 import type { MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
 import { MISLEADING_NAME, recipientAddress, type SenderInfo } from "./recipients.js";
 import { QuarantineRefusal, type AttachmentContentScanner, type AttachmentQuarantine } from "./quarantine.js";
@@ -112,7 +112,7 @@ function stringArray(input: ToolArguments, field: string, required: boolean): st
     return [];
   }
   if (!Array.isArray(value) || value.length === 0 || value.some((item) => typeof item !== "string" || !item.trim())) {
-    throw new Error(`${field} must be a non-empty string array`);
+    throw new ReadableRefusal(`${field} must be a non-empty string array`);
   }
   return value as string[];
 }
@@ -124,7 +124,7 @@ function stringArray(input: ToolArguments, field: string, required: boolean): st
 function recipients(input: ToolArguments, field: "to" | "cc" | "bcc", required: boolean): string[] {
   return stringArray(input, field, required).map((entry) => {
     const address = recipientAddress(entry);
-    if (!address) throw new Error(`each ${field} entry must be exactly one address`);
+    if (!address) throw new ReadableRefusal(`each ${field} entry must be exactly one address`);
     return address;
   });
 }
