@@ -193,8 +193,12 @@ describe("Gateway outbound safety seam", () => {
       grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" },
       listFolders: async () => [],
       search: async () => [],
-      read: async () => { throw new Error("not used"); },
+      read: async ({ folder, messageRef }) => ({
+        messageRef, folder, subject: "Synthetic", from: "a@example.invalid", to: [],
+        receivedAt: "2026-07-11T10:00:00.000Z", text: "", attachments: [],
+      }),
       send: async () => ({ messageId: "sent-1" }),
+      reply: async () => ({ messageId: "reply-1" }),
     };
     const gateway = new HostMailGateway({ providers: [provider], audit: () => undefined });
     const principal = { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" };
@@ -216,13 +220,15 @@ describe("Gateway outbound safety seam", () => {
     expect(emptyRecipients).toBeInstanceOf(ReadableRefusal);
     expect(messageForAgents(emptyRecipients)).toContain("non-empty string array");
 
-    const badKey = await gateway
-      .callTool(principal, "send", {
-        action: "new", grant_id: "mailbox-1", idempotency_key: "short",
-        to: ["a@example.invalid"], subject: "Synthetic", body: "Hello",
-      })
-      .catch((error: unknown) => error);
-    expect(badKey).toBeInstanceOf(ReadableRefusal);
-    expect(messageForAgents(badKey)).toContain("8 to 128");
+    for (const base of [
+      { action: "new", grant_id: "mailbox-1", to: ["a@example.invalid"], subject: "Synthetic", body: "Hello" },
+      { action: "reply", grant_id: "mailbox-1", message_ref: "message-1", to: ["a@example.invalid"], body: "Hello" },
+    ]) {
+      for (const extra of [{}, { idempotency_key: "   " }, { idempotency_key: "short" }]) {
+        const error = await gateway.callTool(principal, "send", { ...base, ...extra }).catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(ReadableRefusal);
+        expect(messageForAgents(error)).toContain("8 to 128");
+      }
+    }
   });
 });

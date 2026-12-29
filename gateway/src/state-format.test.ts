@@ -218,6 +218,18 @@ describe("Built admin command", () => {
     });
     expect(status).toBe(0);
     expect(JSON.parse(stdout)).toMatchObject({ ok: true, problems: [] });
+
+    const operatorLink = join(directory, "operator-link.js");
+    await symlink(join(build, "operator-cli.js"), operatorLink);
+    const operatorRes = spawnSync(process.execPath, [operatorLink, "unknown-command"], { encoding: "utf8", input: "" });
+    expect(operatorRes.status).toBe(1);
+    expect(operatorRes.stderr).toContain("This command is unknown.");
+
+    const workerLink = join(directory, "key-worker-link.js");
+    await symlink(join(build, "key-worker.js"), workerLink);
+    const workerRes = spawnSync(process.execPath, [workerLink, "check"], { encoding: "utf8", input: "" });
+    expect(workerRes.status).toBe(1);
+    expect(workerRes.stderr).toContain("The stored logins could not be opened.");
   });
 
   it("checks the state without changing it, and adopts July only on request", async () => {

@@ -59,7 +59,8 @@ notes.
 - send no reply for a run that ended while the gateway was reading the original
   message;
 - tell agents why a message cannot be read or a send was refused (including malformed
-  recipients, invalid idempotency keys, and caveats on Sent folders for already-replied
+  recipients, missing or invalid idempotency keys, expired message references on move
+  and trash, and caveats on Sent folders for uncertain sends and already-replied
   messages), and do not call a message missing when the connection ended;
 - keep inline `cid:` links in parsed HTML so large inline images do not inflate HTML
   size checks or mark complete reads as truncated;

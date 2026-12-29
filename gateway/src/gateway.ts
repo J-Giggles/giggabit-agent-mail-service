@@ -8,7 +8,7 @@ import {
   randomUUID,
 } from "node:crypto";
 
-import { MailCircuitBreaker, SendRefusal, uncertainSend } from "./circuit-breaker.js";
+import { IDEMPOTENCY_KEY_FORMAT, MailCircuitBreaker, SendRefusal, uncertainSend } from "./circuit-breaker.js";
 import type { AttachmentInspector } from "./attachment-inspector.js";
 import { ProcessAttachmentChecker, type AttachmentChecker } from "./attachment-checker.js";
 import { AttachmentExportRefusal, type ExportableAttachment } from "./attachment-export.js";
@@ -674,7 +674,11 @@ export class HostMailGateway {
       if (input.action !== "new" && input.action !== "reply") {
         throw new Error("unsupported send action");
       }
-      const idempotencyKey = requiredString(input, "idempotency_key");
+      const rawKey = input.idempotency_key;
+      if (typeof rawKey !== "string" || !rawKey.trim()) {
+        throw new ReadableRefusal(`idempotency_key is required: ${IDEMPOTENCY_KEY_FORMAT}`);
+      }
+      const idempotencyKey = rawKey;
       const cc = recipients(input, "cc", false);
       const bcc = recipients(input, "bcc", false);
       const body = requiredString(input, "body");
