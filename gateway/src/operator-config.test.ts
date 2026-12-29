@@ -115,7 +115,7 @@ describe("Operator Configuration file seam", () => {
     // A non-regular file is a mistake, not the same as no file.
     await rm(exportPath);
     await mkdir(exportPath);
-    await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is not trusted: check owner and mode");
+    await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is not trusted: check owner, mode, and symlinks");
   });
 
   it("keeps the export policy out of the file that older versions read", async () => {
@@ -131,7 +131,7 @@ describe("Operator Configuration file seam", () => {
     const directory = join(base, "policy");
     const path = join(directory, "operator.json");
     const exportPath = join(directory, "attachment-export.json");
-    const untrusted = "operator configuration is not trusted: check owner and mode";
+    const untrusted = "operator configuration is not trusted: check owner, mode, and symlinks";
     try {
       await mkdir(directory, { mode: 0o750 });
       await chmod(directory, 0o750);
@@ -206,7 +206,20 @@ describe("Operator Configuration file seam", () => {
       await rm(exportPath);
       await symlink(join(base, "missing.json"), exportPath);
       await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
+      await rm(exportPath);
+
+      // Unreadable policy file (EACCES) surfaces the trust error when run as non-root.
+      if (currentUid !== 0) {
+        await chmod(path, 0o000);
+        await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow(untrusted);
+        await chmod(path, 0o640);
+      }
+
+      // Oversized regular policy file surfaces invalid configuration rather than trust error.
+      await writeSafe(path, `{"magic_link":{"enabled":false},"pad":"${"a".repeat(1024 * 1024)}"}`);
+      await expect(readOperatorConfig(path, { ownerUid: currentUid })).rejects.toThrow("operator configuration is invalid");
     } finally {
+      await chmod(path, 0o640).catch(() => undefined);
       await chmod(base, 0o700).catch(() => undefined);
       await chmod(directory, 0o700).catch(() => undefined);
       await rm(base, { recursive: true, force: true });

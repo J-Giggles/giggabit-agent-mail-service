@@ -646,6 +646,8 @@ describe("Magic-link claim gateway seam", () => {
     ["a non-ISO date string", "July 12, 2026 07:59:00"],
     ["an invalid calendar date", "2026-02-30T07:59:00Z"],
     ["an out-of-range offset", "2026-07-12T07:59:00+25:00"],
+    ["fractional minutes without seconds", "2026-07-12T07:59.5Z"],
+    ["an hour-only offset", "2026-07-12T07:59:00+02"],
   ])("rejects request_time with %s as a readable refusal", async (_label, badRequestTime) => {
     const error = await claim([signIn("genuine")], { requestTime: badRequestTime }).catch((value) => value);
     expect(error).toBeInstanceOf(ReadableRefusal);

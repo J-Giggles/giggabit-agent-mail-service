@@ -60,6 +60,11 @@ export interface ReadOperatorConfigOptions {
 
 class OperatorPolicyTrustError extends Error {}
 
+function isTrustFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EACCES" || code === "EPERM" || code === "ELOOP";
+}
+
 async function assertPathHierarchy(targetDir: string, ownerUid: number, allowSymlinkAncestors: boolean): Promise<void> {
   const { root } = parse(targetDir);
   const rest = targetDir.slice(root.length).split("/").filter(Boolean);
@@ -70,7 +75,13 @@ async function assertPathHierarchy(targetDir: string, ownerUid: number, allowSym
   for (let index = 0; index < prefixes.length; index += 1) {
     const prefix = prefixes[index]!;
     const isParent = index === prefixes.length - 1;
-    const info = await lstat(prefix);
+    let info;
+    try {
+      info = await lstat(prefix);
+    } catch (error) {
+      if (isTrustFsError(error)) throw new OperatorPolicyTrustError("operator configuration path is not accessible");
+      throw error;
+    }
     if (isParent) {
       if (!info.isDirectory() || info.uid !== ownerUid || (info.mode & 0o022) !== 0) {
         throw new OperatorPolicyTrustError("operator configuration directory is not trusted");
@@ -109,7 +120,7 @@ async function readTrustedPolicyFile(path: string, ownerUid: number, optional = 
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (optional && code === "ENOENT") return undefined;
-    if (code === "ELOOP") throw new OperatorPolicyTrustError("operator configuration file is a symlink");
+    if (isTrustFsError(error)) throw new OperatorPolicyTrustError("operator configuration file is not trusted");
     throw error;
   }
   try {
@@ -169,7 +180,7 @@ export async function readOperatorConfig(
     };
   } catch (error) {
     if (error instanceof OperatorPolicyTrustError) {
-      throw new Error("operator configuration is not trusted: check owner and mode");
+      throw new Error("operator configuration is not trusted: check owner, mode, and symlinks");
     }
     throw new Error("operator configuration is invalid");
   }

@@ -36,9 +36,11 @@ capability is not required; existing `rules` may stay in the file when
 (when present) must be owned by `root`, must not be symlinks, and must be
 writable only by `root` (for example `0750` on the directory and `0640` on the
 files). Every ancestor directory above `/etc/giggabit-agent-mail-service` must
-also be owned by `root` and not writable by non-root (unless sticky). Otherwise
-the service refuses to start (`operator configuration is not trusted: check
-owner and mode`) and `check-state` reports `operator_policy`.
+also be owned by `root` and not writable by non-root (unless sticky); an
+ancestor symlink is accepted only if it is owned by `root` and its resolved
+directory hierarchy meets the same rules. Otherwise the service refuses to start
+(`operator configuration is not trusted: check owner, mode, and symlinks`) and
+`check-state` reports `operator_policy`.
 
 A claim requires `request_time` to be an ISO 8601 timestamp with an explicit
 time zone (for example `2026-07-12T07:59:00Z`, `2026-07-12T07:59Z`,

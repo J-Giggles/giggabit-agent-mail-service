@@ -210,8 +210,8 @@ A search returns the other matches and lists the rest under `skipped`, with
 not return the message, for example because it was just deleted. A search fails
 as a whole when the connection to the mail server is lost. Moving or trashing a skipped message still works. A
 magic-link claim fails when its search skips a message that arrived at or after
-`request_time` (or has no known arrival time), or when more than 100 matching
-messages arrived since `request_time`.
+`request_time` (or has no known arrival time), or when more than 100 messages
+arrived since `request_time`.
 
 Audit records name the action and reason, for example
 `messages.search.skipped.too_large`, `messages.read.refused.unparseable`, or
