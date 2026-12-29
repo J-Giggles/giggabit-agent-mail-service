@@ -282,6 +282,19 @@ describe("Attachment quarantine seam", () => {
       await quarantine.store(file("run-1", "b", 80));
     });
 
+    it("keeps a replacement download when an older discard overlaps it", async () => {
+      const { quarantine } = await setup();
+      await quarantine.store({ ...file("run-1", "a", 5), grantId: "mailbox-1", content: Buffer.from("first") });
+      let resumeDiscard = () => {};
+      const gate = new Promise<void>((resolve) => { resumeDiscard = resolve; });
+      const discarding = quarantine.discard("run-1", "mailbox-1", "a", () => gate);
+      await quarantine.store({ ...file("run-1", "a", 6), grantId: "mailbox-1", content: Buffer.from("second") });
+      resumeDiscard();
+      await expect(discarding).resolves.toBe(true);
+      const current = quarantine.resolveForGrant("run-1", "mailbox-1", "a");
+      expect(await quarantine.read(current, 100)).toEqual(Buffer.from("second"));
+    });
+
     it("scans at most four files of one run at once", async () => {
       let finish = () => {};
       const blocked = new Promise<{ clean: boolean }>((resolve) => { finish = () => resolve({ clean: true }); });

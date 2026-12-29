@@ -1,4 +1,6 @@
+import type { ChildProcess, fork } from "node:child_process";
 import { createCipheriv } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -775,4 +777,69 @@ describe("Content checks in a process of their own", () => {
     const checker = new ProcessAttachmentChecker({ startTimeoutMs: source.includes("exit") ? 10_000 : 300, processUrl: pathToFileURL(slow) });
     await expectRefused(sample, "busy", { checker });
   }, 20_000);
+
+  it("reports synchronous fork throws and async spawn errors as busy without crashing on late errors", async () => {
+    const syncThrow = new ProcessAttachmentChecker({
+      forkProcess: (() => {
+        throw new Error("EMFILE");
+      }) as unknown as typeof fork,
+    });
+    await expectRefused(sample, "busy", { checker: syncThrow });
+
+    let fakeChild: EventEmitter | undefined;
+    const asyncFail = new ProcessAttachmentChecker({
+      forkProcess: (() => {
+        const child = Object.assign(new EventEmitter(), {
+          pid: undefined,
+          exitCode: null,
+          signalCode: null,
+          kill: vi.fn(),
+          send: vi.fn(),
+        });
+        fakeChild = child;
+        queueMicrotask(() => {
+          child.emit("error", new Error("ENOENT"));
+          // A second late error must not become an uncaught EventEmitter error.
+          child.emit("error", new Error("EPIPE"));
+        });
+        return child as unknown as ChildProcess;
+      }) as unknown as typeof fork,
+    });
+    await expectRefused(sample, "busy", { checker: asyncFail });
+    expect(fakeChild?.listenerCount("error")).toBeGreaterThan(0);
+  });
+
+  it("skips quarantine and scanning when the identity expires during a download", async () => {
+    const root = await mkdtemp(join(tmpdir(), "download-expired-"));
+    roots.push(root);
+    let current = Date.parse("2026-07-11T10:00:00.000Z");
+    const scan = vi.fn(async () => ({ clean: true }));
+    const downloadedBuffer = Buffer.from("synthetic-secret-payload");
+    const quarantine = new AttachmentQuarantine({ root, now: () => new Date(current), scanner: { scan } });
+    const gateway = new HostMailGateway({
+      providers: [{
+        grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" },
+        listFolders: async () => [],
+        search: async () => [],
+        read: async () => { throw new Error("not used"); },
+        downloadAttachment: async () => {
+          // Identity expires while waiting on the mail server.
+          current = Date.parse("2026-07-11T18:00:01.000Z");
+          return { filename: "table.csv", contentType: "text/csv", content: downloadedBuffer };
+        },
+      }],
+      audit: () => undefined,
+      now: () => new Date(current),
+      quarantine,
+    });
+    const principal = { tokenId: "tok-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" };
+    await expect(
+      gateway.callTool(principal, "attachments", {
+        action: "download", grant_id: "mailbox-1", message_ref: "m1", attachment_ref: "a1",
+      }),
+    ).rejects.toThrow("the run has ended");
+    expect(scan).not.toHaveBeenCalled();
+    expect(downloadedBuffer.every((byte) => byte === 0)).toBe(true);
+    expect(await readdir(root)).toEqual([]);
+  });
 });

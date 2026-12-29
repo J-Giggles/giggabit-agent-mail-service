@@ -588,6 +588,8 @@ export class HostMailGateway {
         );
         let attachment;
         try {
+          // Downloading from the mail server takes a while; do not quarantine or scan if the run/identity ended meanwhile.
+          assertRunning();
           attachment = await this.#quarantine.store({
             runId: principal.runId,
             run,

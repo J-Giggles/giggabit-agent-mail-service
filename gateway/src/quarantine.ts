@@ -29,7 +29,7 @@ export class ScannerBusyError extends QuarantineRefusal {
 
 /** What an agent may read about a refusal that is only temporary. It shows that the service is busy or full, and no more. */
 export const BUSY_FOR_AGENTS = "Too many attachments are being scanned. Try again in a minute.";
-export const FULL_FOR_AGENTS = "There is no more room for attachments now. Discard attachments that you no longer need, or end the run.";
+export const FULL_FOR_AGENTS = "There is no more room for attachments now. Discard attachments that you no longer need, end the run, or try again later when other runs finish.";
 
 /** What quarantine knows about one run. A run that has ended keeps this object, but nobody can add to it. */
 export interface QuarantineRun {

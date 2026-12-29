@@ -327,6 +327,7 @@ describe("Gateway Streamable HTTP MCP seam", () => {
     expect(messageForAgents(new ScannerBusyError())).toContain("Try again in a minute");
     expect(messageForAgents(new AttachmentExportRefusal("busy"))).toContain("Try again in a minute");
     expect(messageForAgents(new QuarantineRefusal("quarantine_full"))).toContain("no more room");
+    expect(messageForAgents(new QuarantineRefusal("quarantine_full"))).toContain("other runs finish");
     for (const reason of ["invalid_content", "type_mismatch", "type_not_allowed"] as const) {
       expect(messageForAgents(new AttachmentExportRefusal(reason))).toContain("cannot be exported");
     }

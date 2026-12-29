@@ -22,24 +22,44 @@ const PROCESS_URL = new URL(
  * gateway, which has only one thread. The gateway keeps its own copy of the bytes, and gets back only what the file is.
  */
 export class ProcessAttachmentChecker implements AttachmentChecker {
+  readonly #fork: typeof fork;
   readonly #processUrl: URL;
   readonly #startTimeoutMs: number;
   readonly #timeoutMs: number;
 
-  constructor(options: { startTimeoutMs?: number; timeoutMs?: number; /** Replaces the process in tests. */ processUrl?: URL } = {}) {
+  constructor(options: {
+    startTimeoutMs?: number;
+    timeoutMs?: number;
+    /** Replaces the process in tests. */
+    processUrl?: URL;
+    /** Replaces child_process.fork in tests. */
+    forkProcess?: typeof fork;
+  } = {}) {
+    this.#fork = options.forkProcess ?? fork;
     this.#processUrl = options.processUrl ?? PROCESS_URL;
     this.#startTimeoutMs = options.startTimeoutMs ?? 10_000;
     this.#timeoutMs = options.timeoutMs ?? 10_000;
   }
 
   async check(input: AttachmentToCheck): Promise<ExportableAttachment> {
-    const child = fork(fileURLToPath(this.#processUrl), [], {
-      env: {},
-      execArgv: ["--max-old-space-size=512"],
-      serialization: "advanced",
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    let child;
+    try {
+      child = this.#fork(fileURLToPath(this.#processUrl), [], {
+        env: {},
+        execArgv: ["--max-old-space-size=512"],
+        serialization: "advanced",
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+      });
+    } catch {
+      throw new AttachmentExportRefusal("busy");
+    }
+    // Without a permanent listener, a late error after exit or a second error event would stop the gateway.
+    child.on("error", () => undefined);
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    const ended = new Promise<void>((resolve) => {
+      void exited.then(resolve);
+      child.once("error", () => resolve());
     });
-    const ended = new Promise<void>((resolve) => child.once("exit", () => resolve()).once("error", () => resolve()));
     let timer: NodeJS.Timeout | undefined;
     try {
       return await new Promise<ExportableAttachment>((resolve, reject) => {
@@ -60,9 +80,11 @@ export class ProcessAttachmentChecker implements AttachmentChecker {
       });
     } finally {
       clearTimeout(timer);
-      child.kill("SIGKILL");
-      // Its memory is free before the next check begins.
-      if (child.pid !== undefined) await ended;
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        // Its memory is free before the next check begins.
+        await exited;
+      }
     }
   }
 }
