@@ -598,7 +598,10 @@ export class HostMailGateway {
             filename: downloaded.filename,
             contentType: downloaded.contentType,
             content: downloaded.content,
-            beforeKeeping: () => this.#assertStillOpen(grantId, provider),
+            beforeKeeping: () => {
+              assertRunning();
+              this.#assertStillOpen(grantId, provider);
+            },
           });
         } catch (error) {
           if (error instanceof QuarantineRefusal) {

@@ -23,6 +23,7 @@ const PROCESS_URL = new URL(
  */
 export class ProcessAttachmentChecker implements AttachmentChecker {
   readonly #fork: typeof fork;
+  readonly #killTimeoutMs: number;
   readonly #processUrl: URL;
   readonly #startTimeoutMs: number;
   readonly #timeoutMs: number;
@@ -30,12 +31,14 @@ export class ProcessAttachmentChecker implements AttachmentChecker {
   constructor(options: {
     startTimeoutMs?: number;
     timeoutMs?: number;
+    killTimeoutMs?: number;
     /** Replaces the process in tests. */
     processUrl?: URL;
     /** Replaces child_process.fork in tests. */
     forkProcess?: typeof fork;
   } = {}) {
     this.#fork = options.forkProcess ?? fork;
+    this.#killTimeoutMs = options.killTimeoutMs ?? 2_000;
     this.#processUrl = options.processUrl ?? PROCESS_URL;
     this.#startTimeoutMs = options.startTimeoutMs ?? 10_000;
     this.#timeoutMs = options.timeoutMs ?? 10_000;
@@ -81,9 +84,24 @@ export class ProcessAttachmentChecker implements AttachmentChecker {
     } finally {
       clearTimeout(timer);
       if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-        // Its memory is free before the next check begins.
-        await exited;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore kill errors; the bounded wait below avoids leaking the export slot.
+        }
+        let killTimer: NodeJS.Timeout | undefined;
+        try {
+          // Wait for normal SIGKILL exit so memory is freed, but bound teardown so an unkillable child cannot leak a slot.
+          await Promise.race([
+            exited,
+            new Promise<void>((resolve) => {
+              killTimer = setTimeout(resolve, this.#killTimeoutMs);
+              killTimer.unref();
+            }),
+          ]);
+        } finally {
+          clearTimeout(killTimer);
+        }
       }
     }
   }

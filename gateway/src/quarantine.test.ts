@@ -283,7 +283,7 @@ describe("Attachment quarantine seam", () => {
     });
 
     it("keeps a replacement download when an older discard overlaps it", async () => {
-      const { quarantine } = await setup();
+      const { quarantine, root } = await setup();
       await quarantine.store({ ...file("run-1", "a", 5), grantId: "mailbox-1", content: Buffer.from("first") });
       let resumeDiscard = () => {};
       const gate = new Promise<void>((resolve) => { resumeDiscard = resolve; });
@@ -293,6 +293,10 @@ describe("Attachment quarantine seam", () => {
       await expect(discarding).resolves.toBe(true);
       const current = quarantine.resolveForGrant("run-1", "mailbox-1", "a");
       expect(await quarantine.read(current, 100)).toEqual(Buffer.from("second"));
+      expect(await readdir(join(root, "run-1"))).toHaveLength(1);
+      // Byte accounting stayed accurate (6 + 94 = 100-byte run limit, 95 would exceed it).
+      await expect(quarantine.store(file("run-1", "over", 95))).rejects.toMatchObject({ reason: "quarantine_full" });
+      await quarantine.store(file("run-1", "fit", 94));
     });
 
     it("scans at most four files of one run at once", async () => {

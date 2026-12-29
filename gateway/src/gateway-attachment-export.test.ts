@@ -807,6 +807,29 @@ describe("Content checks in a process of their own", () => {
     });
     await expectRefused(sample, "busy", { checker: asyncFail });
     expect(fakeChild?.listenerCount("error")).toBeGreaterThan(0);
+
+    // An active child that errors and refuses to exit must not hang teardown or leak the export slot.
+    const kill = vi.fn(() => false);
+    const stuckChild = new ProcessAttachmentChecker({
+      killTimeoutMs: 50,
+      forkProcess: (() => {
+        const child = Object.assign(new EventEmitter(), {
+          pid: 99_999,
+          exitCode: null,
+          signalCode: null,
+          kill,
+          send: vi.fn(),
+        });
+        queueMicrotask(() => {
+          child.emit("error", new Error("EPIPE"));
+        });
+        return child as unknown as ChildProcess;
+      }) as unknown as typeof fork,
+    });
+    const started = performance.now();
+    await expectRefused(sample, "busy", { checker: stuckChild });
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it("skips quarantine and scanning when the identity expires during a download", async () => {
