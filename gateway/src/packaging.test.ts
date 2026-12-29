@@ -131,14 +131,32 @@ describe("system package templates", () => {
     expect(skill).not.toMatch(/print|console\.log|clipboard/i);
     expect(skill).toContain('outcome: "disabled"');
     expect(skill).toMatch(/cannot tell a\s+well-forged sender from the real one/);
-    expect(skill).toMatch(/signed-in account is\s+the expected test account/);
+    expect(skill).toMatch(/expected test account is signed in/);
     expect(skill).toMatch(/Do not\s+retry, do not look for the link with `messages`/);
-    for (const label of ["authenticated_and_consumed", "capability_off", "wrong_account", "released_after_failure", "release_failed"]) {
+    for (const label of [
+      "authenticated_and_consumed",
+      "authenticated_consume_failed",
+      "capability_off",
+      "claim_failed",
+      "wrong_account",
+      "wrong_account_signout_failed",
+      "released_after_failure",
+      "release_failed",
+    ]) {
       expect(skill).toContain(`- \`${label}\`:`);
     }
-    // Agents must learn that the capability is off before they ask a site to send a link.
+    // Three-way account check: only not-signed-in may be retried; another/unknown account signs out, releases, and never retries.
+    expect(skill).toMatch(/three results/);
+    expect(skill).toMatch(/another or unknown account/);
+    expect(skill).toMatch(/not signed in/);
+    expect(skill).toMatch(/For \*\*another or unknown account\*\*, sign out, call `magic_link release`, and never retry/);
+    expect(skill).toMatch(/`authenticated_and_consumed` only when `consume` also succeeds/);
+    // Early check: probes via release with a made-up claim ID before requesting a link, reads no mail, and notes unknown-grant ambiguity.
     expect(skill.indexOf("Check that the capability is on")).toBeGreaterThan(0);
     expect(skill.indexOf("Check that the capability is on")).toBeLessThan(skill.indexOf("Submit one request only"));
+    expect(skill).toMatch(/Call `magic_link release` with the\s+Grant ID and a claim ID that you made up/);
+    expect(skill).toMatch(/cannot tell an unknown or closed mailbox grant from an allowed one/);
+    expect(skill).toMatch(/This call reads\s+no mail/);
   });
 
   it("packages the loopback-only staging harness entrypoint and workflow contract", async () => {
