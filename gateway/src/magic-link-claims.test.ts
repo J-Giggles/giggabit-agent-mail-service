@@ -728,4 +728,73 @@ describe("Magic-link claim gateway seam", () => {
     expect(messageForAgents(limitedError)).toContain("message limit");
     expect(limitedEvents).toEqual(["magic_link.claim.refused.search_limited"]);
   });
+
+  it("supports the early capability check via release with an unknown claim ID without reading mail", async () => {
+    const listFolders = vi.fn(async () => []);
+    const search = vi.fn(async () => []);
+    const read = vi.fn(async () => {
+      throw new Error("should not read mail");
+    });
+    const trash = vi.fn(async () => {
+      throw new Error("should not trash mail");
+    });
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
+      listFolders,
+      search,
+      read,
+      trash,
+    };
+    const principal = { tokenId: "token-early", runId: "run-early", nodeId: "node-1", expiresAt: "2026-07-12T09:00:00.000Z" };
+
+    // Allowed mailbox: release with a made-up claim ID rejects without reading mail, surfaced as generic failure to agents.
+    const allowedEvents: string[] = [];
+    const allowedGateway = new HostMailGateway({
+      providers: [provider],
+      audit: (event) => {
+        allowedEvents.push(event.action);
+      },
+      magicLinkPolicy,
+    });
+    const allowedError = await allowedGateway
+      .callTool(principal, "magic_link", { action: "release", grant_id: "mailbox-1", claim_id: "probe-claim-id" })
+      .catch((value) => value);
+    expect(allowedError).toBeInstanceOf(Error);
+    expect((allowedError as Error).message).toBe("magic link claim was not found");
+    expect(messageForAgents(allowedError)).toBe("Mail gateway operation failed.");
+
+    // Unknown mailbox grant: produces the same generic agent failure, so the early check cannot tell it from an allowed one.
+    const unknownError = await allowedGateway
+      .callTool(principal, "magic_link", { action: "release", grant_id: "unknown-mailbox", claim_id: "probe-claim-id" })
+      .catch((value) => value);
+    expect(unknownError).toBeInstanceOf(Error);
+    expect((unknownError as Error).message).toBe("mailbox grant was not found");
+    expect(messageForAgents(unknownError)).toBe("Mail gateway operation failed.");
+    expect(allowedEvents).toEqual([]);
+
+    // Connected mailbox without a magic-link policy (while another mailbox is allowed): returns disabled and reads no mail.
+    const disabledEvents: string[] = [];
+    const disabledGateway = new HostMailGateway({
+      providers: [provider],
+      audit: (event) => {
+        disabledEvents.push(event.action);
+      },
+      magicLinkPolicy: { rules: [{ ...magicLinkPolicy.rules[0]!, grantId: "mailbox-2" }] },
+    });
+    expect(disabledGateway.magicLinkEnabled).toBe(true);
+    await expect(
+      disabledGateway.callTool(principal, "magic_link", { action: "release", grant_id: "mailbox-1", claim_id: "probe-claim-id" }),
+    ).resolves.toEqual({
+      action: "release",
+      grant_id: "mailbox-1",
+      success: false,
+      outcome: "disabled",
+      detail: expect.stringContaining("turned off"),
+    });
+    expect(disabledEvents).toEqual(["magic_link.refused.disabled"]);
+    expect(listFolders).not.toHaveBeenCalled();
+    expect(search).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(trash).not.toHaveBeenCalled();
+  });
 });

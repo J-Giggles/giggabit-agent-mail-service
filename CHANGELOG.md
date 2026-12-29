@@ -29,8 +29,12 @@ notes.
   and pass timezone-qualified ISO 8601 values for `request_time`;
 - refuse replies to mailing lists and to messages without a return address, which
   were not recognised before;
-- tell agents in the magic-link skill to stop when the capability is off, and to
-  confirm which account is signed in;
+- tell agents in the magic-link skill to stop when the capability is off,
+  classify the account check into three states (expected account, another or
+  unknown account, and not signed in — retrying only the last), report distinct
+  outcomes when `claim`, `consume`, or wrong-account sign-out fails, and note
+  that the early `release` probe cannot tell an unknown mailbox from an allowed
+  one;
 - upgrade installations made from builds older than 0.1.0, and keep their storage
   format and audit hashes;
 - make upgrades safe to interrupt: read every stored login with the new version
