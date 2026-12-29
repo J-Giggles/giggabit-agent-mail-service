@@ -3,15 +3,14 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
 import { settleAccounts } from "./account-manager.js";
 import { openAccountStore } from "./account-store.js";
 import { MailCircuitBreaker, SqliteMailCircuitStateStore } from "./circuit-breaker.js";
 import { SqliteGatewayAudit } from "./audit.js";
 import { deriveAuditKey } from "./audit-key.js";
-import { commandOption } from "./cli-options.js";
+import { commandOption, isMainModule } from "./cli-options.js";
 import { readSystemdCredential } from "./credential-file.js";
 import { revokeMailboxGrant } from "./grant-revocation.js";
 import { ImapSmtpProvider } from "./imap-smtp-provider.js";
@@ -463,7 +462,7 @@ async function run(stateDirectory: string): Promise<void> {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   void main()
     .catch((error: unknown) => {
       if (error instanceof VerificationTestFolderError) {

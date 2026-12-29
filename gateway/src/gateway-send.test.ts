@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import { MailCircuitBreaker, type MailCircuitState } from "./circuit-breaker.js";
 import { HostMailGateway } from "./gateway.js";
-import type { MailboxProvider } from "./provider.js";
+import { messageForAgents } from "./mcp-handler.js";
+import { ReadableRefusal, type MailboxProvider } from "./provider.js";
 
 describe("Gateway outbound safety seam", () => {
   it("sends once per idempotency key and freezes unique sends above the configured limit", async () => {
@@ -185,5 +186,34 @@ describe("Gateway outbound safety seam", () => {
     await expect(second).resolves.toMatchObject({ success: false, outcome: "key_reused", first_result: { message_id: "sent-1" } });
     expect(reply).toHaveBeenCalledTimes(1);
     expect(actions).toEqual(["send.reply", "send.reply.refused.key_reused"]);
+  });
+
+  it("explains malformed recipients and invalid idempotency keys to the agent", async () => {
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Synthetic", provider: "fake" },
+      listFolders: async () => [],
+      search: async () => [],
+      read: async () => { throw new Error("not used"); },
+      send: async () => ({ messageId: "sent-1" }),
+    };
+    const gateway = new HostMailGateway({ providers: [provider], audit: () => undefined });
+    const principal = { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" };
+    const badRecipient = await gateway
+      .callTool(principal, "send", {
+        action: "new", grant_id: "mailbox-1", idempotency_key: "valid-key-0001",
+        to: ["not an address"], subject: "Synthetic", body: "Hello",
+      })
+      .catch((error: unknown) => error);
+    expect(badRecipient).toBeInstanceOf(ReadableRefusal);
+    expect(messageForAgents(badRecipient)).toContain("exactly one address");
+
+    const badKey = await gateway
+      .callTool(principal, "send", {
+        action: "new", grant_id: "mailbox-1", idempotency_key: "short",
+        to: ["a@example.invalid"], subject: "Synthetic", body: "Hello",
+      })
+      .catch((error: unknown) => error);
+    expect(badKey).toBeInstanceOf(ReadableRefusal);
+    expect(messageForAgents(badKey)).toContain("8 to 128");
   });
 });

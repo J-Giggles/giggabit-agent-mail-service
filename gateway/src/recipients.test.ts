@@ -103,6 +103,8 @@ describe("Sender of a real message", () => {
     ["an unquoted label", "Jane Doe [EXT] <a@example.invalid>", "a@example.invalid"],
     ["capital letters in the domain", "a@Example.INVALID", "a@example.invalid"],
     ["an encoded domain", "a@xn--exmple-cua.invalid", "a@xn--exmple-cua.invalid"],
+    ["an encoded domain as its own name", '"a@xn--exmple-cua.invalid" <a@xn--exmple-cua.invalid>', "a@xn--exmple-cua.invalid"],
+    ["another encoded domain in the name", '"b@xn--exmple-cua.invalid" <a@xn--exmple-cua.invalid>', undefined],
     ["a nested comment", '"Real" (x (y) <evil@two.invalid>) <real@one.invalid>', undefined],
     ["an escaped parenthesis in a comment", "Real (x \\) <evil@two.invalid>) <real@one.invalid>", undefined],
     ["a comment that hides more of the domain", "real@one.invalid(\\).evil.invalid x)", undefined],

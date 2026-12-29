@@ -266,7 +266,9 @@ describe("Sends with an uncertain outcome", () => {
       body: "Synthetic",
     };
     expect(await send({ ...reply, idempotency_key: "reply-0001" })).toMatchObject({ outcome: "uncertain" });
-    await expect(send({ ...reply, idempotency_key: "reply-0002" })).rejects.toThrow("already replied");
+    await expect(send({ ...reply, idempotency_key: "reply-0002" })).rejects.toThrow(
+      /already replied.*proves nothing.*Ask the recipient or the operator/,
+    );
     // The stored answer does not depend on the original message still being there.
     expect(await send({ ...reply, message_ref: "moved", idempotency_key: "reply-0001" })).toMatchObject({
       outcome: "uncertain",

@@ -8,7 +8,7 @@ import { FolderCreateRefusal, ReadableRefusal } from "./provider.js";
 const sendRefusals = {
   frozen: "The mail circuit breaker is open for this mailbox grant, because too many messages were sent. Only the operator can close it. Nothing was sent.",
   automatic: "The gateway refused an automatic response target: this message came from a mailing list or a program. Nothing was sent. Do not answer its sender in another way. Only send a new message to a person whose address you know.",
-  already_replied: "The gateway already replied to this inbound message, or may have. Nothing was sent now. Check the Sent folder.",
+  already_replied: "The gateway already replied to this inbound message, or may have. Nothing was sent now. A Sent folder without the reply proves nothing, because not every provider stores one. Ask the recipient or the operator before you send it in another way.",
   too_many_recipients: "The message has more recipients than the recipient limit of this mailbox allows. Nothing was sent.",
   rate_limited: "The outbound rate limit was reached, so the mail circuit breaker opened. Only the operator can close it. Nothing was sent.",
 };
@@ -258,7 +258,9 @@ export class MailCircuitBreaker {
 
   reserve(input: ReserveInput): Reservation {
     if (!IDEMPOTENCY_KEY_PATTERN.test(input.idempotencyKey)) {
-      throw new Error("idempotency key is invalid");
+      throw new ReadableRefusal(
+        "idempotency key is invalid: use 8 to 128 ASCII letters, digits, or . _ : -, starting with a letter or digit.",
+      );
     }
     const entryKey = `${input.grantId}:${input.idempotencyKey}`;
     const previous = this.previousResult(input.grantId, input.idempotencyKey, input.request, input.replyToRef);

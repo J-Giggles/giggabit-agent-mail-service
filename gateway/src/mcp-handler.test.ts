@@ -316,6 +316,10 @@ describe("Gateway Streamable HTTP MCP seam", () => {
     expect(messageForAgents(new UnreadableMessageError("too_large"))).toContain("too_large");
     expect(messageForAgents(new UnreadableMessageError("busy"))).toContain("Try again in a minute");
     expect(messageForAgents(new SendRefusal("automatic"))).toContain("mailing list");
+    const alreadyReplied = messageForAgents(new SendRefusal("already_replied"));
+    expect(alreadyReplied).toContain("proves nothing");
+    expect(alreadyReplied).toContain("Ask the recipient or the operator");
+    expect(alreadyReplied).not.toContain("Check the Sent folder.");
     expect(messageForAgents(new FolderCreateRefusal("invalidPath"))).toContain("Use slash");
   });
 

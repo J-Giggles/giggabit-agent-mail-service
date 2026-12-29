@@ -57,7 +57,7 @@ export interface SenderInfo {
  */
 export function describeSender(fromLine: string | undefined, parsedSender: string | undefined, shown = ""): SenderInfo {
   const agreed = agreedSender(fromLine, parsedSender);
-  if (agreed && !misleads(shown, parsedSender!)) return { address: agreed };
+  if (agreed && !misleads(shown, [agreed, parsedSender!])) return { address: agreed };
   if (agreed) return { address: agreed, warning: MISLEADING_NAME };
   const address = parsedSender === undefined ? undefined : recipientAddress(parsedSender);
   return address
@@ -69,13 +69,16 @@ export function describeSender(fromLine: string | undefined, parsedSender: strin
 export const MISLEADING_NAME = "The sender's name shows another address, or hides the order of its letters. Confirm the address before you reply.";
 
 /** Tells whether the name shows an address that is not the sender's, or changes the order in which text is shown. */
-function misleads(shown: string, sender: string): boolean {
+function misleads(shown: string, senders: string[]): boolean {
   if (/[\u202a-\u202e\u2066-\u2069]/.test(shown)) return true;
   const plain = (text: string) => text.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFKC").toLowerCase();
-  const own = plain(sender).replace(/^['.]|['.]$/g, "");
-  // Some programs write the address in single quotes, or an at sign before it.
   const bare = (text: string) => text.replace(/^['.]|['.]$/g, "");
-  const isOwn = (text: string) => [own, `@${own}`].includes(bare(text));
+  const own = new Set(senders.map((sender) => bare(plain(sender))));
+  // Some programs write the address in single quotes, or an at sign before it.
+  const isOwn = (text: string) => {
+    const value = bare(text);
+    return own.has(value) || (value.startsWith("@") && own.has(value.slice(1)));
+  };
   const isOther = (text: string) => {
     const word = bare(text);
     const at = word.search(/[^@]@/) + 1;

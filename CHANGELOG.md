@@ -58,8 +58,14 @@ notes.
 - let agents discard a downloaded attachment, which frees its space in quarantine;
 - send no reply for a run that ended while the gateway was reading the original
   message;
-- tell agents why a message cannot be read or a send was refused, and do not call a
-  message missing when the connection ended;
+- tell agents why a message cannot be read or a send was refused (including malformed
+  recipients, invalid idempotency keys, and caveats on Sent folders for already-replied
+  messages), and do not call a message missing when the connection ended;
+- keep inline `cid:` links in parsed HTML so large inline images do not inflate HTML
+  size checks or mark complete reads as truncated;
+- accept a sender's own punycode domain in the display name without a misleading-name
+  warning;
+- let the built admin and operator CLI commands run when started through a symlink;
 - say so when an idempotency key comes back with another message, instead of returning
   the first answer;
 - warn about a sender whose display name shows another address;

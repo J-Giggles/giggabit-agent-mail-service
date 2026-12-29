@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createCipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -204,6 +204,20 @@ describe("Built admin command", () => {
     const built = await readFile(join(build, "vault.js"), "utf8");
     expect(built).toContain(`"${LABELS.july}"`);
     expect(built).toContain(`"${LABELS.public}"`);
+  });
+
+  it("runs when started through a symlink", async () => {
+    const { directory } = await setup();
+    const link = join(directory, "admin-link.js");
+    await symlink(join(build, "admin-main.js"), link);
+    await writeFile(join(directory, "mail-vault-master"), KEY, { mode: 0o600 });
+    const { status, stdout } = spawnSync(process.execPath, [link, "check-state", "--state-dir", directory], {
+      encoding: "utf8",
+      env: { ...process.env, CREDENTIALS_DIRECTORY: directory },
+      input: "",
+    });
+    expect(status).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ ok: true, problems: [] });
   });
 
   it("checks the state without changing it, and adopts July only on request", async () => {
