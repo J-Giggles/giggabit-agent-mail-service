@@ -68,19 +68,26 @@ not authorize. Pause for owner input when any precondition is missing.
      Inbox folder, unique attempt ID, request time, recipient alias, exact sender, exact hostname,
      and public key.
    - If the `magic_link` tool is missing or `claim` returns `outcome: "disabled"`, emit
-     `capability_off` and stop. Retry only a missing-message result with the same correlation fields,
-     using a bounded wait. Do not retry ambiguity, identity, hostname, authorization, search-limit,
-     or ownership failures. If no claim succeeds for any other reason, emit `claim_failed` and stop
-     (there is no claim to release).
+     `capability_off` and stop. Retry `claim` only when the gateway returns the exact
+     missing-message refusal `"No matching magic-link message has arrived yet."`, using a bounded
+     wait with the same correlation fields. Do not retry any other failure (including
+     `Mail gateway operation failed.`, search-limit, ambiguity, identity, hostname, authorization,
+     or ownership failures): if no claim succeeds within the bounded wait or any other failure
+     occurs, emit `claim_failed` and stop (there is no claim to release).
    - Require `RSA-OAEP-256+A256GCM`; unwrap `encrypted_key`, then decrypt `ciphertext` with AES-GCM
      using `iv` and `auth_tag`.
    - Parse the decrypted value as a URL. Require protocol `https:` and an exact, case-insensitive
      hostname match. Reject credentials, fragments, or any second candidate.
    - Catch any algorithm, decryption, or URL-validation failure inside the isolate without letting
-     exception or URL text escape, attempt `magic_link release` (best effort), never retry the
-     rejected link, and emit `invalid_link_rejected`.
+     exception or URL text escape, attempt `magic_link release` (best effort, catching any release
+     error), never retry the rejected link, and emit `invalid_link_rejected`.
    - Call the collaborative browser's `preview_navigate` from inside the isolate. Never return the
-     URL or nested navigation result.
+     URL or nested navigation result. Catch any exception thrown by `preview_navigate`, browser
+     state inspection, sign-out, `consume`, or `release` inside the isolate, discard the exception
+     text so no URL or error detail can escape, and map to one of the secret-free labels below.
+     After a `preview_navigate` failure, still inspect the browser state and classify it into the
+     three account-check outcomes below before deciding whether to consume, sign out and release,
+     or release; treat a browser state inspection failure as **another or unknown account**.
    - Inspect the resulting browser state inside the isolate and classify the account check into
      exactly one of three results (never returning page content):
      - **expected account**: the page confirms the expected test account is signed in;

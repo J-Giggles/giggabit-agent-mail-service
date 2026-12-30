@@ -611,12 +611,20 @@ describe("Magic-link claim gateway seam", () => {
     ["has no arrival time from the mail server", { arrivedAt: "" }],
   ])("refuses a message that %s, and still claims the genuine one beside it", async (_name, overrides) => {
     const crafted = signIn("crafted", overrides);
-    await expect(claim([crafted])).rejects.toThrow("magic link message correlation failed");
+    await expect(claim([crafted])).rejects.toThrow("No matching magic-link message has arrived yet.");
     expect((await claim([crafted, signIn("genuine")])).url).toContain("token=genuine");
   });
 
-  it("refuses when two messages match, because one of them may be forged", async () => {
-    await expect(claim([signIn("one"), signIn("two")])).rejects.toThrow("magic link message correlation failed");
+  it("distinguishes zero matching messages (readable retry refusal) from two matching messages (generic failure)", async () => {
+    const emptyError = await claim([]).catch((value) => value);
+    expect(emptyError).toBeInstanceOf(ReadableRefusal);
+    expect(messageForAgents(emptyError)).toBe("No matching magic-link message has arrived yet.");
+
+    const ambiguousError = await claim([signIn("one"), signIn("two")]).catch((value) => value);
+    expect(ambiguousError).toBeInstanceOf(Error);
+    expect(ambiguousError).not.toBeInstanceOf(ReadableRefusal);
+    expect((ambiguousError as Error).message).toBe("magic link message correlation failed");
+    expect(messageForAgents(ambiguousError)).toBe("Mail gateway operation failed.");
   });
 
   it("accepts a message that arrived in the same second as the request", async () => {
@@ -667,8 +675,8 @@ describe("Magic-link claim gateway seam", () => {
       expect(url).toContain("token=genuine");
     }
     // 10:00:00+02:00 and 03:00:00-05:00 both equal 08:00:00Z, after the message's 07:59:30Z arrival.
-    await expect(claim([signIn("genuine")], { requestTime: "2026-07-12T10:00:00+02:00" })).rejects.toThrow("correlation failed");
-    await expect(claim([signIn("genuine")], { requestTime: "2026-07-12T03:00:00-05:00" })).rejects.toThrow("correlation failed");
+    await expect(claim([signIn("genuine")], { requestTime: "2026-07-12T10:00:00+02:00" })).rejects.toThrow("No matching magic-link message has arrived yet.");
+    await expect(claim([signIn("genuine")], { requestTime: "2026-07-12T03:00:00-05:00" })).rejects.toThrow("No matching magic-link message has arrived yet.");
   });
 
   it("ignores pre-request truncated and skipped messages, while failing closed on undated or post-request ones", async () => {
@@ -796,5 +804,73 @@ describe("Magic-link claim gateway seam", () => {
     expect(search).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
     expect(trash).not.toHaveBeenCalled();
+  });
+
+  it("surfaces consume failures as generic errors without auditing magic_link.consume and rejects expired claims without calling trash", async () => {
+    const detail: MailMessageDetail = {
+      messageRef: "INBOX:consume-fail",
+      folder: "INBOX",
+      subject: "Sign in",
+      from: "login@example.invalid",
+      sender: { address: "login@example.invalid" },
+      to: ["test-alias@example.invalid"],
+      receivedAt: "2026-07-12T07:59:30.000Z",
+      arrivedAt: "2026-07-12T07:59:30.000Z",
+      text: "https://staging.example.invalid/auth/callback?token=consume-fail-secret",
+      attachments: [],
+    };
+    const trash = vi.fn(async () => {
+      throw new Error("provider trash failed");
+    });
+    const provider: MailboxProvider = {
+      grant: { grantId: "mailbox-1", label: "Test mailbox", provider: "fake" },
+      listFolders: async () => [],
+      search: async () => [{ ...detail, snippet: "Sign in" }],
+      read: async () => detail,
+      trash,
+    };
+    const events: string[] = [];
+    let now = new Date("2026-07-12T08:00:00.000Z");
+    const gateway = new HostMailGateway({
+      providers: [provider],
+      audit: (event) => {
+        events.push(event.action);
+      },
+      magicLinkPolicy,
+      now: () => now,
+    });
+    const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const owner = { tokenId: "token-1", runId: "run-owner", nodeId: "node-1", expiresAt: "2026-07-12T09:00:00.000Z" };
+    const claim = await gateway.callTool(owner, "magic_link", {
+      action: "claim",
+      grant_id: "mailbox-1",
+      attempt_id: "attempt-consume-fail",
+      request_time: "2026-07-12T07:59:00.000Z",
+      recipient_alias: "test-alias@example.invalid",
+      expected_sender: "login@example.invalid",
+      expected_hostname: "staging.example.invalid",
+      public_key: publicKey.export({ type: "spki", format: "pem" }).toString(),
+    });
+
+    const trashError = await gateway
+      .callTool(owner, "magic_link", { action: "consume", grant_id: "mailbox-1", claim_id: claim.claim_id })
+      .catch((value) => value);
+    expect(trashError).toBeInstanceOf(Error);
+    expect((trashError as Error).message).toBe("provider trash failed");
+    expect(messageForAgents(trashError)).toBe("Mail gateway operation failed.");
+    expect(trash).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["magic_link.claim"]);
+
+    // After the 5-minute claim expiry, consume rejects without calling provider.trash or auditing magic_link.consume.
+    trash.mockClear();
+    now = new Date("2026-07-12T08:05:00.001Z");
+    const expiredError = await gateway
+      .callTool(owner, "magic_link", { action: "consume", grant_id: "mailbox-1", claim_id: claim.claim_id })
+      .catch((value) => value);
+    expect(expiredError).toBeInstanceOf(Error);
+    expect((expiredError as Error).message).toBe("magic link claim expired");
+    expect(messageForAgents(expiredError)).toBe("Mail gateway operation failed.");
+    expect(trash).not.toHaveBeenCalled();
+    expect(events).toEqual(["magic_link.claim"]);
   });
 });

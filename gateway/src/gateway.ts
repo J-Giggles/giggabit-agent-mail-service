@@ -557,6 +557,9 @@ export class HostMailGateway {
           isExactSender(message.sender, expectedSender) &&
           message.to.some((address) => sameAddress(address, recipientAlias)),
       );
+      if (candidates.length === 0) {
+        throw new ReadableRefusal("No matching magic-link message has arrived yet.");
+      }
       if (candidates.length !== 1) throw new Error("magic link message correlation failed");
       assertRunning();
       const { messageRef } = candidates[0]!;
