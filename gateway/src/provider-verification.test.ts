@@ -125,8 +125,8 @@ describe("provider-safe verification harness", () => {
     expect(provider.move).toHaveBeenCalledWith(expect.objectContaining({ toFolder: "Folders.Agent Gateway Test" }));
   });
 
-  it("accepts plain selectable Drafts/Trash and selectable role fallbacks, and refuses unselectable or missing folders", async () => {
-    const plainProvider = {
+  it("resolves Drafts and Trash in provider order before checking selectability, and refuses unselectable or missing folders", async () => {
+    const plainDraftsAndTrashRole = {
       ...oauthProvider(),
       listFolders: async (options?: { selectableOnly?: boolean }): Promise<MailFolder[]> => (
         options?.selectableOnly
@@ -139,15 +139,56 @@ describe("provider-safe verification harness", () => {
     };
     // Reaches folder creation and send (which throws "unexpected send" in the mock) instead of demanding special-use flags.
     await expect(new ProviderVerificationHarness({
-      provider: plainProvider, testRecipient: "test@example.invalid", pollAttempts: 1,
+      provider: plainDraftsAndTrashRole, testRecipient: "test@example.invalid", pollAttempts: 1,
     }).run()).rejects.toThrow("unexpected send");
-    expect(plainProvider.ensureFolder).toHaveBeenCalledExactlyOnceWith("Agent Gateway Test");
+    expect(plainDraftsAndTrashRole.ensureFolder).toHaveBeenCalledExactlyOnceWith("Agent Gateway Test");
 
-    const unselectableDraftsProvider = {
+    // Symmetric case: plain selectable Trash + selectable Drafts role resolved from full list.
+    const plainTrashAndDraftsRole = {
       ...oauthProvider(),
       listFolders: async (options?: { selectableOnly?: boolean }): Promise<MailFolder[]> => (
         options?.selectableOnly
-          ? [{ path: "[Gmail]/Trash", name: "Trash", role: "trash" }]
+          ? [
+            { path: "Saved Drafts", name: "Saved Drafts" },
+            { path: "Trash", name: "Trash" },
+          ]
+          : [{ path: "Saved Drafts", name: "Saved Drafts", role: "drafts" }]
+      ),
+    };
+    await expect(new ProviderVerificationHarness({
+      provider: plainTrashAndDraftsRole, testRecipient: "test@example.invalid", pollAttempts: 1,
+    }).run()).rejects.toThrow("unexpected send");
+    expect(plainTrashAndDraftsRole.ensureFolder).toHaveBeenCalledExactlyOnceWith("Agent Gateway Test");
+
+    // When a plain selectable Drafts exists alongside an unselectable full-list \Drafts role, provider resolution picks
+    // the unselectable role folder first, so admin verify must refuse up front rather than creating TEST_FOLDER.
+    const shadowedByUnselectableRole = {
+      ...oauthProvider(),
+      listFolders: async (options?: { selectableOnly?: boolean }): Promise<MailFolder[]> => (
+        options?.selectableOnly
+          ? [
+            { path: "Drafts", name: "Drafts" },
+            { path: "[Gmail]/Trash", name: "Trash", role: "trash" },
+          ]
+          : [
+            { path: "Hidden/Drafts", name: "Drafts", role: "drafts" },
+            { path: "Drafts", name: "Drafts" },
+            { path: "[Gmail]/Trash", name: "Trash", role: "trash" },
+          ]
+      ),
+    };
+    await expect(new ProviderVerificationHarness({
+      provider: shadowedByUnselectableRole, testRecipient: "test@example.invalid", pollAttempts: 1,
+    }).run()).rejects.toThrow('Set up a selectable Drafts folder (named "Drafts" or with its IMAP special-use role)');
+    expect(shadowedByUnselectableRole.ensureFolder).not.toHaveBeenCalled();
+    expect(shadowedByUnselectableRole.send).not.toHaveBeenCalled();
+
+    // Missing or unselectable Trash is also refused before creating TEST_FOLDER.
+    const unselectableTrash = {
+      ...oauthProvider(),
+      listFolders: async (options?: { selectableOnly?: boolean }): Promise<MailFolder[]> => (
+        options?.selectableOnly
+          ? [{ path: "[Gmail]/Drafts", name: "Drafts", role: "drafts" }]
           : [
             { path: "[Gmail]/Drafts", name: "Drafts", role: "drafts" },
             { path: "[Gmail]/Trash", name: "Trash", role: "trash" },
@@ -155,10 +196,22 @@ describe("provider-safe verification harness", () => {
       ),
     };
     await expect(new ProviderVerificationHarness({
-      provider: unselectableDraftsProvider, testRecipient: "test@example.invalid", pollAttempts: 1,
-    }).run()).rejects.toThrow('Set up a selectable Drafts folder (named "Drafts" or with its IMAP special-use role)');
-    expect(unselectableDraftsProvider.ensureFolder).not.toHaveBeenCalled();
-    expect(unselectableDraftsProvider.send).not.toHaveBeenCalled();
+      provider: unselectableTrash, testRecipient: "test@example.invalid", pollAttempts: 1,
+    }).run()).rejects.toThrow('Set up a selectable Trash folder (named "Trash" or with its IMAP special-use role)');
+    expect(unselectableTrash.ensureFolder).not.toHaveBeenCalled();
+    expect(unselectableTrash.send).not.toHaveBeenCalled();
+
+    const missingTrash = {
+      ...oauthProvider(),
+      listFolders: async (): Promise<MailFolder[]> => [
+        { path: "[Gmail]/Drafts", name: "Drafts", role: "drafts" },
+      ],
+    };
+    await expect(new ProviderVerificationHarness({
+      provider: missingTrash, testRecipient: "test@example.invalid", pollAttempts: 1,
+    }).run()).rejects.toThrow('Set up a selectable Trash folder (named "Trash" or with its IMAP special-use role)');
+    expect(missingTrash.ensureFolder).not.toHaveBeenCalled();
+    expect(missingTrash.send).not.toHaveBeenCalled();
   });
 
   it("stops OAuth verification before the provider creates a folder when audit fails", async () => {

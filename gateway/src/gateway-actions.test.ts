@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { HostMailGateway } from "./gateway.js";
-import type { MailboxProvider } from "./provider.js";
+import { FolderCreateRefusal, type MailboxProvider } from "./provider.js";
 
 describe("Gateway mailbox write seam", () => {
   it("creates nested folders idempotently through the mailbox provider and audits each request", async () => {
@@ -102,9 +102,10 @@ describe("Gateway mailbox write seam", () => {
     }));
   });
 
-  it("checks the folder name and provider support before counting against the folder creation rate limit", async () => {
+  it("checks the folder name and provider support before counting against the folder creation rate limit, while auditing refusals", async () => {
     const ensureFolder = vi.fn(async (folder: string) => folder);
     const validateFolderCreate = vi.fn((folder: string) => {
+      if (folder === "password-denied") throw new FolderCreateRefusal("unsupportedProvider");
       if (folder.includes("..")) throw new Error("invalid folder name");
     });
     const provider: MailboxProvider = {
@@ -119,14 +120,26 @@ describe("Gateway mailbox write seam", () => {
     const gateway = new HostMailGateway({ providers: [provider], audit });
     const principal = { tokenId: "token-1", runId: "run-1", nodeId: "node-1", expiresAt: "2026-07-11T18:00:00.000Z" };
 
-    // 11 rejected pre-checks must not consume any of the 10-per-minute slots or write create audit records.
-    for (let index = 0; index < 11; index += 1) {
+    // 11 rejected pre-checks must audit refusals (without targetRef) and not consume any of the 10-per-minute slots.
+    await expect(
+      gateway.callTool(principal, "folders", { action: "create", grant_id: "mailbox-1", folder: "password-denied" }),
+    ).rejects.toThrow("mailboxes connected with a password");
+    for (let index = 0; index < 10; index += 1) {
       await expect(
         gateway.callTool(principal, "folders", { action: "create", grant_id: "mailbox-1", folder: `../bad-${index}` }),
       ).rejects.toThrow("invalid folder name");
     }
     expect(ensureFolder).not.toHaveBeenCalled();
-    expect(audit).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledTimes(11);
+    expect(audit).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      grantId: "mailbox-1", action: "folders.create.refused.unsupportedProvider",
+    }));
+    expect(audit).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      grantId: "mailbox-1", action: "folders.create.refused",
+    }));
+    for (const [event] of audit.mock.calls) {
+      expect(event).not.toHaveProperty("targetRef");
+    }
 
     // All 10 rate-limit slots remain available for valid requests.
     for (let index = 0; index < 10; index += 1) {
