@@ -135,4 +135,97 @@ minimum="$(sed -n 's/^readonly minimum_node=//p' "$repo_root/gateway/scripts/upg
   exit 1
 }
 
+# Admin wrapper handles help, missing args, unknown args, non-interactive refusal, and pkexec timeout.
+admin_wrapper="$repo_root/gateway/bin/giggabit-agent-mail-service-admin.in"
+mkdir -p "$sandbox/admin-fake"
+cat > "$sandbox/admin-fake/id" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi
+EOF
+cat > "$sandbox/admin-fake/pkexec" <<EOF
+#!/bin/sh
+echo called >> "$sandbox/pkexec-called"
+if [ -e "$sandbox/pkexec-hang" ]; then exec sleep 60; fi
+echo "pkexec-ran \$*"
+EOF
+cat > "$sandbox/admin-fake/timeout" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$sandbox/timeout-args"
+if [ "\$1" = --foreground ] && [ "\$2" = --preserve-status ] && [ "\$3" = --kill-after=5 ]; then
+  shift 4
+  exec /usr/bin/timeout --foreground --preserve-status --kill-after=1 1 "\$@"
+fi
+exec /usr/bin/timeout "\$@"
+EOF
+chmod 755 "$sandbox/admin-fake/id" "$sandbox/admin-fake/pkexec" "$sandbox/admin-fake/timeout"
+
+run_admin() {
+  env -u DISPLAY -u WAYLAND_DISPLAY PATH="$sandbox/admin-fake:$PATH" sh "$admin_wrapper" "$@" </dev/null
+}
+
+help_out="$(run_admin --help)"
+grep -q 'Usage: giggabit-agent-mail-service-admin' <<<"$help_out"
+grep -q 'check-state' <<<"$help_out"
+run_admin -h >/dev/null
+run_admin help >/dev/null
+run_admin list --help >/dev/null
+[[ ! -e "$sandbox/pkexec-called" ]] || { echo 'admin --help unexpectedly invoked pkexec' >&2; exit 1; }
+
+status=0
+noarg_out="$(run_admin 2>&1)" || status=$?
+[[ "$status" -eq 2 ]] || { echo "admin (no args) returned $status instead of 2" >&2; exit 1; }
+grep -q 'Usage: giggabit-agent-mail-service-admin' <<<"$noarg_out"
+[[ ! -e "$sandbox/pkexec-called" ]] || { echo 'admin (no args) unexpectedly invoked pkexec' >&2; exit 1; }
+
+for bad_args in 'bogus' '--unknown' 'bogus --help'; do
+  status=0
+  # shellcheck disable=SC2086 # Intentional word splitting of test cases.
+  bad_out="$(run_admin $bad_args 2>&1)" || status=$?
+  [[ "$status" -eq 2 ]] || { echo "admin ($bad_args) returned $status instead of 2" >&2; exit 1; }
+  grep -q 'Unknown command' <<<"$bad_out"
+  [[ ! -e "$sandbox/pkexec-called" ]] || { echo "admin ($bad_args) unexpectedly invoked pkexec" >&2; exit 1; }
+done
+
+status=0
+nonint_out="$(run_admin list 2>&1)" || status=$?
+[[ "$status" -eq 1 ]] || { echo "non-interactive admin returned $status instead of 1" >&2; exit 1; }
+grep -q 'interactive terminal or graphical session' <<<"$nonint_out"
+[[ ! -e "$sandbox/pkexec-called" ]] || { echo 'non-interactive admin unexpectedly invoked pkexec' >&2; exit 1; }
+
+# Non-interactive install and uninstall also refuse before calling pkexec.
+status=0
+install_nonint="$(env -u DISPLAY -u WAYLAND_DISPLAY PATH="$sandbox/admin-fake:$PATH" "$repo_root/scripts/install.sh" </dev/null 2>&1)" || status=$?
+[[ "$status" -eq 1 ]] || { echo "non-interactive install returned $status instead of 1" >&2; exit 1; }
+grep -q 'interactive terminal or graphical session' <<<"$install_nonint"
+[[ ! -e "$sandbox/pkexec-called" ]] || { echo 'non-interactive install unexpectedly invoked pkexec' >&2; exit 1; }
+
+status=0
+uninstall_nonint="$(env -u DISPLAY -u WAYLAND_DISPLAY PATH="$sandbox/admin-fake:$PATH" "$repo_root/scripts/uninstall.sh" </dev/null 2>&1)" || status=$?
+[[ "$status" -eq 1 ]] || { echo "non-interactive uninstall returned $status instead of 1" >&2; exit 1; }
+grep -q 'interactive terminal or graphical session' <<<"$uninstall_nonint"
+[[ ! -e "$sandbox/pkexec-called" ]] || { echo 'non-interactive uninstall unexpectedly invoked pkexec' >&2; exit 1; }
+
+# With DISPLAY or WAYLAND_DISPLAY set, pkexec runs under timeout and a hanging pkexec times out cleanly.
+touch "$sandbox/pkexec-hang"
+: > "$sandbox/timeout-args"
+status=0
+timeout_out="$(DISPLAY=:0 env -u WAYLAND_DISPLAY PATH="$sandbox/admin-fake:$PATH" sh "$admin_wrapper" list </dev/null 2>&1)" || status=$?
+[[ "$status" -eq 143 ]] || { echo "hanging admin pkexec returned $status instead of 143" >&2; exit 1; }
+grep -q 'Administrator authorization timed out.' <<<"$timeout_out"
+grep -q '^--foreground --preserve-status --kill-after=5 120 pkexec /usr/local/libexec/giggabit-agent-mail-service-admin-root list$' "$sandbox/timeout-args"
+
+: > "$sandbox/timeout-args"
+status=0
+WAYLAND_DISPLAY=wayland-0 env -u DISPLAY PATH="$sandbox/admin-fake:$PATH" sh "$admin_wrapper" add-google </dev/null >/dev/null 2>&1 || status=$?
+[[ "$status" -eq 143 ]] || { echo "hanging interactive admin pkexec returned $status instead of 143" >&2; exit 1; }
+grep -q '^--foreground --preserve-status --kill-after=5 900 pkexec /usr/local/libexec/giggabit-agent-mail-service-admin-root add-google$' "$sandbox/timeout-args"
+
+: > "$sandbox/timeout-args"
+status=0
+uninstall_timeout="$(DISPLAY=:0 env -u WAYLAND_DISPLAY PATH="$sandbox/admin-fake:$PATH" "$repo_root/scripts/uninstall.sh" </dev/null 2>&1)" || status=$?
+[[ "$status" -eq 143 ]] || { echo "hanging uninstall pkexec returned $status instead of 143" >&2; exit 1; }
+grep -q 'Administrator authorization timed out.' <<<"$uninstall_timeout"
+grep -q '^--foreground --preserve-status --kill-after=5 120 pkexec .*/gateway/scripts/uninstall-system-service\.sh preserve$' "$sandbox/timeout-args"
+rm -f "$sandbox/pkexec-hang"
+
 echo 'Lifecycle command behavior passed.'

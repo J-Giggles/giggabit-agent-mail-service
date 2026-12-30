@@ -9,6 +9,7 @@ status, never secret values, host addresses, or mailbox data.
 - Confirm `/var/lib/systemd` is persistent.
 - Authenticate Tailscale and confirm it has an IPv4 address.
 - Install `pkexec`, or run the displayed privileged step in a local terminal.
+- `giggabit-agent-mail-service-admin --help` prints available commands without asking for root access. Commands that require administrator access refuse immediately when run without a terminal or graphical display, and time out if authorization is not completed.
 
 ## Provider onboarding fails
 

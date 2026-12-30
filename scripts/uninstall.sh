@@ -43,7 +43,20 @@ if [[ "$dry_run" == yes ]]; then
   exit 0
 fi
 
-command -v pkexec >/dev/null 2>&1 || { echo 'pkexec is required' >&2; exit 1; }
 mode=preserve
 [[ "$purge" == yes ]] && mode=purge
-exec pkexec "$repo_root/gateway/scripts/uninstall-system-service.sh" "$mode"
+if ((EUID == 0)); then
+  exec "$repo_root/gateway/scripts/uninstall-system-service.sh" "$mode"
+fi
+command -v pkexec >/dev/null 2>&1 || { echo 'pkexec is required' >&2; exit 1; }
+command -v timeout >/dev/null 2>&1 || { echo 'timeout is required' >&2; exit 1; }
+if [[ ! -t 0 && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+  echo 'Uninstallation requires an interactive terminal or graphical session to ask for administrator access.' >&2
+  exit 1
+fi
+status=0
+timeout --foreground --preserve-status --kill-after=5 120 pkexec "$repo_root/gateway/scripts/uninstall-system-service.sh" "$mode" || status=$?
+if [[ "$status" -eq 124 || "$status" -eq 143 ]]; then
+  echo 'Administrator authorization timed out.' >&2
+fi
+exit "$status"

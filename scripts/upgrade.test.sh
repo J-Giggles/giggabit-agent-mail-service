@@ -415,14 +415,32 @@ FAKE
   fake sudo <<'FAKE'
 #!/usr/bin/bash
 [[ ! -e @T@/state/no-sudo ]] || exit 1
-[[ "$1" != -v ]] || exit 0
+[[ "$1" != -v && "$*" != '-n -v' ]] || exit 0
 exec unshare --user --map-root-user "$@"
 FAKE
-  fake pkexec <<< $'#!/bin/sh\nexit 127'
+  fake pkexec <<'FAKE'
+#!/bin/sh
+echo "pkexec $*" >> @T@/state/log
+if [ -e @T@/state/pkexec-hang ]; then exec sleep 60; fi
+exit 127
+FAKE
+  fake timeout <<'FAKE'
+#!/bin/sh
+echo "timeout $*" >> @T@/state/timeout-log
+if [ -e @T@/state/pkexec-hang ] && [ "$1" = --foreground ] && [ "$2" = --preserve-status ] && [ "$3" = --kill-after=5 ]; then
+  shift 4
+  exec /usr/bin/timeout --foreground --preserve-status --kill-after=1 1 "$@"
+fi
+exec /usr/bin/timeout "$@"
+FAKE
   fake tailscale <<< $'#!/bin/sh\n[ ! -e @T@/state/no-tailscale ] || exit 1\necho 100.64.0.1'
 }
 as_user() {
-  out="$(PATH="$t/fake:$PATH" unshare --user --map-user=1000 --map-group=1000 bash "$t/repo/scripts/upgrade.sh" "$@" 2>&1)" && code=0 || code=$?
+  out="$(env -u DISPLAY -u WAYLAND_DISPLAY PATH="$t/fake:$PATH" unshare --user --map-user=1000 --map-group=1000 bash "$t/repo/scripts/upgrade.sh" "$@" </dev/null 2>&1)" && code=0 || code=$?
+  last="${out##*$'\n'}"
+}
+as_display_user() {
+  out="$(DISPLAY=:0 PATH="$t/fake:$PATH" unshare --user --map-user=1000 --map-group=1000 bash "$t/repo/scripts/upgrade.sh" </dev/null 2>&1)" && code=0 || code=$?
   last="${out##*$'\n'}"
 }
 says() { if [[ "$code" == "$2" && "$last" == "$3"* ]]; then echo "ok   $1"; else bad "$1" "expected $2 $3, got $code"; fi; }
@@ -517,8 +535,13 @@ user_part_cases() {
   as_user --rollback; says 'upgrade.sh --rollback' 0 'PASS: The earlier build is back'; whole 'upgrade.sh --rollback' july active
   touch "$t/state/no-tailscale"; as_user; says 'upgrade.sh without Tailscale' 1 'FAIL: An authenticated Tailscale'; rm "$t/state/no-tailscale"
   touch "$t/state/bad-tests"; as_user; says 'upgrade.sh with failing tests' 1 'FAIL: A step failed before the upgrade began. Nothing was changed.'; whole 'upgrade.sh with failing tests' july active
-  rm "$t/state/bad-tests"; touch "$t/state/no-sudo"; as_user; says 'upgrade.sh without root access' 3 'ATTENTION: No result came back.'; whole 'upgrade.sh without root access' july active
-  rm "$t/state/no-sudo"; sed -i 's/"0.1.0"/"9.0.0"/' "$program/package.json"; as_user
+  rm "$t/state/bad-tests"; touch "$t/state/no-sudo"
+  as_user; says 'upgrade.sh without terminal or display refuses before pkexec' 1 'FAIL: An upgrade requires an interactive terminal or graphical session'; whole 'upgrade.sh without terminal or display' july active
+  ! grep -q '^pkexec ' "$t/state/log" || bad 'upgrade.sh without terminal or display' 'it invoked pkexec'
+  as_display_user; says 'upgrade.sh without root access' 3 'ATTENTION: No result came back.'; whole 'upgrade.sh without root access' july active
+  grep -q '^timeout --foreground --preserve-status --kill-after=5 1200 pkexec ' "$t/state/timeout-log" || bad 'upgrade.sh pkexec timeout' 'pkexec did not run under timeout'
+  touch "$t/state/pkexec-hang"; as_display_user; says 'upgrade.sh hanging pkexec times out' 3 'ATTENTION: No result came back.'; whole 'upgrade.sh hanging pkexec' july active
+  rm "$t/state/pkexec-hang" "$t/state/no-sudo"; sed -i 's/"0.1.0"/"9.0.0"/' "$program/package.json"; as_user
   says 'upgrade.sh to an older version' 1 'FAIL: A step failed before the upgrade began.'
   [[ -z "$(find /tmp -maxdepth 2 -name payload -newer "$t/repo" 2>/dev/null)" ]] || bad 'upgrade.sh' 'a payload is left in the temporary directory'
 }

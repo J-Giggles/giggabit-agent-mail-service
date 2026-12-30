@@ -43,10 +43,15 @@ if [[ "$dry_run" == yes ]]; then
   exit 0
 fi
 
+if [[ ! -t 0 && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+  echo 'Installation requires an interactive terminal or graphical session to ask for administrator access.' >&2
+  exit 1
+fi
+
 "$repo_root/scripts/check-installation.sh" /opt/giggabit-agent-mail-service \
   /etc/systemd/system/giggabit-agent-mail-service.service
 
-for command in bun node jq openssl tailscale systemd-creds pkexec; do
+for command in bun node jq openssl tailscale systemd-creds pkexec timeout; do
   require_command "$command"
 done
 node "$repo_root/scripts/version-policy.mjs" at-least "$(node -p 'process.versions.node')" 24.18.0
@@ -70,4 +75,9 @@ if [[ ! "$tailscale_ip" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
 fi
 
 agent_user="$(id -un)"
-exec pkexec "$repo_root/gateway/scripts/install-system-service.sh" "$repo_root/gateway" "$agent_user" "$tailscale_ip"
+status=0
+timeout --foreground --preserve-status --kill-after=5 1200 pkexec "$repo_root/gateway/scripts/install-system-service.sh" "$repo_root/gateway" "$agent_user" "$tailscale_ip" || status=$?
+if [[ "$status" -eq 124 || "$status" -eq 143 ]]; then
+  echo 'Administrator authorization timed out.' >&2
+fi
+exit "$status"
