@@ -1,2 +1,103 @@
 #!/bin/sh
-exec pkexec /usr/local/libexec/giggabit-agent-mail-service-admin-root "$@"
+set -eu
+
+ADMIN_ROOT=/usr/local/libexec/giggabit-agent-mail-service-admin-root
+
+usage() {
+  cat <<'EOF'
+Usage: giggabit-agent-mail-service-admin <command> [options]
+
+Account commands (service stays running):
+  accounts                     List accounts and their last check
+  test-account [ID]            Test one account now
+  test-accounts                Test all accounts now
+  reconnect [ID]               Update servers or password for a password account
+  add-account                  Add a new password account
+  allow-agents [ID]            Allow agents to use an account
+  stop-agents [ID]             Stop agents from using an account
+
+Account page commands (service stays running):
+  page-setup                   Turn the account page on
+  page-off                     Turn the account page off and remove devices
+  page-code                    Create a one-time sign-in code for the page
+  add-device                   Register a phone or laptop for the page
+  remove-device                Remove a registered device
+
+Master key commands:
+  new-key                      Rotate the vault master key
+  remove-old-key               Delete the previous master key and saved state copy
+
+Vault and state commands (service pauses briefly):
+  list                         List stored mailbox grants
+  check-state [--adopt-july]   Verify stored logins, send state, audit, and policy
+  revoke                       Revoke a stored mailbox grant
+  verify                       Run provider verification against a mailbox grant
+  add-password                 Add or update a password mailbox grant
+  add-microsoft                Add or update a Microsoft OAuth mailbox grant
+  add-google                   Add or update a Google OAuth mailbox grant
+  reset-circuit                Reset an open outbound send circuit breaker
+
+Options:
+  -h, --help                   Show this help text without asking for root access
+EOF
+}
+
+if [ "$#" -eq 0 ]; then
+  usage >&2
+  exit 2
+fi
+
+case "$1" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+esac
+
+case "$1" in
+  list|accounts|allow-agents|stop-agents|page-off|page-code)
+    pkexec_timeout=120
+    ;;
+  check-state|test-account|test-accounts|revoke|verify|add-password|add-microsoft|add-google|reset-circuit|reconnect|add-account|page-setup|add-device|remove-device|new-key|remove-old-key)
+    pkexec_timeout=900
+    ;;
+  *)
+    echo "Unknown command. Run 'giggabit-agent-mail-service-admin --help' to see available commands." >&2
+    exit 2
+    ;;
+esac
+
+if [ "$#" -eq 2 ]; then
+  case "$2" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+  esac
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+  exec "$ADMIN_ROOT" "$@"
+fi
+
+if [ ! -t 0 ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  echo "This command requires an interactive terminal or graphical session to ask for administrator access." >&2
+  exit 1
+fi
+
+if ! command -v pkexec >/dev/null 2>&1; then
+  echo "pkexec is required to run administrator commands." >&2
+  exit 1
+fi
+if ! command -v timeout >/dev/null 2>&1; then
+  echo "timeout is required to run administrator commands." >&2
+  exit 1
+fi
+
+# Bounds unattended pre-authorization prompts; --preserve-status keeps an already-authorized root command's exit code.
+status=0
+timeout --foreground --preserve-status --kill-after=5 "$pkexec_timeout" pkexec "$ADMIN_ROOT" "$@" || status=$?
+if [ "$status" -eq 124 ] || [ "$status" -eq 143 ]; then
+  echo "Administrator authorization timed out." >&2
+fi
+exit "$status"

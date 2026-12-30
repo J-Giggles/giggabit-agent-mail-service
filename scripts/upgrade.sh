@@ -85,10 +85,28 @@ tree_digest() {
 as_root() {
   local code=0 elevate=pkexec
   # A user without sudo rights may still be allowed to use pkexec.
-  if command -v sudo >/dev/null 2>&1 && sudo -v; then elevate=sudo; fi
+  if command -v sudo >/dev/null 2>&1; then
+    if [[ ! -t 0 && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+      if sudo -n -v 2>/dev/null; then elevate=sudo; fi
+    elif sudo -v; then
+      elevate=sudo
+    fi
+  fi
+  if [[ "$elevate" == pkexec ]]; then
+    command -v pkexec >/dev/null 2>&1 || fail 'pkexec is required when sudo is unavailable. Nothing was changed.'
+    command -v timeout >/dev/null 2>&1 || fail 'timeout is required when using pkexec. Nothing was changed.'
+    if [[ ! -t 0 && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+      fail 'An upgrade requires an interactive terminal or graphical session to ask for administrator access. Nothing was changed.'
+    fi
+  fi
   # The root part ignores these signals, so wait for its result.
   trap '' INT TERM HUP QUIT TSTP PIPE
-  "$elevate" /usr/bin/bash -p -- "$gateway/scripts/upgrade-root.sh" "$@" || code=$?
+  if [[ "$elevate" == pkexec ]]; then
+    # GNU timeout resets SIGTERM for its child; --preserve-status preserves upgrade-root.sh's exit code if it outlives the limit.
+    timeout --foreground --preserve-status --kill-after=5 1200 pkexec /usr/bin/bash -p -- "$gateway/scripts/upgrade-root.sh" "$@" || code=$?
+  else
+    sudo /usr/bin/bash -p -- "$gateway/scripts/upgrade-root.sh" "$@" || code=$?
+  fi
   case "$code" in
     10 | 11 | 13)
       # It has already printed the result.

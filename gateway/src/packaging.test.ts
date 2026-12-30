@@ -52,6 +52,41 @@ describe("system package templates", () => {
     expect(unit).toContain("/opt/giggabit-agent-mail-service/bin/giggabit-agent-mail-service");
   });
 
+  it("answers admin help locally, whitelists every admin subcommand, and bounds every pkexec call with a timeout", async () => {
+    const [adminWrapper, adminRoot, installScript, uninstallScript, upgradeScript] = await Promise.all([
+      readFile(join(packageRoot, "bin", "giggabit-agent-mail-service-admin.in"), "utf8"),
+      readFile(join(packageRoot, "bin", "giggabit-agent-mail-service-admin-root.in"), "utf8"),
+      readFile(join(packageRoot, "..", "scripts", "install.sh"), "utf8"),
+      readFile(join(packageRoot, "..", "scripts", "uninstall.sh"), "utf8"),
+      readFile(join(packageRoot, "..", "scripts", "upgrade.sh"), "utf8"),
+    ]) as [string, string, string, string, string];
+
+    const rootCommands = [...adminRoot.matchAll(/^\s*([a-z0-9|-]+(?:\s*\|\s*[a-z0-9-]+)*)\)/gm)]
+      .flatMap((match) => match[1]!.split("|").map((item) => item.trim()));
+    expect(rootCommands.length).toBeGreaterThanOrEqual(14);
+    const vaultCommands = [
+      "list", "check-state", "revoke", "verify", "add-password", "add-microsoft", "add-google", "reset-circuit",
+    ];
+    const dispatchMatch = adminWrapper.match(/case "\$1" in\n\s+list\|[\s\S]*?\nesac/);
+    expect(dispatchMatch).not.toBeNull();
+    const dispatchBlock = dispatchMatch![0];
+    for (const command of [...rootCommands, ...vaultCommands]) {
+      expect(dispatchBlock, `missing admin subcommand ${command} in dispatch case`).toMatch(
+        new RegExp(`(^|[| ])${command}([| )])`, "m"),
+      );
+    }
+
+    for (const [name, script] of [
+      ["giggabit-agent-mail-service-admin.in", adminWrapper],
+      ["install.sh", installScript],
+      ["uninstall.sh", uninstallScript],
+      ["upgrade.sh", upgradeScript],
+    ] as const) {
+      expect(script, `${name} must not exec bare pkexec`).not.toMatch(/^\s*exec\s+pkexec\b/m);
+      expect(script, `${name} must bound pkexec with timeout`).toMatch(/timeout\s+--foreground\s+--preserve-status\s+--kill-after=5\s+(?:\d+|"\$pkexec_timeout")\s+pkexec\b/);
+    }
+  });
+
   it("installs idempotently with protected host-bound credentials on supported package families", async () => {
     const installer = await readFile(join(packageRoot, "scripts", "install-system-service.sh"), "utf8");
 

@@ -6,6 +6,11 @@ notes.
 
 ## Unreleased
 
+- handle `--help`, missing arguments, and unknown subcommands directly in the
+  `giggabit-agent-mail-service-admin` wrapper without invoking `pkexec`, refuse
+  immediately when non-root commands are run without a terminal or graphical
+  session, and bound every `pkexec` call (admin wrapper, `install.sh`,
+  `uninstall.sh`, and `upgrade.sh`) with a `timeout` limit;
 - tailor `quarantine_full` advice to distinguish per-run vs shared capacity
   (avoiding telling a run at its own 100 MiB limit to wait for other runs, or an
   empty run hitting the shared limit to discard attachments), document
