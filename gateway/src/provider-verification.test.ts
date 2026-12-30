@@ -8,7 +8,7 @@ import { MailCircuitBreaker, SqliteMailCircuitStateStore } from "./circuit-break
 import { HostMailGateway } from "./gateway.js";
 import { ImapSmtpProvider } from "./imap-smtp-provider.js";
 import { ProviderVerificationHarness, VerificationTestFolderError } from "./provider-verification.js";
-import { FolderCreateRefusal, type MailFolder, type MailboxProvider, type SendMailInput } from "./provider.js";
+import { FolderCreateRefusal, SendOutcomeUnknownError, type MailFolder, type MailboxProvider, type SendMailInput } from "./provider.js";
 
 const gmailFolders = [
   { path: "[Gmail]/Drafts", name: "Drafts", role: "drafts" },
@@ -250,5 +250,156 @@ describe("provider-safe verification harness", () => {
       new ProviderVerificationHarness({ provider, testRecipient: "test@example.invalid", pollAttempts: 1 }).run(),
     ).rejects.toThrow("did not arrive");
     expect(move).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the verification send or reply has an uncertain outcome", async () => {
+    const uncertainSend = {
+      ...oauthProvider(),
+      send: vi.fn(async () => { throw new SendOutcomeUnknownError(); }),
+    };
+    await expect(
+      new ProviderVerificationHarness({ provider: uncertainSend, testRecipient: "test@example.invalid", pollAttempts: 1 }).run(),
+    ).rejects.toThrow("synthetic provider send was not confirmed");
+    expect(uncertainSend.send).toHaveBeenCalledTimes(1);
+
+    let sentSubject = "";
+    const reply = vi.fn(async () => { throw new SendOutcomeUnknownError(); });
+    const uncertainReply: MailboxProvider = {
+      grant: { grantId: "synthetic", label: "Synthetic", provider: "google-oauth" },
+      ensureFolder: async (folder) => folder,
+      listFolders: async () => gmailFolders,
+      send: async (input) => {
+        sentSubject = input.subject;
+        return { messageId: "sent-1" };
+      },
+      search: async () => [
+        {
+          messageRef: "msg-1",
+          folder: "INBOX",
+          subject: sentSubject,
+          from: "test@example.invalid",
+          to: ["test@example.invalid"],
+          receivedAt: "2026-07-11T10:00:00.000Z",
+          snippet: "Synthetic",
+        },
+      ],
+      read: async ({ messageRef, folder }) => ({
+        messageRef,
+        folder,
+        subject: sentSubject,
+        from: "test@example.invalid",
+        to: ["test@example.invalid"],
+        receivedAt: "2026-07-11T10:00:00.000Z",
+        text: "Synthetic",
+        attachments: [],
+      }),
+      createDraft: async () => ({ folder: "[Gmail]/Drafts", draftRef: "draft-1" }),
+      trash: async ({ messageRef }) => ({ folder: "[Gmail]/Trash", messageRef }),
+      reply,
+    };
+    await expect(
+      new ProviderVerificationHarness({ provider: uncertainReply, testRecipient: "test@example.invalid", pollAttempts: 1 }).run(),
+    ).rejects.toThrow("synthetic provider reply was not confirmed");
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores skipped search results alongside owned messages and times out when only skipped entries appear", async () => {
+    const move = vi.fn();
+    const skippedOnly: MailboxProvider = {
+      grant: { grantId: "synthetic", label: "Synthetic", provider: "google-oauth" },
+      ensureFolder: async (folder) => folder,
+      listFolders: async () => gmailFolders,
+      send: async () => ({ messageId: "sent-1" }),
+      search: async () => [
+        { messageRef: "skipped-1", folder: "INBOX", skipped: "unparseable" },
+        { messageRef: "skipped-2", folder: "INBOX", skipped: "too_large" },
+      ],
+      read: async () => { throw new Error("unexpected read"); },
+      move,
+    };
+    await expect(
+      new ProviderVerificationHarness({ provider: skippedOnly, testRecipient: "test@example.invalid", pollAttempts: 1 }).run(),
+    ).rejects.toThrow("did not arrive");
+    expect(move).not.toHaveBeenCalled();
+
+    let sentSubject = "";
+    const trash = vi.fn(async ({ messageRef }: { messageRef: string }) => ({ folder: "[Gmail]/Trash", messageRef }));
+    const skippedPlusOwned: MailboxProvider = {
+      grant: { grantId: "synthetic", label: "Synthetic", provider: "google-oauth" },
+      ensureFolder: async (folder) => folder,
+      listFolders: async () => gmailFolders,
+      send: async (input) => {
+        sentSubject = input.subject;
+        return { messageId: "sent-1" };
+      },
+      search: async ({ folder }) => (
+        folder === "INBOX"
+          ? [
+            { messageRef: "skipped-1", folder: "INBOX", skipped: "unparseable" },
+            {
+              messageRef: "msg-1",
+              folder: "INBOX",
+              subject: sentSubject,
+              from: "test@example.invalid",
+              to: ["test@example.invalid"],
+              receivedAt: "2026-07-11T10:00:00.000Z",
+              snippet: "Synthetic",
+            },
+            {
+              messageRef: "msg-2",
+              folder: "INBOX",
+              subject: `Re: ${sentSubject}`,
+              from: "test@example.invalid",
+              to: ["test@example.invalid"],
+              receivedAt: "2026-07-11T10:00:01.000Z",
+              snippet: "Reply",
+            },
+          ]
+          : [
+            { messageRef: "skipped-moved", folder, skipped: "unavailable" },
+            {
+              messageRef: "moved-1",
+              folder,
+              subject: sentSubject,
+              from: "test@example.invalid",
+              to: ["test@example.invalid"],
+              receivedAt: "2026-07-11T10:00:00.000Z",
+              snippet: "Synthetic",
+            },
+            {
+              messageRef: "moved-2",
+              folder,
+              subject: `Re: ${sentSubject}`,
+              from: "test@example.invalid",
+              to: ["test@example.invalid"],
+              receivedAt: "2026-07-11T10:00:01.000Z",
+              snippet: "Reply",
+            },
+          ]
+      ),
+      read: async ({ messageRef, folder }) => {
+        if (messageRef.startsWith("skipped-")) throw new Error(`unexpected read of ${messageRef}`);
+        return {
+          messageRef,
+          folder,
+          subject: messageRef.endsWith("2") ? `Re: ${sentSubject}` : sentSubject,
+          from: "test@example.invalid",
+          to: ["test@example.invalid"],
+          receivedAt: "2026-07-11T10:00:00.000Z",
+          text: "Synthetic",
+          attachments: [],
+        };
+      },
+      createDraft: async () => ({ folder: "[Gmail]/Drafts", draftRef: "draft-1" }),
+      reply: async () => ({ messageId: "reply-1" }),
+      move: async ({ messageRef, toFolder }) => ({ folder: toFolder, messageRef: `moved-${messageRef}` }),
+      trash,
+    };
+    const result = await new ProviderVerificationHarness({
+      provider: skippedPlusOwned, testRecipient: "test@example.invalid", pollAttempts: 1,
+    }).run();
+    expect(result).toMatchObject({ folderCreation: "verified", drafted: 1, replied: 1, moved: 2, trashed: 3 });
+    expect(trash).not.toHaveBeenCalledWith(expect.objectContaining({ messageRef: "skipped-1" }));
+    expect(trash).not.toHaveBeenCalledWith(expect.objectContaining({ messageRef: "skipped-moved" }));
   });
 });

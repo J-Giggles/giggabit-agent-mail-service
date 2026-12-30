@@ -6,6 +6,12 @@ notes.
 
 ## Unreleased
 
+- tailor `quarantine_full` advice to distinguish per-run vs shared capacity
+  (avoiding telling a run at its own 100 MiB limit to wait for other runs, or an
+  empty run hitting the shared limit to discard attachments), document
+  `ProcessAttachmentChecker`'s bounded teardown trade-off, and add tests for
+  service export policy/scanner wiring, OAuth token refresh timeouts, and
+  provider verification handling of uncertain sends and skipped search results;
 - add folder creation follow-ups: validate folder names and provider support
   before counting against the 10-per-minute folder creation limit, state in the
   `folders` tool description and refusal that password mailboxes do not support

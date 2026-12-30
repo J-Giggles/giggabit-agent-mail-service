@@ -14,10 +14,15 @@ const DEFAULT_MAX_TOTAL_BYTES = 300 * 1024 * 1024;
 /** Every scan loads the whole signature database, so one run cannot fill the queue for all others. */
 const MAX_SCANS_PER_RUN = 4;
 
+export type QuarantineFullScope = "run" | "shared" | "shared_empty";
+
 /** An attachment that was not kept for a reason that the operator should be able to see. */
 export class QuarantineRefusal extends Error {
-  constructor(readonly reason: "busy" | "quarantine_full") {
+  readonly scope: QuarantineFullScope | undefined;
+
+  constructor(readonly reason: "busy" | "quarantine_full", scope?: QuarantineFullScope) {
     super(reason === "busy" ? "too many attachments are being scanned" : "attachment quarantine is full");
+    this.scope = reason === "quarantine_full" ? (scope ?? "shared") : undefined;
   }
 }
 
@@ -29,6 +34,8 @@ export class ScannerBusyError extends QuarantineRefusal {
 
 /** What an agent may read about a refusal that is only temporary. It shows that the service is busy or full, and no more. */
 export const BUSY_FOR_AGENTS = "Too many attachments are being scanned. Try again in a minute.";
+export const RUN_FULL_FOR_AGENTS = "There is no more room for attachments in this run. Discard attachments that you no longer need, or end the run.";
+export const SHARED_FULL_FOR_AGENTS = "There is no more room for attachments now. Try again later when other runs finish.";
 export const FULL_FOR_AGENTS = "There is no more room for attachments now. Discard attachments that you no longer need, end the run, or try again later when other runs finish.";
 
 /** What quarantine knows about one run. A run that has ended keeps this object, but nobody can add to it. */
@@ -164,10 +171,11 @@ export class AttachmentQuarantine {
   async #scanAndKeep(run: QuarantineRun, input: StoreAttachmentInput): Promise<QuarantinedAttachment> {
     const runDirectory = join(this.#root, run.id);
     const path = join(runDirectory, randomUUID());
-    if (!this.#fits(run, input.content.length)) await this.#endRunsWithoutIdentity();
+    if (this.#fullScope(run, input.content.length)) await this.#endRunsWithoutIdentity();
     // No await between these lines, so that two downloads cannot both take the last space.
     if (run.ended) throw new Error("the run has ended");
-    if (!this.#fits(run, input.content.length)) throw new QuarantineRefusal("quarantine_full");
+    const fullScope = this.#fullScope(run, input.content.length);
+    if (fullScope) throw new QuarantineRefusal("quarantine_full", fullScope);
     run.files.set(path, input.content.length);
     try {
       await mkdir(this.#root, { recursive: true, mode: 0o700 });
@@ -198,10 +206,13 @@ export class AttachmentQuarantine {
     return attachment;
   }
 
-  #fits(run: QuarantineRun, bytes: number): boolean {
+  #fullScope(run: QuarantineRun, bytes: number): QuarantineFullScope | undefined {
     const sum = (files: Map<string, number>) => [...files.values()].reduce((total, size) => total + size, 0);
+    const runBytes = sum(run.files);
+    if (runBytes + bytes > this.#maxRunBytes) return "run";
     const total = [...this.#runs.values()].reduce((all, item) => all + sum(item.files), 0);
-    return sum(run.files) + bytes <= this.#maxRunBytes && total + bytes <= this.#maxTotalBytes;
+    if (total + bytes > this.#maxTotalBytes) return runBytes > 0 ? "shared" : "shared_empty";
+    return undefined;
   }
 
   async #remove(run: QuarantineRun, path: string): Promise<void> {

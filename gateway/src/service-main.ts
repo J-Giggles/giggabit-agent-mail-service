@@ -13,7 +13,6 @@ import { MailCircuitBreaker, SqliteMailCircuitStateStore } from "./circuit-break
 import { commandOption } from "./cli-options.js";
 import { ClamAvScanner } from "./clamav-scanner.js";
 import { readSystemdCredential } from "./credential-file.js";
-import { HostMailGateway } from "./gateway.js";
 import { GatewayHttpServer } from "./http-server.js";
 import { AgentIdentityAuthority } from "./identity.js";
 import { AgentIdentityRegistrationHandler } from "./identity-registration.js";
@@ -27,6 +26,7 @@ import { countUnknownExportGrants, readOperatorConfig } from "./operator-config.
 import { OperatorDesk, OperatorPageServer, OperatorSocketServer } from "./operator-server.js";
 import { AttachmentQuarantine } from "./quarantine.js";
 import { AgentRunEndHandler } from "./run-end-handler.js";
+import { createServiceGateway } from "./service-gateway.js";
 import { lockState, StateInUseError } from "./state-lock.js";
 import { TailscaleCliVerifier } from "./tailnet.js";
 import { CredentialVault, type MailboxGrantSummary } from "./vault.js";
@@ -79,15 +79,14 @@ async function main(): Promise<void> {
       });
   };
   const providers = vault.list().map(providerOf);
-  const gateway = new HostMailGateway({
+  const gateway = createServiceGateway({
     providers,
-    audit: (event) => audit.record(event),
-    auditAll: (events) => audit.recordAll(events),
+    audit,
     circuitBreaker,
     quarantine,
+    scanner,
     attachmentInspector: new BwrapAttachmentInspector(),
-    exportScanner: scanner,
-    ...operatorConfig,
+    operatorConfig,
   });
   // An account that is closed to agents exists too. Its export works as soon as it is opened.
   const unknownExportGrants = countUnknownExportGrants(operatorConfig.attachmentExportPolicy, [...vault.list(), ...closedVault.list()].map((grant) => grant.grantId));

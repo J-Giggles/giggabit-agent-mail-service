@@ -61,4 +61,49 @@ describe("OAuth provider connection seam", () => {
     });
     vault.close();
   });
+
+  it("aborts a stalled token refresh when the refresh timeout expires", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-oauth-timeout-"));
+    temporaryDirectories.push(directory);
+    const vault = new CredentialVault({ databasePath: join(directory, "vault.sqlite"), masterKey: Buffer.alloc(32, 6) });
+    vault.put({
+      grantId: "google-slow",
+      label: "Slow Google mailbox",
+      provider: "google",
+      secret: {
+        mailboxAddress: "owner@example.invalid",
+        username: "owner@example.invalid",
+        imap: { host: "imap.gmail.com", port: 993, secure: true },
+        smtp: { host: "smtp.gmail.com", port: 465, secure: true },
+        auth: {
+          type: "oauth2",
+          tokenEndpoint: "https://oauth2.googleapis.com/token",
+          clientId: "client-id",
+          refreshToken: "initial-refresh-token",
+        },
+      },
+    });
+    let aborted = false;
+    const fetch = vi.fn(
+      (_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(init.signal?.reason ?? new Error("aborted"));
+          });
+        }),
+    );
+    const source = new VaultMailboxConnectionSource({ vault, fetch, tokenTimeoutMs: 30 });
+    const started = performance.now();
+    try {
+      await expect(source.getConnection("google-slow")).rejects.toMatchObject({
+        reason: "unreachable",
+        message: "mailbox OAuth token refresh failed",
+      });
+      expect(aborted).toBe(true);
+      expect(performance.now() - started).toBeLessThan(2_000);
+    } finally {
+      vault.close();
+    }
+  });
 });
