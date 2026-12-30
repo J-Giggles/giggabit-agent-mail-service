@@ -328,6 +328,9 @@ describe("Gateway Streamable HTTP MCP seam", () => {
     expect(messageForAgents(new AttachmentExportRefusal("busy"))).toContain("Try again in a minute");
     expect(messageForAgents(new QuarantineRefusal("quarantine_full"))).toContain("no more room");
     expect(messageForAgents(new QuarantineRefusal("quarantine_full"))).toContain("other runs finish");
+    const shared = messageForAgents(new QuarantineRefusal("quarantine_full", "shared"));
+    expect(shared).toContain("Discard attachments");
+    expect(shared).toContain("other runs finish");
     const runFull = messageForAgents(new QuarantineRefusal("quarantine_full", "run"));
     expect(runFull).toContain("Discard attachments");
     expect(runFull).not.toContain("other runs finish");

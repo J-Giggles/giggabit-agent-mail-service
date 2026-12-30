@@ -91,10 +91,10 @@ export class ProcessAttachmentChecker implements AttachmentChecker {
         }
         let killTimer: NodeJS.Timeout | undefined;
         try {
-          // Wait for normal SIGKILL exit so memory is freed, but bound teardown to killTimeoutMs (unlike
-          // MessageParser.stop(), which awaits exit unconditionally for retired long-lived workers): an unkillable
-          // child must not permanently wedge one of the gateway's two export slots until restart, accepting the
-          // small trade-off that a child merely delayed past killTimeoutMs could overlap one subsequent export.
+          // Wait for SIGKILL to take effect so memory is freed, but only up to killTimeoutMs (unlike stop() in
+          // message-parser.ts, which waits without a limit), so an unkillable child cannot hold one of the two
+          // export slots until restart. The trade-off is that a child outliving killTimeoutMs is no longer counted
+          // against MAX_CONCURRENT_EXPORTS until it exits, so it overlaps later exports and several can accumulate.
           await Promise.race([
             exited,
             new Promise<void>((resolve) => {
