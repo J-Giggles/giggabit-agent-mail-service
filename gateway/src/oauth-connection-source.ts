@@ -196,17 +196,24 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
       refresh_token: auth.refreshToken,
     });
     if (auth.clientSecret) form.set("client_secret", auth.clientSecret);
+    const signal = AbortSignal.timeout(this.#tokenTimeoutMs);
     const response = await this.#fetch(auth.tokenEndpoint, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form,
       redirect: "error",
-      signal: AbortSignal.timeout(this.#tokenTimeoutMs),
+      signal,
     }).catch(() => {
       throw new CheckFailure("unreachable", REFRESH_FAILED);
     });
     if (!response.ok) throw new CheckFailure(refreshFailure(response.status, await response.json().catch(() => undefined)), REFRESH_FAILED);
-    const token: unknown = await response.json();
+    let token: unknown;
+    try {
+      token = await response.json();
+    } catch (error) {
+      if (!signal.aborted && error instanceof SyntaxError) throw error;
+      throw new CheckFailure("unreachable", REFRESH_FAILED);
+    }
     if (!token || typeof token !== "object") throw new Error("mailbox OAuth token response is invalid");
     const fields = token as { access_token?: unknown; expires_in?: unknown; refresh_token?: unknown };
     if (

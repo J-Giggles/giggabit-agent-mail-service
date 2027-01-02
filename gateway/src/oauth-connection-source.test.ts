@@ -106,4 +106,69 @@ describe("OAuth provider connection seam", () => {
       vault.close();
     }
   });
+
+  it("maps a timeout or stream drop while reading the token response body to unreachable without masking malformed JSON", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "giggabit-agent-mail-service-oauth-body-timeout-"));
+    temporaryDirectories.push(directory);
+    const vault = new CredentialVault({ databasePath: join(directory, "vault.sqlite"), masterKey: Buffer.alloc(32, 7) });
+    try {
+      vault.put({
+        grantId: "google-body-slow",
+        label: "Slow body mailbox",
+        provider: "google",
+        secret: {
+          mailboxAddress: "owner@example.invalid",
+          username: "owner@example.invalid",
+          imap: { host: "imap.gmail.com", port: 993, secure: true },
+          smtp: { host: "smtp.gmail.com", port: 465, secure: true },
+          auth: {
+            type: "oauth2",
+            tokenEndpoint: "https://oauth2.googleapis.com/token",
+            clientId: "client-id",
+            refreshToken: "initial-refresh-token",
+          },
+        },
+      });
+      const stalledBodyFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (init?.signal?.aborted) {
+              controller.error(init.signal.reason ?? new Error("aborted"));
+              return;
+            }
+            init?.signal?.addEventListener("abort", () => {
+              controller.error(init.signal?.reason ?? new Error("aborted"));
+            });
+          },
+        });
+        return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+      });
+      const slowSource = new VaultMailboxConnectionSource({ vault, fetch: stalledBodyFetch, tokenTimeoutMs: 30 });
+      await expect(slowSource.getConnection("google-body-slow")).rejects.toMatchObject({
+        reason: "unreachable",
+        message: "mailbox OAuth token refresh failed",
+      });
+      expect(stalledBodyFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+
+      const droppedBodyFetch = vi.fn(async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(new TypeError("terminated"));
+          },
+        });
+        return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+      });
+      const droppedSource = new VaultMailboxConnectionSource({ vault, fetch: droppedBodyFetch, tokenTimeoutMs: 1_000 });
+      await expect(droppedSource.getConnection("google-body-slow")).rejects.toMatchObject({
+        reason: "unreachable",
+        message: "mailbox OAuth token refresh failed",
+      });
+
+      const malformedJsonFetch = vi.fn(async () => new Response("{not json", { status: 200 }));
+      const malformedSource = new VaultMailboxConnectionSource({ vault, fetch: malformedJsonFetch, tokenTimeoutMs: 1_000 });
+      await expect(malformedSource.getConnection("google-body-slow")).rejects.toThrow(SyntaxError);
+    } finally {
+      vault.close();
+    }
+  });
 });
