@@ -233,6 +233,7 @@ interface PendingGoogleFlow {
   operatorId: string;
   nodeId: string;
   expiresAt: number;
+  inFlight?: boolean;
   target:
     | { kind: "add"; label: string; address: string }
     | { kind: "reconnect"; account: string; revision: string };
@@ -713,13 +714,16 @@ export class AccountManager {
   async completeGoogleOAuth(params: { state: string; code?: string; error?: string }, operator: Operator): Promise<OAuthPollResult> {
     this.#pruneOAuthFlows();
     const flow = this.#googleFlows.get(params.state);
-    if (!flow || flow.nodeId !== operator.nodeId || flow.expiresAt <= this.#now()) {
+    if (!flow || flow.inFlight || flow.nodeId !== operator.nodeId || flow.expiresAt <= this.#now()) {
       throw new ManagerError("oauth_expired");
     }
-    this.#googleFlows.delete(params.state);
+    // Keep the flow visible as pending in #googleFlows until finish() atomically moves it to #completedOAuth
+    // so concurrent /api/do/oauth/google/status polls do not fail with oauth_expired while token/IMAP checks run.
+    flow.inFlight = true;
     // Preserve the passkey operator attribution that initiated this OAuth flow.
     const flowOperator: Operator = { id: flow.operatorId, nodeId: flow.nodeId };
     const finish = (result: OAuthPollResult): OAuthPollResult => {
+      this.#googleFlows.delete(params.state);
       this.#completedOAuth.set(params.state, {
         nodeId: flow.nodeId,
         expiresAt: this.#now() + OAUTH_RESULT_TTL_MS,
@@ -727,71 +731,80 @@ export class AccountManager {
       });
       return result;
     };
-    const google = this.#options.oauthProviders?.google;
-    if (!google) {
-      return finish({ status: "failed", connected: false, text: problems.oauth_not_configured });
-    }
-    if (params.error || !params.code) {
-      this.#record(flowOperator, flow.target.kind === "reconnect" ? flow.target.account : "new", "accounts.oauth.google.failed.consent_ended");
-      return finish({ status: "failed", connected: false, reason: "consent_ended", text: "Google sign-in was cancelled or refused. Nothing was changed." });
-    }
-    let tokenBody: Record<string, unknown>;
     try {
-      const response = await this.#fetch("https://oauth2.googleapis.com/token", {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          client_id: google.clientId,
-          client_secret: google.clientSecret,
-          code: params.code,
-          code_verifier: flow.verifier,
-          grant_type: "authorization_code",
-          redirect_uri: flow.redirectUri,
-        }),
-        redirect: "error",
-        signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
-      });
-      const parsed: unknown = await response.json().catch(() => undefined);
-      if (!response.ok || !parsed || typeof parsed !== "object") {
-        this.#record(flowOperator, flow.target.kind === "reconnect" ? flow.target.account : "new", "accounts.oauth.google.failed.token");
-        return finish({ status: "failed", connected: false, reason: "consent_ended", text: "Google did not accept the sign-in code. Try again." });
+      const google = this.#options.oauthProviders?.google;
+      if (!google) {
+        return finish({ status: "failed", connected: false, text: problems.oauth_not_configured });
       }
-      tokenBody = parsed as Record<string, unknown>;
-    } catch {
-      this.#record(flowOperator, flow.target.kind === "reconnect" ? flow.target.account : "new", "accounts.oauth.google.failed.unreachable");
-      return finish({ status: "failed", connected: false, reason: "unreachable", text: "Google could not be reached to finish sign-in. Try again." });
-    }
-
-    const accessToken = typeof tokenBody.access_token === "string" ? tokenBody.access_token : "";
-    let refreshToken = typeof tokenBody.refresh_token === "string" ? tokenBody.refresh_token : "";
-    if (!refreshToken && flow.target.kind === "reconnect") {
+      if (params.error || !params.code) {
+        this.#record(flowOperator, flow.target.kind === "reconnect" ? flow.target.account : "new", "accounts.oauth.google.failed.consent_ended");
+        return finish({ status: "failed", connected: false, reason: "consent_ended", text: "Google sign-in was cancelled or refused. Nothing was changed." });
+      }
+      let tokenBody: Record<string, unknown>;
       try {
-        const existing = parseSecret(this.#read(this.#find(flow.target.account).shelf, flow.target.account));
-        if (existing.auth.type === "oauth2") refreshToken = existing.auth.refreshToken;
+        const response = await this.#fetch("https://oauth2.googleapis.com/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_id: google.clientId,
+            client_secret: google.clientSecret,
+            code: params.code,
+            code_verifier: flow.verifier,
+            grant_type: "authorization_code",
+            redirect_uri: flow.redirectUri,
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+        });
+        const parsed: unknown = await response.json().catch(() => undefined);
+        if (!response.ok || !parsed || typeof parsed !== "object") {
+          this.#record(flowOperator, flow.target.kind === "reconnect" ? flow.target.account : "new", "accounts.oauth.google.failed.token");
+          return finish({ status: "failed", connected: false, reason: "consent_ended", text: "Google did not accept the sign-in code. Try again." });
+        }
+        tokenBody = parsed as Record<string, unknown>;
       } catch {
-        // Handled below.
+        this.#record(flowOperator, flow.target.kind === "reconnect" ? flow.target.account : "new", "accounts.oauth.google.failed.unreachable");
+        return finish({ status: "failed", connected: false, reason: "unreachable", text: "Google could not be reached to finish sign-in. Try again." });
       }
-    }
-    if (!accessToken || !refreshToken) {
-      this.#record(flowOperator, flow.target.kind === "reconnect" ? flow.target.account : "new", "accounts.oauth.google.failed.no_refresh");
-      return finish({ status: "failed", connected: false, reason: "consent_ended", text: "Google did not grant offline mail access. Try again." });
-    }
 
-    return finish(await this.#finalizeOAuth({
-      provider: "google-oauth",
-      target: flow.target,
-      accessToken,
-      auth: {
-        type: "oauth2",
-        tokenEndpoint: "https://oauth2.googleapis.com/token",
-        clientId: google.clientId,
-        clientSecret: google.clientSecret,
-        refreshToken,
-      },
-      imap: GOOGLE_IMAP,
-      smtp: GOOGLE_SMTP,
-      operator: flowOperator,
-    }));
+      const accessToken = typeof tokenBody.access_token === "string" ? tokenBody.access_token : "";
+      let refreshToken = typeof tokenBody.refresh_token === "string" ? tokenBody.refresh_token : "";
+      if (!refreshToken && flow.target.kind === "reconnect") {
+        try {
+          const existing = parseSecret(this.#read(this.#find(flow.target.account).shelf, flow.target.account));
+          if (existing.auth.type === "oauth2") refreshToken = existing.auth.refreshToken;
+        } catch {
+          // Handled below.
+        }
+      }
+      if (!accessToken || !refreshToken) {
+        this.#record(flowOperator, flow.target.kind === "reconnect" ? flow.target.account : "new", "accounts.oauth.google.failed.no_refresh");
+        return finish({ status: "failed", connected: false, reason: "consent_ended", text: "Google did not grant offline mail access. Try again." });
+      }
+
+      return finish(await this.#finalizeOAuth({
+        provider: "google-oauth",
+        target: flow.target,
+        accessToken,
+        auth: {
+          type: "oauth2",
+          tokenEndpoint: "https://oauth2.googleapis.com/token",
+          clientId: google.clientId,
+          clientSecret: google.clientSecret,
+          refreshToken,
+        },
+        imap: GOOGLE_IMAP,
+        smtp: GOOGLE_SMTP,
+        operator: flowOperator,
+      }));
+    } catch (error) {
+      if (error instanceof ManagerError) {
+        return finish({ status: "failed", connected: false, text: error.message });
+      }
+      return finish({ status: "failed", connected: false, text: "Google sign-in could not be completed. Try again." });
+    } finally {
+      this.#googleFlows.delete(params.state);
+    }
   }
 
   googleOAuthStatus(state: string, operator: Operator): OAuthPollResult {
@@ -1100,18 +1113,40 @@ export class AccountManager {
         this.#record(input.operator, grant.grantId, `accounts.oauth.${providerTag}.failed.${reason}`);
         return { status: "failed", connected: false, reason, text: `${checkReasons[reason].text} Nothing was changed.` };
       }
-      this.#record(input.operator, grant.grantId, `accounts.oauth.${providerTag}.saved`);
-      shelf.vault.put({
-        grantId: grant.grantId,
-        label: grant.label,
-        provider: grant.provider,
-        secret: { ...raw, imap: { ...input.imap }, smtp: { ...input.smtp }, auth: input.auth },
-        laterThan: grant.updatedAt,
+      // Re-resolve the active shelf and verify revision after the async network check so concurrent
+      // setAgents(false), accounts/update, or accounts/remove are never clobbered or duplicated.
+      let current: { grant: MailboxGrantSummary; shelf: AccountShelf };
+      try {
+        current = this.#find(input.target.account);
+      } catch {
+        return { status: "failed", connected: false, text: problems.replaced };
+      }
+      const currentAgents = current.shelf !== this.#options.closed;
+      const currentRaw = current.shelf.vault.get(current.grant.grantId);
+      if (!currentRaw) {
+        return { status: "failed", connected: false, text: problems.replaced };
+      }
+      let currentParsed: ParsedMailboxSecret;
+      try {
+        currentParsed = parseSecret(currentRaw);
+      } catch {
+        return { status: "failed", connected: false, reason: "unreadable", text: problems.unreadable };
+      }
+      if (accountRevision(current.grant, currentAgents, currentParsed) !== input.target.revision) {
+        return { status: "failed", connected: false, text: problems.replaced };
+      }
+      this.#record(input.operator, current.grant.grantId, `accounts.oauth.${providerTag}.saved`);
+      current.shelf.vault.put({
+        grantId: current.grant.grantId,
+        label: current.grant.label,
+        provider: current.grant.provider,
+        secret: { ...currentRaw, imap: { ...input.imap }, smtp: { ...input.smtp }, auth: input.auth },
+        laterThan: current.grant.updatedAt,
       });
-      shelf.connections.forget(grant.grantId);
-      this.#options.store.saveCheck(grant.grantId, { reason: "works", testedAt: new Date(this.#now()).toISOString() });
-      this.#options.onAccountChanged?.(grant.grantId);
-      return { status: "complete", connected: true, account: grant.grantId, text: "Connected again. Reading and sending both work." };
+      current.shelf.connections.forget(current.grant.grantId);
+      this.#options.store.saveCheck(current.grant.grantId, { reason: "works", testedAt: new Date(this.#now()).toISOString() });
+      this.#options.onAccountChanged?.(current.grant.grantId);
+      return { status: "complete", connected: true, account: current.grant.grantId, text: "Connected again. Reading and sending both work." };
     });
   }
 
@@ -1125,8 +1160,8 @@ export class AccountManager {
 
   #pruneOAuthFlows(): void {
     const now = this.#now();
-    for (const [key, flow] of this.#googleFlows) if (flow.expiresAt <= now) this.#googleFlows.delete(key);
-    for (const [key, flow] of this.#microsoftFlows) if (flow.expiresAt <= now) this.#microsoftFlows.delete(key);
+    for (const [key, flow] of this.#googleFlows) if (!flow.inFlight && flow.expiresAt <= now) this.#googleFlows.delete(key);
+    for (const [key, flow] of this.#microsoftFlows) if (!flow.inFlight && flow.expiresAt <= now) this.#microsoftFlows.delete(key);
     for (const [key, done] of this.#completedOAuth) if (done.expiresAt <= now) this.#completedOAuth.delete(key);
   }
 

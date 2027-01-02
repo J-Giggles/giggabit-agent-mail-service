@@ -15,18 +15,17 @@ import { ClamAvScanner } from "./clamav-scanner.js";
 import { readSystemdCredential } from "./credential-file.js";
 import { GatewayHttpServer } from "./http-server.js";
 import { AgentIdentityAuthority } from "./identity.js";
-import { AgentIdentityRegistrationHandler, EmailManagerIdentityRegistrationHandler } from "./identity-registration.js";
-import { IdentityUnixServer } from "./identity-unix-server.js";
 import { ImapSmtpProvider } from "./imap-smtp-provider.js";
 import { GatewayMcpHandler } from "./mcp-handler.js";
 import { VaultMailboxConnectionSource } from "./oauth-connection-source.js";
 import { readOutboundLimits } from "./outbound-limits.js";
 import { pageFiles } from "./operator-cli.js";
-import { countUnknownExportGrants, readOperatorConfig, readTrustedSecretFile } from "./operator-config.js";
+import { countUnknownExportGrants, readOperatorConfig } from "./operator-config.js";
 import { OperatorDesk, OperatorPageServer, OperatorSocketServer } from "./operator-server.js";
 import { AttachmentQuarantine } from "./quarantine.js";
 import { AgentRunEndHandler } from "./run-end-handler.js";
 import { createServiceGateway } from "./service-gateway.js";
+import { startIdentityServers } from "./service-identity.js";
 import { lockState, StateInUseError } from "./state-lock.js";
 import { TailscaleCliVerifier } from "./tailnet.js";
 import { CredentialVault, type MailboxGrantSummary } from "./vault.js";
@@ -108,46 +107,19 @@ async function main(): Promise<void> {
   }
   const tailnet = new TailscaleCliVerifier();
   const authority = new AgentIdentityAuthority({ signingKey: randomBytes(32) });
-  const identityServer = new IdentityUnixServer({
-    socketPath: join(runtimeDirectory, "identity.sock"),
-    handler: new AgentIdentityRegistrationHandler({ authority, nodeIdentity: tailnet }),
-    protectedByDirectory: process.argv.includes("--enrollment-by-directory"),
-  });
-  await identityServer.start();
-  let emailManagerIdentityServer: IdentityUnixServer | undefined;
   const emailManagerSocket = commandOption(process.argv, "--email-manager-socket");
   const emailManagerSecretFile = commandOption(process.argv, "--email-manager-enrollment-secret-file");
-  const emailManagerEnabled = Boolean(operatorConfig.emailManagerPolicy?.enabled);
-  if (emailManagerEnabled && (!emailManagerSocket || !emailManagerSecretFile)) {
-    await identityServer.stop();
-    throw new Error("email-manager.json enables Email Manager, which requires both --email-manager-socket and --email-manager-enrollment-secret-file");
-  }
-  if (!emailManagerEnabled && (emailManagerSocket || emailManagerSecretFile)) {
-    await identityServer.stop();
-    throw new Error("--email-manager-socket and --email-manager-enrollment-secret-file require email-manager.json with enabled: true");
-  }
-  if (emailManagerEnabled && operatorConfig.emailManagerPolicy && emailManagerSocket && emailManagerSecretFile) {
-    let enrollmentSecret: string;
-    try {
-      enrollmentSecret = await readTrustedSecretFile(emailManagerSecretFile, { minLength: 32 });
-    } catch (error) {
-      await identityServer.stop();
-      throw error;
-    }
-    emailManagerIdentityServer = new IdentityUnixServer({
-      socketPath: emailManagerSocket,
-      handler: new EmailManagerIdentityRegistrationHandler({
-        authority,
-        nodeIdentity: tailnet,
-        policy: operatorConfig.emailManagerPolicy,
-        enrollmentSecret,
-        audit: (event) => audit.record(event),
-      }),
-      // Never inherit generic --enrollment-by-directory (0o666); keep the Email Manager socket isolated at 0o600.
-      protectedByDirectory: false,
-    });
-    await emailManagerIdentityServer.start();
-  }
+  const identityServers = await startIdentityServers({
+    authority,
+    nodeIdentity: tailnet,
+    identitySocketPath: join(runtimeDirectory, "identity.sock"),
+    enrollmentByDirectory: process.argv.includes("--enrollment-by-directory"),
+    ...(operatorConfig.emailManagerPolicy ? { emailManagerPolicy: operatorConfig.emailManagerPolicy } : {}),
+    ...(emailManagerSocket ? { emailManagerSocketPath: emailManagerSocket } : {}),
+    ...(emailManagerSecretFile ? { emailManagerSecretFile } : {}),
+    emailManagerEnrollmentByDirectory: process.argv.includes("--email-manager-enrollment-by-directory"),
+    audit: (event) => audit.record(event),
+  });
   const server = new GatewayHttpServer({
     host,
     port,
@@ -157,8 +129,7 @@ async function main(): Promise<void> {
   try {
     await server.start();
   } catch (error) {
-    await emailManagerIdentityServer?.stop();
-    await identityServer.stop();
+    await identityServers.stop();
     throw error;
   }
   const operator = await startOperator().catch(() => {
@@ -251,8 +222,7 @@ async function main(): Promise<void> {
   clearInterval(cleanupTimer);
   await operator?.stop();
   await server.stop();
-  await emailManagerIdentityServer?.stop();
-  await identityServer.stop();
+  await identityServers.stop();
   circuitStore.close();
   audit.close();
   closedVault.close();

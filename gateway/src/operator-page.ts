@@ -476,7 +476,11 @@ function loadLaunchpadAssets() {
     if (window.LaunchpadMail && typeof window.LaunchpadMail.mount === "function") return resolve();
     const script = el("script", { src: "/launchpad-mail.js" });
     script.addEventListener("load", () => resolve(), { once: true });
-    script.addEventListener("error", () => reject(new Problem("Could not load Launchpad Mail interface.", "internal")), { once: true });
+    script.addEventListener("error", () => {
+      launchpadLoaded = null;
+      script.remove();
+      reject(new Problem("Could not load Launchpad Mail interface.", "internal"));
+    }, { once: true });
     document.head.append(script);
   });
   return launchpadLoaded;
@@ -517,20 +521,33 @@ async function runGoogleOAuthFlow(input) {
   }
   return new Promise((resolve, reject) => {
     let done = false;
+    let closedChecks = 0;
     const stop = (fn, value) => {
       if (done) return;
       done = true;
       if (activeOAuthCancel === cancelFlow) activeOAuthCancel = null;
       clearInterval(timer);
       window.removeEventListener("message", onMessage);
+      closeDialog();
       fn(value);
     };
     const cancelFlow = () => stop(reject, { problem: "cancelled", text: "Google sign-in was cancelled." });
     activeOAuthCancel = cancelFlow;
+    openDialog("Sign in with Google",
+      el("p", { textContent: "Complete Google sign-in in the other window. This page will update automatically once Google finishes." }),
+      el("div", { className: "row" }, el("button", { type: "button", textContent: "Cancel", on: cancelFlow })));
+    if (dialog) dialog.addEventListener("close", cancelFlow, { once: true });
     const check = async () => {
       try {
         const res = await api("do/oauth/google/status", { input: { state: started.state } });
-        if (res.status !== "pending") stop(resolve, res);
+        if (res.status !== "pending") {
+          stop(resolve, res);
+          return;
+        }
+        if (popup.closed) {
+          closedChecks += 1;
+          if (closedChecks >= 2) cancelFlow();
+        }
       } catch (err) {
         stop(reject, { problem: err.problem || "oauth_expired", text: err.text || err.message || "Google sign-in failed." });
       }

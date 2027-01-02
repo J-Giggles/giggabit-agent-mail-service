@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,6 +30,7 @@ import { pageFiles } from "./operator-cli.js";
 import { readOperatorConfig, readTrustedSecretFile } from "./operator-config.js";
 import { oauthCallbackHtml, pageHtml, pageScript } from "./operator-page.js";
 import { OperatorDesk, OperatorPageServer } from "./operator-server.js";
+import { startIdentityServers } from "./service-identity.js";
 import type {
   DeleteMailResult,
   DraftMailResult,
@@ -620,6 +621,125 @@ describe("AccountManager Design B owner contract", () => {
       expect(JSON.stringify(poll2)).not.toContain("SYNTHETIC-MS");
       expect(env.manager.list().accounts).toHaveLength(2);
       expect(seenTokens).toEqual(["google-exchanged"]);
+    } finally {
+      env.closeAll();
+    }
+  });
+
+  it("keeps Google OAuth state pending during in-flight callback exchange and rejects concurrent callback replay", async () => {
+    let releaseToken!: () => void;
+    const tokenHeld = new Promise<void>((resolve) => { releaseToken = resolve; });
+    let tokenEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => { tokenEntered = resolve; });
+    const env = setupManager({
+      oauthProviders: {
+        google: { clientId: "synthetic-google-cid", clientSecret: "synthetic-google-csec" },
+      },
+      fetch: async () => {
+        tokenEntered();
+        await tokenHeld;
+        return Response.json({
+          access_token: "SYNTHETIC-GOO-ACCESS-2",
+          refresh_token: "SYNTHETIC-GOO-REFRESH-2",
+          expires_in: 3600,
+        });
+      },
+    });
+    try {
+      const start = await runAction(
+        env.manager,
+        "oauth/google/start",
+        { label: "Async Google", address: "async@google.invalid" },
+        OPERATOR,
+        { googleRedirectUri: "https://host.tailnet.invalid:45874/oauth/google/callback" },
+      );
+      expect(start.status).toBe(200);
+      const state = String(start.body.state);
+
+      const completion = env.manager.completeGoogleOAuth({ state, code: "synthetic-code-async" }, OPERATOR);
+      await enteredPromise;
+
+      // Polling status while callback is still exchanging token / checking IMAP+SMTP must return pending, not oauth_expired.
+      const midPoll = await runAction(env.manager, "oauth/google/status", { state }, OPERATOR);
+      expect(midPoll.status).toBe(200);
+      expect(midPoll.body.status).toBe("pending");
+
+      // Replaying the callback while in flight must still fail closed.
+      await expect(env.manager.completeGoogleOAuth({ state, code: "synthetic-code-async" }, OPERATOR)).rejects.toThrow(ManagerError);
+
+      releaseToken();
+      const completed = await completion;
+      expect(completed.connected).toBe(true);
+
+      const finalPoll = await runAction(env.manager, "oauth/google/status", { state }, OPERATOR);
+      expect(finalPoll.status).toBe(200);
+      expect(finalPoll.body.status).toBe("complete");
+      expect(finalPoll.body.connected).toBe(true);
+    } finally {
+      env.closeAll();
+    }
+  });
+
+  it("preserves general-agent revocation and concurrent account edits across an in-flight OAuth reconnect", async () => {
+    let onCheckHook: (() => void) | undefined;
+    const env = setupManager({
+      oauthProviders: {
+        google: { clientId: "synthetic-google-cid", clientSecret: "synthetic-google-csec" },
+      },
+      check: async () => {
+        onCheckHook?.();
+        return "works";
+      },
+      fetch: async () => Response.json({
+        access_token: "SYNTHETIC-GOO-ACCESS-3",
+        refresh_token: "SYNTHETIC-GOO-REFRESH-3",
+        expires_in: 3600,
+      }),
+    });
+    try {
+      // Case 1: general-agent access revoked (setAgents(false)) during OAuth reconnect check must NOT resurrect grant in open vault.
+      env.vault.put({ grantId: "goo-open", label: "Google Open", provider: "google-oauth", secret: oauthSecret("google", "open") });
+      const rev1 = env.manager.list().accounts.find((a) => a.id === "goo-open")!.revision;
+      const start1 = await runAction(
+        env.manager,
+        "oauth/google/start",
+        { account: "goo-open", revision: rev1 },
+        OPERATOR,
+        { googleRedirectUri: "https://host.tailnet.invalid:45874/oauth/google/callback" },
+      );
+      expect(start1.status).toBe(200);
+      onCheckHook = () => { env.manager.setAgents("goo-open", false, OPERATOR); };
+      const res1 = await env.manager.completeGoogleOAuth({ state: String(start1.body.state), code: "synthetic-code-1" }, OPERATOR);
+      expect(res1.connected).toBe(false);
+      expect(env.vault.get("goo-open")).toBeNull();
+      expect(env.closedVault.get("goo-open")).not.toBeNull();
+      expect(env.manager.list().accounts.filter((a) => a.id === "goo-open")).toHaveLength(1);
+
+      // Case 2: concurrent accounts/update during OAuth reconnect check must NOT be clobbered.
+      env.closedVault.put({ grantId: "goo-edit", label: "Google Edit", provider: "google-oauth", secret: oauthSecret("google", "edit") });
+      const rev2 = env.manager.list().accounts.find((a) => a.id === "goo-edit")!.revision;
+      const start2 = await runAction(
+        env.manager,
+        "oauth/google/start",
+        { account: "goo-edit", revision: rev2 },
+        OPERATOR,
+        { googleRedirectUri: "https://host.tailnet.invalid:45874/oauth/google/callback" },
+      );
+      expect(start2.status).toBe(200);
+      onCheckHook = () => {
+        env.manager.update("goo-edit", {
+          revision: rev2,
+          label: "Google Edit",
+          display_name: "Updated Desk",
+          send_as: "edit@studio.invalid",
+          labels: ["Priority"],
+        }, OPERATOR);
+      };
+      const res2 = await env.manager.completeGoogleOAuth({ state: String(start2.body.state), code: "synthetic-code-2" }, OPERATOR);
+      expect(res2.connected).toBe(false);
+      const afterEdit = env.manager.list().accounts.find((a) => a.id === "goo-edit")!;
+      expect(afterEdit.display_name).toBe("Updated Desk");
+      expect(afterEdit.labels).toEqual(["Priority"]);
     } finally {
       env.closeAll();
     }
@@ -1244,6 +1364,34 @@ describe("ImapSmtpProvider Email Manager CRUD operations", () => {
     expect(rawDraft).toContain("From: Studio Desk <desk@studio.invalid>");
     expect(del).toHaveBeenCalledWith(7, { uid: true });
 
+    // updateDraft supports omitted folder on Gmail/localized Drafts folders.
+    const gmailProvider = new ImapSmtpProvider({
+      grant: { grantId: "em-gmail", label: "Gmail", provider: "google-oauth" },
+      connections: {
+        getConnection: async () => ({
+          mailboxAddress: "hello@studio.invalid",
+          username: "hello@studio.invalid",
+          accessToken: "synthetic-token",
+          imap: { host: "localhost", port: 143, secure: false },
+          smtp: { host: "localhost", port: 25, secure: false },
+        }),
+      },
+    });
+    vi.spyOn(ImapFlow.prototype, "list").mockResolvedValueOnce([
+      { path: "INBOX", pathAsListed: "INBOX", name: "INBOX", delimiter: "/", parent: [], parentPath: "", flags: new Set(["\\Inbox"]), listed: true, subscribed: true, specialUse: "\\Inbox" },
+      { path: "[Gmail]/Drafts", pathAsListed: "[Gmail]/Drafts", name: "Drafts", delimiter: "/", parent: ["[Gmail]"], parentPath: "[Gmail]", flags: new Set(["\\Drafts"]), listed: true, subscribed: true, specialUse: "\\Drafts" },
+    ]);
+    const gmailUpdated = await gmailProvider.updateDraft({
+      folder: "",
+      messageRef: ref("[Gmail]/Drafts", 7),
+      to: ["client@partner.invalid"],
+      cc: [],
+      bcc: [],
+      subject: "Gmail draft",
+      text: "Body",
+    });
+    expect(gmailUpdated.folder).toBe("[Gmail]/Drafts");
+
     // permanentDelete refuses stale UIDVALIDITY and deletes exact UID when matching.
     await expect(provider.permanentDelete({
       folder: "INBOX",
@@ -1380,5 +1528,81 @@ describe("ImapSmtpProvider Email Manager CRUD operations", () => {
       .rejects.toMatchObject({ problem: "cancelled" });
     expect(pageScript).toContain("Disconnect the account to end Email Manager access.");
     expect(pageScript).toContain("Sign-out could not be confirmed");
+  });
+
+  it("cleans up identity.sock on Email Manager socket startup failure and isolates socket permissions unless --email-manager-enrollment-by-directory is explicitly enabled", async () => {
+    const dir = makeTempDir("mail-svc-id-");
+    chmodSync(dir, 0o750);
+    const runtimeDir = join(dir, "run");
+    const emDir = join(dir, "em-run");
+    mkdirSync(runtimeDir, { mode: 0o750 });
+    mkdirSync(emDir, { mode: 0o750 });
+    const secretFile = join(dir, "em-secret");
+    writeFileSync(secretFile, `${TEST_ENROLLMENT_VALUE}\n`, { mode: 0o640 });
+    const authority = new AgentIdentityAuthority({ signingKey: randomBytes(32) });
+    const nodeIdentity = { identifyLocal: async () => ({ nodeId: "node-server-1" }) };
+    const uid = process.getuid!();
+
+    // Failing Email Manager socket bind cleans up already-started identity.sock (High #4).
+    const identitySock = join(runtimeDir, "identity.sock");
+    await expect(startIdentityServers({
+      authority,
+      nodeIdentity,
+      identitySocketPath: identitySock,
+      enrollmentByDirectory: true,
+      emailManagerPolicy: { enabled: true, principalId: "email-manager" },
+      emailManagerSocketPath: join(dir, "missing-dir", "em.sock"),
+      emailManagerSecretFile: secretFile,
+      secretOwnerUid: uid,
+    })).rejects.toThrow();
+    expect(existsSync(identitySock)).toBe(false);
+
+    // Default Email Manager socket stays 0600 even when generic enrollmentByDirectory is true.
+    const emSock = join(emDir, "email-manager.sock");
+    const startedDefault = await startIdentityServers({
+      authority,
+      nodeIdentity,
+      identitySocketPath: identitySock,
+      enrollmentByDirectory: true,
+      emailManagerPolicy: { enabled: true, principalId: "email-manager" },
+      emailManagerSocketPath: emSock,
+      emailManagerSecretFile: secretFile,
+      secretOwnerUid: uid,
+    });
+    try {
+      expect(statSync(identitySock).mode & 0o777).toBe(0o666);
+      expect(statSync(emSock).mode & 0o777).toBe(0o600);
+    } finally {
+      await startedDefault.stop();
+    }
+
+    // Explicit emailManagerEnrollmentByDirectory enables 0666 inside its dedicated directory (High #3).
+    const startedByDir = await startIdentityServers({
+      authority,
+      nodeIdentity,
+      identitySocketPath: identitySock,
+      enrollmentByDirectory: false,
+      emailManagerPolicy: { enabled: true, principalId: "email-manager" },
+      emailManagerSocketPath: emSock,
+      emailManagerSecretFile: secretFile,
+      emailManagerEnrollmentByDirectory: true,
+      secretOwnerUid: uid,
+    });
+    try {
+      expect(statSync(identitySock).mode & 0o777).toBe(0o600);
+      expect(statSync(emSock).mode & 0o777).toBe(0o666);
+    } finally {
+      await startedByDir.stop();
+    }
+
+    // Rejects --email-manager-enrollment-by-directory when Email Manager is disabled.
+    await expect(startIdentityServers({
+      authority,
+      nodeIdentity,
+      identitySocketPath: identitySock,
+      enrollmentByDirectory: false,
+      emailManagerEnrollmentByDirectory: true,
+      secretOwnerUid: uid,
+    })).rejects.toThrow("enabled: true");
   });
 });

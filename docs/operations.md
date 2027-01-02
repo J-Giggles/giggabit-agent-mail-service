@@ -308,13 +308,16 @@ Email Manager access is disabled by default. To enable it, an operator must:
    { "enabled": true, "principal_id": "email-manager" }
    ```
 2. Provision a dedicated enrollment socket path (`--email-manager-socket`, created
-   with mode `0600`, never inheriting generic `--enrollment-by-directory`) and
-   root-owned secret file (`--email-manager-enrollment-secret-file`, mode `0640`,
-   never world-readable, at least 32 characters). Startup fails closed if
-   `email-manager.json` enables Email Manager without both flags, or if either
-   flag is passed while Email Manager is disabled. Generic `identity.sock`
-   rejects elevated roles or scopes, so a self-declared run ID, name, shared
-   user, or shared node cannot obtain Email Manager access.
+   with mode `0600` by default; pass the separate `--email-manager-enrollment-by-directory`
+   flag only when placing the socket in its own dedicated ACL-restricted directory
+   for a separate Email Manager service account—it never inherits generic
+   `--enrollment-by-directory`) and root-owned secret file
+   (`--email-manager-enrollment-secret-file`, mode `0640`, never world-readable,
+   at least 32 characters). Startup fails closed (and tears down any already-started
+   identity socket) if `email-manager.json` enables Email Manager without both
+   flags, or if any Email Manager flag is passed while Email Manager is disabled.
+   Generic `identity.sock` rejects elevated roles or scopes, so a self-declared
+   run ID, name, shared user, or shared node cannot obtain Email Manager access.
 
 When enrolled and authorized, Email Manager has scoped, metadata-only audited
 access across all connected accounts (with existing outbound send limits,

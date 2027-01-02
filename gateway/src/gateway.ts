@@ -952,7 +952,7 @@ export class HostMailGateway {
         if (!provider.updateDraft) {
           throw new Error("mailbox provider does not support updating drafts");
         }
-        const folder = optionalString(input, "folder", "Drafts");
+        const folder = optionalString(input, "folder", "");
         const messageRef = requiredString(input, "message_ref");
         const result = await provider.updateDraft({
           folder,

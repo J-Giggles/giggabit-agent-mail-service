@@ -34,13 +34,16 @@ to another web origin or widening general agent permissions.
    - Email Manager is disabled by default and enabled only via a separate
      root-owned `email-manager.json` policy file.
    - Enrollment occurs on a dedicated local Unix socket
-     (`--email-manager-socket`, mode `0600`, never inheriting generic
-     `--enrollment-by-directory`) verified with a root-provisioned,
+     (`--email-manager-socket`, mode `0600` by default, or mode `0666` inside
+     its own dedicated ACL-restricted directory only when the separate
+     `--email-manager-enrollment-by-directory` flag is set; never inheriting
+     generic `--enrollment-by-directory`) verified with a root-provisioned,
      non-world-readable peer secret (`--email-manager-enrollment-secret-file`,
      at least 32 characters) and bounded refusal throttling. Startup fails
-     closed if `email-manager.json` and the CLI flags disagree. Generic
-     `identity.sock` rejects elevated roles or scopes, so a self-declared run
-     ID, name, shared user, or shared node cannot escalate.
+     closed and stops any already-started identity socket if
+     `email-manager.json` and the CLI flags disagree or socket bind fails.
+     Generic `identity.sock` rejects elevated roles or scopes, so a
+     self-declared run ID, name, shared user, or shared node cannot escalate.
    - Every MCP call verifies the named principal, required capability scope,
      and live connected account state. Generic agents remain on existing rules
      (open-to-agents grants only, recoverable trash only, no `accounts/list`,

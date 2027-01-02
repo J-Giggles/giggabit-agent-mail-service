@@ -860,15 +860,22 @@ export class ImapSmtpProvider implements MailboxProvider {
     }
     return this.#withImap(async (client) => {
       await folderCreateNamespace(client);
-      const folders = await listMailFolders(client, false);
-      const existing = folders.find((folder) => folder.path === input.fromFolder);
+      const [listedFolders, specialUseFolders] = await Promise.all([
+        listMailFolders(client, false),
+        listSelectableRoles(client),
+      ]);
+      const roleByPath = new Map<string, MailFolder["role"]>();
+      for (const folder of [...listedFolders, ...specialUseFolders]) {
+        if (folder.role) roleByPath.set(asciiFold(folder.path), folder.role);
+      }
+      const existing = listedFolders.find((folder) => folder.path === input.fromFolder);
       if (!existing) throw new ReadableRefusal("Folder was not found. Use the exact path from folders.list.");
-      if (existing.role) throw new ReadableRefusal("System folders cannot be renamed.");
       const foldedFrom = asciiFold(input.fromFolder);
-      if (folders.some((folder) => folder.role && asciiFold(folder.path).startsWith(`${foldedFrom}/`))) {
+      if (existing.role || roleByPath.has(foldedFrom)) throw new ReadableRefusal("System folders cannot be renamed.");
+      if ([...roleByPath.keys()].some((rolePath) => rolePath.startsWith(`${foldedFrom}/`))) {
         throw new ReadableRefusal("Folders containing system folders cannot be renamed.");
       }
-      if (folders.some((folder) => asciiFold(folder.path) === asciiFold(input.toFolder))) {
+      if (listedFolders.some((folder) => asciiFold(folder.path) === asciiFold(input.toFolder))) {
         throw new ReadableRefusal("Destination folder already exists.");
       }
       await client.mailboxRename(input.fromFolder, input.toFolder);
@@ -932,7 +939,7 @@ export class ImapSmtpProvider implements MailboxProvider {
     const raw = await composeRaw(connection, input);
     return this.#withImap(async (client) => {
       const draftsFolder = await this.#findOperationFolder(client, "drafts", "Drafts");
-      if (input.folder !== draftsFolder) {
+      if (input.folder && input.folder !== draftsFolder) {
         throw new ReadableRefusal("Only messages in the Drafts folder can be updated as drafts.");
       }
       const reference = parseMessageReference(input.messageRef, draftsFolder);
