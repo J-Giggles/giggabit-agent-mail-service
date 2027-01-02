@@ -46,12 +46,12 @@ notes.
   messages using arrival times, and report `search_limited` when more than 100
   post-request messages arrive or more than 20,000 messages fall in the recent
   search window. Migration: before upgrading, replace any policy file or
-  directory symlinks with regular files/directories, ensure
-  `/etc/giggabit-agent-mail-service` is owned by `root:<service-group>` (for
-  example `root:giggabit-mail`) with mode `0750`, set `operator.json` and
-  `attachment-export.json` (when present) to `root:<service-group>` ownership
-  with mode `0640`, and pass timezone-qualified ISO 8601 values for
-  `request_time`;
+  directory symlinks with regular files/directories, set `operator.json` and
+  `attachment-export.json` (when present) to mode `0640` (without group or world
+  write bits), and pass timezone-qualified ISO 8601 values for `request_time`;
+  `upgrade.sh` creates the `giggabit-mail` account/group and sets
+  `root:giggabit-mail` ownership (recursively) and mode `0750` on
+  `/etc/giggabit-agent-mail-service` during the upgrade;
 - refuse replies to mailing lists and to messages without a return address, which
   were not recognised before;
 - tell agents in the magic-link skill to stop when the capability is off,
