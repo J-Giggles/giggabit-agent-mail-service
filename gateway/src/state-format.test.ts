@@ -388,6 +388,7 @@ describe("Built admin command", () => {
     expect(stderr).toContain("check-state does not know the option --adopt-jul.");
   });
 
+  // Spawns three sequential built admin-main.js subprocesses, so give it the same 30s timeout as the multi-spawn tests below.
   it.each([false, true])("asks to revoke unreadable logins before it asks for a new one (format recorded: %s)", async (recorded) => {
     const { damage, directory, open, record, store } = await setup();
     store("a", "july");
@@ -403,7 +404,7 @@ describe("Built admin command", () => {
       expect([status, stdout]).toEqual([1, ""]);
       expect(stderr).toContain("No stored login can be read with the current master key.");
     }
-  });
+  }, 30_000);
 
   it("does not run beside another process that uses the stored data", async () => {
     const { directory } = await setup();
