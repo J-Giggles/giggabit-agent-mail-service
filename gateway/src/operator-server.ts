@@ -10,8 +10,9 @@ import {
   Challenges, checkPasskey, newPasskey, OneTimeCode, readPageSettings, Sessions,
   type PageSettings, type Passkey, type Session,
 } from "./operator-access.js";
+import { launchpadMailScript, launchpadMailStyle } from "./launchpad-mail-assets.js";
 import { guardedActions, isAction, runAction, type ApiAnswer } from "./operator-api.js";
-import { pageHtml, pageScript, pageStyle } from "./operator-page.js";
+import { oauthCallbackHtml, oauthCallbackScript, pageHtml, pageScript, pageStyle } from "./operator-page.js";
 import type { GatewayAuditEvent } from "./gateway.js";
 import type { TailnetPerson } from "./tailnet.js";
 
@@ -21,7 +22,7 @@ const COOKIE = "__Host-mail-accounts";
 const HEADERS = {
   "cache-control": "no-store",
   "content-security-policy":
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
   "cross-origin-opener-policy": "same-origin",
   "cross-origin-resource-policy": "same-origin",
   "permissions-policy": "camera=(), geolocation=(), microphone=(), publickey-credentials-create=(self), publickey-credentials-get=(self)",
@@ -34,6 +35,9 @@ const FILES: Record<string, { type: string; body: string }> = {
   "/": { type: "text/html; charset=utf-8", body: pageHtml },
   "/page.css": { type: "text/css; charset=utf-8", body: pageStyle },
   "/page.js": { type: "text/javascript; charset=utf-8", body: pageScript },
+  "/launchpad-mail.css": { type: "text/css; charset=utf-8", body: launchpadMailStyle },
+  "/launchpad-mail.js": { type: "text/javascript; charset=utf-8", body: launchpadMailScript },
+  "/oauth-callback.js": { type: "text/javascript; charset=utf-8", body: oauthCallbackScript },
 };
 
 class Refusal extends Error {
@@ -208,8 +212,25 @@ export class OperatorPageServer {
     });
     if (settings.owner && settings.owner !== person.userId) throw new Refusal(403, "This page opens only on the operator's own devices, and not on the server itself.");
 
-    const path = request.url ?? "/";
+    const parsedUrl = new URL(request.url ?? "/", settings.origin);
+    const path = parsedUrl.pathname;
     if (request.method === "GET") {
+      if (path === "/oauth/google/callback") {
+        const state = parsedUrl.searchParams.get("state") ?? "";
+        const code = parsedUrl.searchParams.get("code") ?? undefined;
+        const oauthError = parsedUrl.searchParams.get("error") ?? undefined;
+        if (!state) throw new Refusal(400, "The sign-in callback is missing state.");
+        await this.#options.manager
+          .completeGoogleOAuth({ state, ...(code ? { code } : {}), ...(oauthError ? { error: oauthError } : {}) }, { id: "operator:oauth", nodeId: person.nodeId })
+          .catch(() => undefined);
+        // Never reflect OAuth parameters or errors into HTML; the opener reads completion via authenticated /api/do/oauth/google/status.
+        response.writeHead(200, { ...HEADERS, "content-type": "text/html; charset=utf-8" }).end(oauthCallbackHtml);
+        return;
+      }
+      if (path === "/favicon.ico") {
+        response.writeHead(204, HEADERS).end();
+        return;
+      }
       const file = Object.hasOwn(FILES, path) ? FILES[path] : undefined;
       if (!file) throw new Refusal(404, "There is nothing here.");
       response.writeHead(200, { ...HEADERS, "content-type": file.type }).end(file.body);
@@ -316,7 +337,9 @@ export class OperatorPageServer {
     const action = name.replace(/^do\//, "");
     if (!name.startsWith("do/") || !isAction(action)) throw new Refusal(404, "There is nothing here.");
     if (guardedActions.has(action) && session.passkeyId !== null) signedBy(body.confirm, confirmPurpose(action, body.input));
-    const result = await runAction(this.#options.manager, action, body.input ?? {}, operator);
+    const result = await runAction(this.#options.manager, action, body.input ?? {}, operator, {
+      googleRedirectUri: `${settings.origin}/oauth/google/callback`,
+    });
     return answer(response, result.status, result.body);
   }
 }

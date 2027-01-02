@@ -7,7 +7,6 @@ export const pageHtml = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Mail accounts</title>
-<link rel="icon" href="data:,">
 <link rel="stylesheet" href="/page.css">
 </head>
 <body>
@@ -17,6 +16,30 @@ export const pageHtml = `<!doctype html>
 <script src="/page.js"></script>
 </body>
 </html>
+`;
+
+export const oauthCallbackHtml = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Mail sign-in</title>
+<link rel="stylesheet" href="/page.css">
+</head>
+<body>
+<main id="main"><section class="card"><h1>Sign-in received</h1><p class="quiet">Returning to Mail accounts… You may close this window if it stays open.</p></section></main>
+<script src="/oauth-callback.js"></script>
+</body>
+</html>
+`;
+
+export const oauthCallbackScript = String.raw`"use strict";
+if (window.opener) {
+  try { window.opener.postMessage({ type: "giggabit-mail-oauth-done" }, location.origin); } catch {}
+  try { window.close(); } catch {}
+}
+setTimeout(function () { location.replace("/#launchpad"); }, 400);
 `;
 
 export const pageStyle = `
@@ -104,9 +127,35 @@ function say(text) {
   statusTimer = setTimeout(() => statusLine.replaceChildren(), 6000);
 }
 
-class Problem extends Error {}
+class Problem extends Error {
+  constructor(message, code) {
+    super(message);
+    this.problem = code || "error";
+    this.text = message;
+  }
+}
 /* Only this open page knows it. After a reload, you sign in again. */
 let pageToken = "";
+let launchpadCleanup = null;
+let launchpadLoaded = null;
+let activeOAuthCancel = null;
+const GUARDED_ACTIONS = new Set(["accounts/add", "accounts/agents", "accounts/update", "accounts/remove", "accounts/dismiss-pending", "reconnect/password", "oauth/google/start", "oauth/microsoft/start"]);
+
+function isLaunchpadHash() { return location.hash === "#launchpad"; }
+function teardownLaunchpad() {
+  if (typeof activeOAuthCancel === "function") {
+    const cancelOAuth = activeOAuthCancel;
+    activeOAuthCancel = null;
+    try { cancelOAuth(); } catch {}
+  }
+  if (typeof launchpadCleanup === "function") {
+    const fn = launchpadCleanup;
+    launchpadCleanup = null;
+    try { fn(); } catch {}
+  } else {
+    launchpadCleanup = null;
+  }
+}
 async function api(path, body) {
   let response;
   try {
@@ -114,11 +163,11 @@ async function api(path, body) {
       method: "POST", headers: { "content-type": "application/json", "x-page-token": pageToken }, body: JSON.stringify(body || {}), credentials: "same-origin", cache: "no-store",
     });
   } catch {
-    throw new Problem("The mail service can't be reached. Check that this device is connected to Tailscale.");
+    throw new Problem("The mail service can't be reached. Check that this device is connected to Tailscale.", "unreachable");
   }
   const answer = await response.json().catch(() => ({}));
-  if (response.status === 401) { welcome("You were signed out after 15 minutes."); throw new Problem("Sign in again."); }
-  if (!response.ok) throw new Problem(answer.text || "Something went wrong.");
+  if (response.status === 401) { pageToken = ""; teardownLaunchpad(); welcome("You were signed out after 15 minutes."); throw new Problem("Sign in again.", "unauthorized"); }
+  if (!response.ok) throw new Problem(answer.text || "Something went wrong.", answer.problem || "error");
   return answer;
 }
 
@@ -132,7 +181,7 @@ async function usePasskey(request) {
       allowCredentials: request.passkeys.map((id) => ({ type: "public-key", id: toBytes(id) })),
     } });
   } catch {
-    throw new Problem("The passkey was not used. Try again.");
+    throw new Problem("The passkey was not used. Try again.", "cancelled");
   }
   const { authenticatorData, clientDataJSON, signature } = credential.response;
   return { id: toText(credential.rawId), challenge: request.challenge, client_data: toText(clientDataJSON), authenticator_data: toText(authenticatorData), signature: toText(signature) };
@@ -155,13 +204,14 @@ async function run(button, place, label, work) {
 }
 
 async function welcome(message) {
+  teardownLaunchpad();
   closeDialog();
   const info = await api("welcome");
-  if (info.signed_in && !message) return accounts();
+  if (info.signed_in && !message) return enterSignedIn();
   const problem = el("p", { className: "problem", role: "alert" });
   const signIn = el("button", { type: "button", className: "main", textContent: "Sign in with your passkey", on: () => run(signIn, problem, "Waiting for your device…", async () => {
     pageToken = (await api("sign-in", await usePasskey(await api("sign-in/request")))).page_token;
-    await accounts();
+    await enterSignedIn();
   }) });
   show(el("section", { className: "card" },
     el("h1", { textContent: "Mail accounts" }),
@@ -184,7 +234,7 @@ function codeForm() {
   const problem = el("p", { className: "problem", role: "alert" });
   const code = codeField();
   const button = el("button", { type: "submit", className: "main", textContent: "Sign in" });
-  show(el("form", { className: "card", on: (event) => { event.preventDefault(); run(button, problem, "Signing in…", async () => { pageToken = (await api("sign-in/code", { code: code.value })).page_token; await accounts(); }); } },
+  show(el("form", { className: "card", on: (event) => { event.preventDefault(); run(button, problem, "Signing in…", async () => { pageToken = (await api("sign-in/code", { code: code.value })).page_token; await enterSignedIn(); }); } },
     el("h1", { textContent: "Sign in with a code" }),
     el("p", { textContent: "Run this on the server. It shows a code that works once, for 10 minutes." }),
     el("p", { className: "hint", textContent: "giggabit-agent-mail-service-admin page-code" }),
@@ -246,7 +296,20 @@ function draw(data) {
     el("div", { className: "top" },
       el("div", {}, el("h1", { textContent: "Mail accounts" }), el("p", { className: "quiet", textContent: data.accounts.length ? summary : "" })),
       el("div", { className: "row" }, el("button", { type: "button", textContent: "Add an account", on: addDialog }), data.accounts.length ? all : null,
-        el("button", { type: "button", textContent: "Sign out", on: async () => { await api("sign-out").catch(() => {}); pageToken = ""; welcome(); } }))),
+        el("button", { type: "button", textContent: "Sign out", on: async () => {
+          try {
+            await api("sign-out");
+          } catch (err) {
+            pageToken = "";
+            if (!err || err.problem !== "unauthorized") {
+              show(el("section", { className: "card" }, el("h1", { textContent: "Sign-out could not be confirmed" }),
+                el("p", { className: "problem", role: "alert", textContent: "Close this tab and check your session." })));
+            }
+            return;
+          }
+          pageToken = "";
+          await welcome();
+        } }))),
     problem,
     ...data.notices.map((text) => el("p", { className: "notice", textContent: text })),
     data.accounts.length
@@ -265,8 +328,8 @@ function row(account) {
       el("p", { className: "address", textContent: [account.address, providers[account.provider]].filter(Boolean).join(" · ") }),
       el("p", { className: "state " + account.state, textContent: states[account.state] }), el("p", { textContent: account.text }),
       el("p", { className: "when", textContent: when(account.tested_at) }),
-      el("p", { className: "when" }, account.agents ? "Agents may use this account. " : "No agent may use this account. ",
-        el("button", { type: "button", className: "plain small", textContent: account.agents ? "Don't let agents use it" : "Let agents use it", "aria-label": (account.agents ? "Don't let agents use " : "Let agents use ") + account.label, on: () => agentsDialog(account) })), problem),
+      el("p", { className: "when" }, (account.email_manager ? "Email Manager may use it. " : "") + (account.agents ? "General agents may use this account. " : "General agents may not use this account. "),
+        el("button", { type: "button", className: "plain small", textContent: account.agents ? "Don't let general agents use it" : "Let general agents use it", "aria-label": (account.agents ? "Don't let general agents use " : "Let general agents use ") + account.label, on: () => agentsDialog(account) })), problem),
     el("div", { className: "row" }, test, reconnect));
 }
 
@@ -350,18 +413,18 @@ function passwordDialog(account, chosen) {
 function agentsDialog(account) {
   const allow = !account.agents;
   const problem = el("p", { className: "problem", role: "alert" });
-  const button = el("button", { type: "button", className: "main", textContent: allow ? "Let all agents use it" : "Don't let agents use it", on: () => run(button, problem, "Waiting for your passkey…", async () => {
+  const button = el("button", { type: "button", className: "main", textContent: allow ? "Let general agents use it" : "Don't let general agents use it", on: () => run(button, problem, "Waiting for your passkey…", async () => {
     const data = await confirmed("accounts/agents", { account: account.id, allowed: allow });
     closeDialog();
     draw(data);
-    say(allow ? "Agents may use " + account.label + " now." : "No agent may use " + account.label + " any more.");
+    say(allow ? "General agents may use " + account.label + " now." : "General agents may no longer use " + account.label + ". Disconnect the account to end Email Manager access.");
   }) });
-  openDialog(allow ? "Let agents use " + account.label + "?" : "Don't let agents use " + account.label + " any more?",
+  openDialog(allow ? "Let general agents use " + account.label + "?" : "Don't let general agents use " + account.label + " any more?",
     el("p", { className: "address", textContent: account.address }),
     el("p", { textContent: allow
-      ? "Every agent that is allowed to use this mail service can then read, send, move and delete mail in this account. It is all agents or none."
-      : "The account stays connected, and you can still test it here. Work of agents in this account fails from now on." }),
-    allow ? el("p", { className: "hint", textContent: "Agents name this account " + account.id + "." }) : null,
+      ? "Every general agent that is allowed to use this mail service can then read, send, move and trash mail in this account. It is all general agents or none. Email Manager keeps its separate access."
+      : "The account stays connected, and you can still test it here. Work of general agents in this account fails from now on. Email Manager keeps access while this account stays connected; disconnect the account to end Email Manager access." }),
+    allow ? el("p", { className: "hint", textContent: "General agents name this account " + account.id + "." }) : null,
     problem, el("div", { className: "row" }, button, cancel({ autofocus: true })));
 }
 const presets = {
@@ -399,9 +462,195 @@ function addForm(kind) {
         : el("label", {}, "Login name", el("small", { textContent: "Leave this empty if it is the mail address." }), username),
       el("label", {}, icloud ? "App-specific password" : "Password or app password", password),
       ...(icloud ? [] : [imap.node, smtp.node]),
-      el("p", { className: "hint", textContent: "Nothing is saved until reading and sending both work. No agent may use the account until you allow it." }),
+      el("p", { className: "hint", textContent: "Nothing is saved until reading and sending both work. General agents may not use the account until you allow them." }),
       problem, el("div", { className: "row" }, button, cancel())));
   label.focus();
+}
+
+function loadLaunchpadAssets() {
+  if (launchpadLoaded) return launchpadLoaded;
+  launchpadLoaded = new Promise((resolve, reject) => {
+    if (!document.querySelector('link[href="/launchpad-mail.css"]')) {
+      document.head.append(el("link", { rel: "stylesheet", href: "/launchpad-mail.css" }));
+    }
+    if (window.LaunchpadMail && typeof window.LaunchpadMail.mount === "function") return resolve();
+    const script = el("script", { src: "/launchpad-mail.js" });
+    script.addEventListener("load", () => resolve(), { once: true });
+    script.addEventListener("error", () => {
+      launchpadLoaded = null;
+      script.remove();
+      reject(new Problem("Could not load Launchpad Mail interface.", "internal"));
+    }, { once: true });
+    document.head.append(script);
+  });
+  return launchpadLoaded;
+}
+
+function promptGatewayPassword(action, input) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => { if (!settled) { settled = true; closeDialog(); fn(value); } };
+    const hosts = [...new Set([input && input.imap && input.imap.host, input && input.smtp && input.smtp.host].filter(Boolean))];
+    const password = el("input", { type: "password", required: true, autocomplete: "off", maxLength: 1024, "data-1p-ignore": "", "data-lpignore": "true" });
+    const title = action === "accounts/add" ? "Enter mailbox password" : "Enter password to reconnect";
+    openDialog(title,
+      input && input.address ? el("p", { className: "address", textContent: input.address }) : null,
+      hosts.length ? el("p", { textContent: "The password goes only to " + hosts.join(" and ") + "." }) : null,
+      el("form", { className: "stack", on: (event) => {
+        event.preventDefault();
+        const value = password.value;
+        password.value = "";
+        finish(resolve, value);
+      } },
+        el("label", {}, "Password or app password", password),
+        el("p", { className: "hint", textContent: "Nothing is saved until reading and sending both work. The password is never shared with the page." }),
+        el("div", { className: "row" },
+          el("button", { type: "submit", className: "main", textContent: "Continue" }),
+          el("button", { type: "button", textContent: "Cancel", on: () => finish(reject, { problem: "cancelled", text: "Password entry was cancelled." }) }))));
+    if (dialog) dialog.addEventListener("close", () => finish(reject, { problem: "cancelled", text: "Password entry was cancelled." }), { once: true });
+    password.focus();
+  });
+}
+
+async function runGoogleOAuthFlow(input) {
+  const started = await confirmed("oauth/google/start", input);
+  const popup = window.open(started.auth_url, "giggabit-mail-oauth", "width=520,height=680");
+  if (!popup) {
+    location.assign(started.auth_url);
+    return { status: "pending", redirecting: true };
+  }
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let checking = false;
+    const stop = (fn, value) => {
+      if (done) return;
+      done = true;
+      if (activeOAuthCancel === cancelFlow) activeOAuthCancel = null;
+      clearInterval(timer);
+      window.removeEventListener("message", onMessage);
+      closeDialog();
+      fn(value);
+    };
+    const cancelFlow = () => stop(reject, { problem: "cancelled", text: "Google sign-in was cancelled." });
+    activeOAuthCancel = cancelFlow;
+    openDialog("Sign in with Google",
+      el("p", { textContent: "Complete Google sign-in in the other window. This page will update automatically once Google finishes." }),
+      el("div", { className: "row" }, el("button", { type: "button", textContent: "Cancel", on: cancelFlow })));
+    if (dialog) dialog.addEventListener("close", cancelFlow, { once: true });
+    // Under COOP: same-origin, cross-origin popups report popup.closed === true while still open, so never auto-cancel on popup.closed.
+    const check = async () => {
+      if (done || checking) return;
+      checking = true;
+      try {
+        const res = await api("do/oauth/google/status", { input: { state: started.state } });
+        if (res.status !== "pending") stop(resolve, res);
+      } catch (err) {
+        stop(reject, { problem: err.problem || "oauth_expired", text: err.text || err.message || "Google sign-in failed." });
+      } finally {
+        checking = false;
+      }
+    };
+    const onMessage = (event) => {
+      if (event.origin === location.origin && event.data && event.data.type === "giggabit-mail-oauth-done") void check();
+    };
+    window.addEventListener("message", onMessage);
+    const timer = setInterval(() => { void check(); }, 1500);
+  });
+}
+
+async function runMicrosoftOAuthFlow(input) {
+  const started = await confirmed("oauth/microsoft/start", input);
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer;
+    const stop = (fn, value) => {
+      if (done) return;
+      done = true;
+      if (activeOAuthCancel === cancelFlow) activeOAuthCancel = null;
+      clearTimeout(timer);
+      closeDialog();
+      fn(value);
+    };
+    const cancelFlow = () => stop(reject, { problem: "cancelled", text: "Microsoft sign-in was cancelled." });
+    activeOAuthCancel = cancelFlow;
+    openDialog("Sign in with Microsoft",
+      el("p", { textContent: "Open the link below and enter this one-time code to connect your Microsoft account." }),
+      el("p", { className: "code", textContent: started.user_code }),
+      el("a", { className: "button", href: started.verification_uri, target: "_blank", rel: "noopener noreferrer", textContent: "Open Microsoft sign-in" }),
+      el("p", { className: "hint", textContent: "Waiting for Microsoft to confirm sign-in…" }),
+      el("div", { className: "row" }, el("button", { type: "button", textContent: "Cancel", on: () => stop(reject, { problem: "cancelled", text: "Microsoft sign-in was cancelled." }) })));
+    if (dialog) dialog.addEventListener("close", () => stop(reject, { problem: "cancelled", text: "Microsoft sign-in was cancelled." }), { once: true });
+    const poll = async (delayMs) => {
+      timer = setTimeout(async () => {
+        if (done) return;
+        try {
+          const res = await api("do/oauth/microsoft/poll", { input: { flow_id: started.flow_id } });
+          if (res.status === "pending") void poll((res.interval || started.interval || 5) * 1000);
+          else stop(resolve, res);
+        } catch (err) {
+          stop(reject, { problem: err.problem || "oauth_expired", text: err.text || err.message || "Microsoft sign-in failed." });
+        }
+      }, delayMs);
+    };
+    void poll((started.interval || 5) * 1000);
+  });
+}
+
+async function launchpadCall(action, input) {
+  try {
+    if (action === "accounts/add" || action === "reconnect/password") {
+      const password = await promptGatewayPassword(action, input || {});
+      return await confirmed(action, { ...(input || {}), password });
+    }
+    if (action === "oauth/google/start") return await runGoogleOAuthFlow(input || {});
+    if (action === "oauth/microsoft/start") return await runMicrosoftOAuthFlow(input || {});
+    if (GUARDED_ACTIONS.has(action)) return await confirmed(action, input || {});
+    return await api("do/" + action, { input: input || {} });
+  } catch (err) {
+    if (err && typeof err === "object" && "problem" in err) throw { problem: err.problem, text: err.text || err.message || "Something went wrong." };
+    throw { problem: "error", text: (err && err.message) || "Something went wrong." };
+  }
+}
+
+async function launchpadSignOut() {
+  teardownLaunchpad();
+  try {
+    await api("sign-out");
+  } catch (err) {
+    pageToken = "";
+    if (!err || err.problem !== "unauthorized") throw err;
+    return;
+  }
+  pageToken = "";
+  await welcome();
+}
+
+async function mountLaunchpad() {
+  teardownLaunchpad();
+  closeDialog();
+  await loadLaunchpadAssets();
+  if (!isLaunchpadHash()) return accounts();
+  if (!window.LaunchpadMail || typeof window.LaunchpadMail.mount !== "function") {
+    throw new Problem("Launchpad Mail interface is unavailable.", "internal");
+  }
+  const root = el("div", { id: "launchpad-mail-root" });
+  show(root);
+  const cleanup = window.LaunchpadMail.mount({ root, call: launchpadCall, signOut: launchpadSignOut });
+  launchpadCleanup = typeof cleanup === "function" ? cleanup : null;
+}
+
+async function enterSignedIn() {
+  if (isLaunchpadHash()) return mountLaunchpad();
+  teardownLaunchpad();
+  return accounts();
+}
+
+if (typeof window !== "undefined" && window.addEventListener) {
+  window.addEventListener("hashchange", () => {
+    if (!pageToken) return;
+    if (isLaunchpadHash()) void mountLaunchpad().catch((err) => welcome(err.message));
+    else { teardownLaunchpad(); void accounts().catch((err) => welcome(err.message)); }
+  });
 }
 
 welcome().catch((error) => show(el("section", { className: "card" }, el("h1", { textContent: "Mail accounts" }), el("p", { className: "problem", textContent: error.message }),

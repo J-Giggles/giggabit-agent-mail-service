@@ -12,10 +12,10 @@ import { IDEMPOTENCY_KEY_FORMAT, MailCircuitBreaker, SendRefusal, uncertainSend 
 import type { AttachmentInspector } from "./attachment-inspector.js";
 import { ProcessAttachmentChecker, type AttachmentChecker } from "./attachment-checker.js";
 import { AttachmentExportRefusal, type ExportableAttachment } from "./attachment-export.js";
-import type { AgentPrincipal } from "./identity.js";
+import type { AgentPrincipal, EmailManagerScope } from "./identity.js";
 import { UnreadableMessageError } from "./message-parser.js";
-import { FolderCreateRefusal, ReadableRefusal, SendOutcomeUnknownError } from "./provider.js";
-import type { MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
+import { ALLOWED_MESSAGE_FLAGS, FolderCreateRefusal, ReadableRefusal, SendOutcomeUnknownError } from "./provider.js";
+import type { AllowedMessageFlag, MailMessageDetail, MailMessageSummary, MailboxProvider, SearchMailInput } from "./provider.js";
 import { MISLEADING_NAME, recipientAddress, type SenderInfo } from "./recipients.js";
 import { QuarantineRefusal, type AttachmentContentScanner, type AttachmentQuarantine } from "./quarantine.js";
 
@@ -54,6 +54,26 @@ export interface AttachmentExportPolicy {
   maxBytes?: number;
 }
 
+/** Operator opt-in for the separately verified Email Manager bot across all connected accounts. */
+export interface EmailManagerPolicy {
+  enabled: true;
+  principalId: string;
+  allowedPeerUids?: number[];
+}
+
+/** Safe routing metadata returned to Email Manager by accounts/list (never contains secrets or host credentials). */
+export interface ConnectedAccountSummary {
+  grant_id: string;
+  label: string;
+  address: string;
+  provider: "google" | "microsoft" | "password";
+  display_name: string;
+  send_as: string;
+  labels: string[];
+  state: "works" | "needs_you" | "unknown";
+  last_sync_at: string | null;
+}
+
 export interface GatewayAuditEvent {
   occurredAt: string;
   runId: string;
@@ -65,6 +85,11 @@ export interface GatewayAuditEvent {
 
 export interface HostMailGatewayOptions {
   providers: MailboxProvider[];
+  /** All connected accounts (including closed-to-generic-agents accounts) available to Email Manager. */
+  connectedProviders?: MailboxProvider[];
+  /** Supplies safe routing metadata for Email Manager accounts/list. */
+  listConnectedAccounts?: () => ConnectedAccountSummary[];
+  emailManagerPolicy?: EmailManagerPolicy;
   audit: (event: GatewayAuditEvent) => void | Promise<void>;
   /** Writes several records at once. Without it they are written one by one. */
   auditAll?: (events: GatewayAuditEvent[]) => void | Promise<void>;
@@ -260,41 +285,111 @@ export class HostMailGateway {
   readonly #auditAll: HostMailGatewayOptions["auditAll"];
   readonly #attachmentInspector: AttachmentInspector | undefined;
   readonly #circuitBreaker: MailCircuitBreaker;
+  readonly #connectedProviders: Map<string, MailboxProvider>;
+  readonly #emailManagerPolicy: EmailManagerPolicy | undefined;
   readonly #exportGrants: Set<string>;
   readonly #exportMaxBytes: number;
   readonly #exportingRuns = new Set<string>();
   readonly #exportScanner: AttachmentContentScanner | undefined;
   readonly #exportChecker: AttachmentChecker;
+  #listConnectedAccounts: (() => ConnectedAccountSummary[]) | undefined;
   readonly #magicLinkClaims = new Map<string, MagicLinkClaim>();
   readonly #magicLinkPolicy = new Map<string, { expectedSenders: Set<string>; expectedHostnames: Set<string> }>();
   readonly #now: () => Date;
   readonly #providers: Map<string, MailboxProvider>;
   readonly #quarantine: AttachmentQuarantine | undefined;
 
-  /** Lets agents use a mailbox from now on. */
-  open(provider: MailboxProvider): void {
-    this.#providers.set(provider.grant.grantId, provider);
+  /** Registers or refreshes a connected mailbox for Email Manager (and updates generic agents if already open). */
+  connect(provider: MailboxProvider): void {
+    const grantId = provider.grant.grantId;
+    this.#connectedProviders.set(grantId, provider);
+    if (this.#providers.has(grantId)) {
+      this.#providers.set(grantId, provider);
+    }
   }
 
-  /** Agents get the same answer for this mailbox as for one that does not exist. Its attachments leave quarantine too. */
+  /** Lets generic agents (and Email Manager) use a mailbox from now on. */
+  open(provider: MailboxProvider): void {
+    this.#providers.set(provider.grant.grantId, provider);
+    this.#connectedProviders.set(provider.grant.grantId, provider);
+  }
+
+  /** Generic agents get the same answer for this mailbox as for one that does not exist. Its attachments leave quarantine too. */
   close(grantId: string): void {
     this.#providers.delete(grantId);
     this.#quarantine?.forgetGrant(grantId);
   }
 
-  /** After waiting: the operator may have closed the mailbox to agents meanwhile, and perhaps opened it again. */
-  #assertStillOpen(grantId: string, provider: MailboxProvider): void {
-    if (this.#providers.get(grantId) !== provider) throw new Error("mailbox grant was not found");
+  /** Immediately revokes all live access (both generic agents and Email Manager) when an account is disconnected/removed. */
+  disconnect(grantId: string): void {
+    this.#providers.delete(grantId);
+    this.#connectedProviders.delete(grantId);
+    this.#quarantine?.forgetGrant(grantId);
+    for (const [claimId, claim] of this.#magicLinkClaims) {
+      if (claim.grantId === grantId) this.#magicLinkClaims.delete(claimId);
+    }
+  }
+
+  /** Attaches the live account-metadata source after operator startup. */
+  setConnectedAccountsSource(source: () => ConnectedAccountSummary[]): void {
+    this.#listConnectedAccounts = source;
+  }
+
+  /** True only when Email Manager is enabled by operator policy and the principal holds that exact verified role and name. */
+  isEmailManagerPrincipal(principal: AgentPrincipal): boolean {
+    return (
+      this.#emailManagerPolicy?.enabled === true &&
+      principal.role === "email_manager" &&
+      principal.principalName === this.#emailManagerPolicy.principalId
+    );
+  }
+
+  /** After waiting: the operator may have closed or disconnected the mailbox meanwhile, and perhaps opened it again. */
+  #assertStillOpen(grantId: string, provider: MailboxProvider, principal?: AgentPrincipal): void {
+    const map = principal && this.isEmailManagerPrincipal(principal) ? this.#connectedProviders : this.#providers;
+    if (map.get(grantId) !== provider) throw new Error("mailbox grant was not found");
+  }
+
+  async #requireEmailManagerScope(
+    principal: AgentPrincipal,
+    scope: EmailManagerScope,
+    grantId: string,
+    action: string,
+  ): Promise<void> {
+    if (!this.isEmailManagerPrincipal(principal) || !principal.scopes?.includes(scope)) {
+      await this.#record(principal, grantId, `${action}.refused.unauthorized`);
+      throw new Error("email manager scope is required");
+    }
+  }
+
+  async #checkEmailManagerIfElevated(
+    principal: AgentPrincipal,
+    scope: EmailManagerScope,
+    grantId: string,
+    action: string,
+  ): Promise<void> {
+    if (principal.role === "email_manager") {
+      await this.#requireEmailManagerScope(principal, scope, grantId, action);
+    }
   }
 
   constructor(options: HostMailGatewayOptions) {
     this.#providers = new Map();
+    this.#connectedProviders = new Map();
     for (const provider of options.providers) {
       if (this.#providers.has(provider.grant.grantId)) {
         throw new Error(`duplicate mailbox grant: ${provider.grant.grantId}`);
       }
       this.#providers.set(provider.grant.grantId, provider);
+      this.#connectedProviders.set(provider.grant.grantId, provider);
     }
+    for (const provider of options.connectedProviders ?? []) {
+      if (!this.#connectedProviders.has(provider.grant.grantId)) {
+        this.#connectedProviders.set(provider.grant.grantId, provider);
+      }
+    }
+    this.#emailManagerPolicy = options.emailManagerPolicy;
+    this.#listConnectedAccounts = options.listConnectedAccounts;
     this.#audit = options.audit;
     this.#auditAll = options.auditAll;
     this.#attachmentInspector = options.attachmentInspector;
@@ -350,19 +445,49 @@ export class HostMailGateway {
       if (hasEnded()) throw new Error("the run has ended");
     };
     assertRunning();
+
+    if (tool === "accounts") {
+      if (input.action !== "list") throw new Error("unsupported accounts action");
+      await this.#requireEmailManagerScope(principal, "accounts:list", "email-manager", "accounts.list");
+      const raw = this.#listConnectedAccounts
+        ? this.#listConnectedAccounts().filter((account) => this.#connectedProviders.has(account.grant_id))
+        : [...this.#connectedProviders.values()].map((provider): ConnectedAccountSummary => ({
+            grant_id: provider.grant.grantId,
+            label: provider.grant.label,
+            address: "",
+            provider: provider.grant.provider === "google-oauth" ? "google" : provider.grant.provider === "microsoft-oauth" ? "microsoft" : "password",
+            display_name: "",
+            send_as: "",
+            labels: [],
+            state: "unknown",
+            last_sync_at: null,
+          }));
+      await this.#record(principal, "email-manager", "accounts.list");
+      return { action: "list", accounts: raw };
+    }
+
     const grantId = requiredString(input, "grant_id");
-    const provider = this.#providers.get(grantId);
+    // Email Manager accesses all currently connected accounts; generic agents access only open-to-agents grants.
+    if (principal.role === "email_manager" && !this.isEmailManagerPrincipal(principal)) {
+      await this.#record(principal, grantId, "email_manager.refused.unauthorized");
+      throw new Error("email manager principal is not authorized");
+    }
+    const provider = this.isEmailManagerPrincipal(principal)
+      ? this.#connectedProviders.get(grantId)
+      : this.#providers.get(grantId);
     if (!provider) {
       throw new Error("mailbox grant was not found");
     }
 
     if (tool === "folders") {
       if (input.action === "list") {
+        await this.#checkEmailManagerIfElevated(principal, "folders:list", grantId, "folders.list");
         const folders = await provider.listFolders();
         await this.#record(principal, grantId, "folders.list");
         return { action: "list", grant_id: grantId, folders };
       }
       if (input.action === "create") {
+        await this.#checkEmailManagerIfElevated(principal, "folders:create", grantId, "folders.create");
         if (!provider.ensureFolder) throw new Error("mailbox provider does not support creating folders");
         const folder = requiredString(input, "folder");
         try {
@@ -384,11 +509,36 @@ export class HostMailGateway {
         await this.#record(principal, grantId, "folders.create", resolvedFolder);
         return { action: "create", grant_id: grantId, folder: resolvedFolder };
       }
+      if (input.action === "update") {
+        await this.#requireEmailManagerScope(principal, "folders:update", grantId, "folders.update");
+        if (!provider.renameFolder) throw new Error("mailbox provider does not support updating folders");
+        const fromFolder = requiredString(input, "folder");
+        const toFolder = requiredString(input, "destination");
+        try {
+          provider.validateFolderRename?.(fromFolder, toFolder);
+        } catch (error) {
+          const reason = error instanceof FolderCreateRefusal ? `.${error.reason}` : "";
+          await this.#record(principal, grantId, `folders.update.refused${reason}`);
+          throw error;
+        }
+        this.#circuitBreaker.reserveFolderCreation(grantId);
+        await this.#record(principal, grantId, "folders.update.requested", fromFolder);
+        let renamed;
+        try {
+          renamed = await provider.renameFolder({ fromFolder, toFolder });
+        } catch (error) {
+          await this.#record(principal, grantId, "folders.update.failed", fromFolder);
+          throw error;
+        }
+        await this.#record(principal, grantId, "folders.update", renamed.toFolder);
+        return { action: "update", grant_id: grantId, from_folder: renamed.fromFolder, folder: renamed.toFolder };
+      }
       throw new Error("unsupported folders action");
     }
 
     if (tool === "messages") {
       if (input.action === "search") {
+        await this.#checkEmailManagerIfElevated(principal, "messages:read", grantId, "messages.search");
         const folder = optionalString(input, "folder", "INBOX");
         const query = optionalString(input, "query", "UNSEEN");
         const limit = searchLimit(input);
@@ -416,6 +566,7 @@ export class HostMailGateway {
         };
       }
       if (input.action === "read") {
+        await this.#checkEmailManagerIfElevated(principal, "messages:read", grantId, "messages.read");
         const folder = optionalString(input, "folder", "INBOX");
         const messageRef = requiredString(input, "message_ref");
         const message = await this.#auditUnreadable(principal, grantId, "messages.read", messageRef, () =>
@@ -429,7 +580,42 @@ export class HostMailGateway {
           message: serializeDetail(message),
         };
       }
+      if (input.action === "update") {
+        await this.#requireEmailManagerScope(principal, "messages:update", grantId, "messages.update");
+        if (!provider.updateFlags) throw new Error("mailbox provider does not support editing message flags");
+        const folder = optionalString(input, "folder", "INBOX");
+        const messageRef = requiredString(input, "message_ref");
+        const parseFlags = (field: "add_flags" | "remove_flags"): AllowedMessageFlag[] => {
+          const rawFlags = input[field];
+          if (rawFlags === undefined) return [];
+          if (!Array.isArray(rawFlags)) throw new ReadableRefusal(`${field} must be a string array`);
+          const parsed: AllowedMessageFlag[] = [];
+          for (const item of rawFlags) {
+            if (typeof item !== "string" || !ALLOWED_MESSAGE_FLAGS.has(item)) {
+              throw new ReadableRefusal("Only \\Seen, \\Flagged, and \\Answered flags may be edited.");
+            }
+            if (!parsed.includes(item as AllowedMessageFlag)) parsed.push(item as AllowedMessageFlag);
+          }
+          return parsed;
+        };
+        const addFlags = parseFlags("add_flags");
+        const removeFlags = parseFlags("remove_flags");
+        if (addFlags.length === 0 && removeFlags.length === 0) {
+          throw new ReadableRefusal("add_flags or remove_flags must name at least one flag");
+        }
+        const result = await provider.updateFlags({ folder, messageRef, addFlags, removeFlags });
+        await this.#record(principal, grantId, "messages.update", messageRef);
+        return {
+          action: "update",
+          grant_id: grantId,
+          folder: result.folder,
+          message_ref: result.messageRef,
+          add_flags: result.addFlags,
+          remove_flags: result.removeFlags,
+        };
+      }
       if (input.action === "move") {
+        await this.#checkEmailManagerIfElevated(principal, "messages:move", grantId, "messages.move");
         if (!provider.move) {
           throw new Error("mailbox provider does not support moving messages");
         }
@@ -449,6 +635,7 @@ export class HostMailGateway {
         };
       }
       if (input.action === "trash") {
+        await this.#checkEmailManagerIfElevated(principal, "messages:trash", grantId, "messages.trash");
         if (!provider.trash) {
           throw new Error("mailbox provider does not support recoverable trash");
         }
@@ -463,10 +650,32 @@ export class HostMailGateway {
           folder: result.folder,
         };
       }
+      if (input.action === "delete_permanent") {
+        await this.#requireEmailManagerScope(principal, "messages:delete_permanent", grantId, "messages.delete_permanent");
+        if (!provider.permanentDelete) {
+          throw new Error("mailbox provider does not support permanent deletion");
+        }
+        // Require explicit folder and exact message_ref; never default or purge a folder.
+        const folder = requiredString(input, "folder");
+        const messageRef = requiredString(input, "message_ref");
+        const result = await provider.permanentDelete({ folder, messageRef });
+        await this.#record(principal, grantId, "messages.delete_permanent", messageRef);
+        return {
+          action: "delete_permanent",
+          grant_id: grantId,
+          folder: result.folder,
+          message_ref: result.messageRef,
+          deleted: true,
+        };
+      }
       throw new Error("unsupported messages action");
     }
 
     if (tool === "magic_link") {
+      if (principal.role === "email_manager") {
+        await this.#record(principal, grantId, "magic_link.refused.unauthorized");
+        throw new Error("magic_link is outside the email manager scope");
+      }
       const policy = this.#magicLinkPolicy.get(grantId);
       if (!policy) {
         await this.#record(principal, grantId, "magic_link.refused.disabled");
@@ -631,6 +840,10 @@ export class HostMailGateway {
     }
 
     if (tool === "attachments") {
+      if (principal.role === "email_manager") {
+        await this.#record(principal, grantId, "attachments.refused.unauthorized");
+        throw new Error("attachments is outside the email manager scope");
+      }
       if (input.action === "download") {
         if (!provider.downloadAttachment || !this.#quarantine) {
           throw new Error("mailbox provider attachment quarantine is unavailable");
@@ -657,7 +870,7 @@ export class HostMailGateway {
             content: downloaded.content,
             beforeKeeping: () => {
               assertRunning();
-              this.#assertStillOpen(grantId, provider);
+              this.#assertStillOpen(grantId, provider, principal);
             },
           });
         } catch (error) {
@@ -686,7 +899,7 @@ export class HostMailGateway {
         const attachmentRef = requiredString(input, "attachment_ref");
         const attachment = this.#quarantine.resolveForGrant(principal.runId, grantId, attachmentRef);
         const inspection = await this.#attachmentInspector.inspect(attachment.path);
-        this.#assertStillOpen(grantId, provider);
+        this.#assertStillOpen(grantId, provider, principal);
         await this.#record(principal, grantId, "attachments.inspect", attachmentRef);
         return {
           action: "inspect",
@@ -715,6 +928,7 @@ export class HostMailGateway {
 
     if (tool === "send") {
       if (input.action === "draft") {
+        await this.#checkEmailManagerIfElevated(principal, "drafts:create", grantId, "send.draft");
         if (!provider.createDraft) {
           throw new Error("mailbox provider does not support drafts");
         }
@@ -733,9 +947,39 @@ export class HostMailGateway {
           folder: result.folder,
         };
       }
+      if (input.action === "update_draft") {
+        await this.#requireEmailManagerScope(principal, "drafts:update", grantId, "send.update_draft");
+        if (!provider.updateDraft) {
+          throw new Error("mailbox provider does not support updating drafts");
+        }
+        const folder = optionalString(input, "folder", "");
+        const messageRef = requiredString(input, "message_ref");
+        const result = await provider.updateDraft({
+          folder,
+          messageRef,
+          to: recipients(input, "to", true),
+          cc: recipients(input, "cc", false),
+          bcc: recipients(input, "bcc", false),
+          subject: requiredString(input, "subject"),
+          text: requiredString(input, "body"),
+        });
+        await this.#record(principal, grantId, "send.update_draft", result.draftRef);
+        return {
+          action: "update_draft",
+          grant_id: grantId,
+          draft_ref: result.draftRef,
+          folder: result.folder,
+        };
+      }
       if (input.action !== "new" && input.action !== "reply") {
         throw new Error("unsupported send action");
       }
+      await this.#checkEmailManagerIfElevated(
+        principal,
+        input.action === "new" ? "send:new" : "send:reply",
+        grantId,
+        `send.${input.action}`,
+      );
       const rawKey = input.idempotency_key;
       if (typeof rawKey !== "string" || !rawKey.trim()) {
         throw new ReadableRefusal(`idempotency_key is required: ${IDEMPOTENCY_KEY_FORMAT}`);

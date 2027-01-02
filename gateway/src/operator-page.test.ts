@@ -27,7 +27,8 @@ class Node {
 const servers = { imap: { host: "mail.old.example", port: 993, implicit_tls: true }, smtp: { host: "smtp.old.example", port: 587, implicit_tls: false } };
 const account: AccountView = {
   id: "main", label: "Main", address: "owner@example.com", provider: "password", state: "needs_you", reason: "signin_refused", text: "The password is no longer accepted.",
-  tested_at: null, agents: true, servers, username: "owner@example.com",
+  tested_at: null, last_sync_at: null, display_name: "", send_as: "owner@example.com", send_as_options: ["owner@example.com"], labels: [], revision: "rev-main-1",
+  agents: true, email_manager: false, servers, username: "owner@example.com",
 };
 
 describe("the page of the operator", () => {

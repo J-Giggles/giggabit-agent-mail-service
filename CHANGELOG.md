@@ -6,6 +6,17 @@ notes.
 
 ## Unreleased
 
+- add Launchpad Mail Design B owner gateway support on the existing Tailnet HTTPS
+  operator origin (`/#launchpad` pinned static asset mount, `last_sync_at`,
+  `display_name`, verified `send_as` / `send_as_options`, `labels`, optimistic
+  `revision`, effective `email_manager` status, `accounts/sync`, `accounts/update`,
+  `accounts/remove` with immediate local revocation and persistent
+  `pending_revocations`, `accounts/dismiss-pending`, live Google PKCE and
+  Microsoft device-code OAuth via root-owned `oauth-providers.json`) and a
+  separately verified Email Manager bot enrollment/scope boundary
+  (`email-manager.json`, dedicated enrollment socket + credential, `accounts.list`,
+  `folders.update`, `messages.update`, `send.update_draft`, and single-message
+  `messages.delete_permanent`);
 - handle `--help`, missing arguments, and unknown subcommands directly in the
   `giggabit-agent-mail-service-admin` wrapper without invoking `pkexec`, refuse
   immediately when non-root commands are run without a terminal or graphical

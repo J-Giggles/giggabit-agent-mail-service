@@ -14,6 +14,26 @@ const DEFAULT_MAX_LIFETIME_MS = 8 * 60 * 60 * 1_000;
 const DEFAULT_CLOCK_SKEW_MS = 5 * 60 * 1_000;
 const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
+export type AgentRole = "agent" | "email_manager";
+
+export const EMAIL_MANAGER_SCOPES = [
+  "accounts:list",
+  "folders:list",
+  "folders:create",
+  "folders:update",
+  "messages:read",
+  "messages:update",
+  "messages:move",
+  "messages:trash",
+  "messages:delete_permanent",
+  "drafts:create",
+  "drafts:update",
+  "send:new",
+  "send:reply",
+] as const;
+export type EmailManagerScope = (typeof EMAIL_MANAGER_SCOPES)[number];
+const VALID_EMAIL_MANAGER_SCOPES: ReadonlySet<string> = new Set(EMAIL_MANAGER_SCOPES);
+
 export interface AgentRequest {
   method: string;
   path: string;
@@ -30,6 +50,9 @@ interface AgentIdentityTokenPayload {
   publicKey: string;
   issuedAt: number;
   expiresAt: number;
+  role?: AgentRole;
+  principalName?: string;
+  scopes?: EmailManagerScope[];
 }
 
 export interface AgentPrincipal {
@@ -37,6 +60,9 @@ export interface AgentPrincipal {
   runId: string;
   nodeId: string;
   expiresAt: string;
+  role?: AgentRole;
+  principalName?: string;
+  scopes?: readonly EmailManagerScope[];
 }
 
 export interface AgentIdentityAuthorityOptions {
@@ -51,6 +77,9 @@ interface IssueAgentIdentityInput {
   nodeId: string;
   publicKey: KeyObject;
   lifetimeMs: number;
+  role?: AgentRole;
+  principalName?: string;
+  scopes?: readonly EmailManagerScope[];
 }
 
 interface AuthorizeAgentRequestInput {
@@ -108,6 +137,20 @@ function parsePayload(encodedPayload: string): AgentIdentityTokenPayload {
   ) {
     throw new Error("agent identity token is malformed");
   }
+  if (payload.role !== undefined && payload.role !== "agent" && payload.role !== "email_manager") {
+    throw new Error("agent identity token is malformed");
+  }
+  if (payload.principalName !== undefined && (typeof payload.principalName !== "string" || !ID_PATTERN.test(payload.principalName))) {
+    throw new Error("agent identity token is malformed");
+  }
+  if (payload.scopes !== undefined) {
+    if (!Array.isArray(payload.scopes) || payload.scopes.some((scope) => typeof scope !== "string" || !VALID_EMAIL_MANAGER_SCOPES.has(scope))) {
+      throw new Error("agent identity token is malformed");
+    }
+  }
+  if (payload.role === "email_manager" && (!payload.principalName || !payload.scopes?.length)) {
+    throw new Error("agent identity token is malformed");
+  }
   return payload as AgentIdentityTokenPayload;
 }
 
@@ -143,6 +186,19 @@ export class AgentIdentityAuthority {
       throw new Error("agent identity proof key must be Ed25519");
     }
 
+    const role = input.role ?? "agent";
+    let scopes: EmailManagerScope[] | undefined;
+    if (role === "email_manager") {
+      if (!input.principalName) throw new Error("email manager principalName is required");
+      assertIdentifier("principalName", input.principalName);
+      if (!input.scopes?.length || input.scopes.some((scope) => !VALID_EMAIL_MANAGER_SCOPES.has(scope))) {
+        throw new Error("email manager scopes are invalid");
+      }
+      scopes = [...new Set(input.scopes)];
+    } else if (input.scopes?.length || input.principalName) {
+      throw new Error("generic agent identity cannot carry elevated principal or scopes");
+    }
+
     const issuedAt = this.#now().getTime();
     const payload: AgentIdentityTokenPayload = {
       version: 1,
@@ -152,6 +208,7 @@ export class AgentIdentityAuthority {
       publicKey: input.publicKey.export({ type: "spki", format: "der" }).toString("base64url"),
       issuedAt,
       expiresAt: issuedAt + input.lifetimeMs,
+      ...(role === "email_manager" ? { role, principalName: input.principalName!, scopes: scopes! } : {}),
     };
     const encodedPayload = encodeJson(payload);
     const mac = createHmac("sha256", this.#signingKey)
@@ -220,6 +277,9 @@ export class AgentIdentityAuthority {
       runId: payload.runId,
       nodeId: payload.nodeId,
       expiresAt: new Date(payload.expiresAt).toISOString(),
+      ...(payload.role === "email_manager"
+        ? { role: "email_manager" as const, principalName: payload.principalName!, scopes: [...payload.scopes!] }
+        : { role: "agent" as const }),
     };
   }
 

@@ -36,6 +36,8 @@ const commonInputSchema = {
   bcc: z.array(z.string()).optional(),
   subject: z.string().optional(),
   body: z.string().optional(),
+  add_flags: z.array(z.string()).optional(),
+  remove_flags: z.array(z.string()).optional(),
   attempt_id: z.string().optional(),
   request_time: z.string().optional(),
   recipient_alias: z.string().optional(),
@@ -80,19 +82,25 @@ function unauthorized(): Response {
 }
 
 function registerGatewayTools(server: McpServer, gateway: HostMailGateway, principal: AgentPrincipal, hasEnded: () => boolean): void {
+  const emailManager = gateway.isEmailManagerPrincipal(principal);
   const register = (
-    name: "attachments" | "folders" | "magic_link" | "messages" | "send",
+    name: "accounts" | "attachments" | "folders" | "magic_link" | "messages" | "send",
     description: string,
   ) => {
+    const inputSchema = name === "accounts"
+      ? { action: z.enum(["list"]) }
+      : name === "folders"
+        ? emailManager
+          ? { action: z.enum(["list", "create", "update"]), grant_id: commonInputSchema.grant_id, folder: commonInputSchema.folder, destination: commonInputSchema.destination }
+          : { action: z.enum(["list", "create"]), grant_id: commonInputSchema.grant_id, folder: commonInputSchema.folder }
+        : commonInputSchema;
     server.registerTool(
       name,
       {
         description,
-        inputSchema: name === "folders"
-          ? { action: z.enum(["list", "create"]), grant_id: commonInputSchema.grant_id, folder: commonInputSchema.folder }
-          : commonInputSchema,
+        inputSchema,
         annotations: {
-          readOnlyHint: false,
+          readOnlyHint: name === "accounts",
           destructiveHint: name === "magic_link" || name === "messages" || name === "send",
           idempotentHint: name !== "magic_link" && name !== "send",
           openWorldHint: name === "send",
@@ -125,23 +133,43 @@ function registerGatewayTools(server: McpServer, gateway: HostMailGateway, princ
     );
   };
 
-  register("folders", "List or create folders for an explicitly connected mailbox grant. Use / for nested paths. Creating folders works only for Google and Microsoft OAuth mailboxes, not mailboxes connected with a password.");
-  register("messages", "Search, read, move, and recoverably trash mailbox messages.");
-  if (gateway.magicLinkEnabled) {
+  if (emailManager) {
+    register("accounts", "List connected mailbox grants and safe routing metadata available to the Email Manager.");
+  }
+  register(
+    "folders",
+    emailManager
+      ? "List, create, or rename ordinary folders for a connected mailbox grant. Use / for nested paths."
+      : "List or create folders for an explicitly connected mailbox grant. Use / for nested paths. Creating folders works only for Google and Microsoft OAuth mailboxes, not mailboxes connected with a password.",
+  );
+  register(
+    "messages",
+    emailManager
+      ? "Search, read, update flags, move, recoverably trash, or permanently delete a single exact message by folder and message_ref."
+      : "Search, read, move, and recoverably trash mailbox messages.",
+  );
+  if (!emailManager && gateway.magicLinkEnabled) {
     register(
       "magic_link",
       "Claim, release, and consume an expected magic-link message, for a sender and site that the operator allows, without exposing its bearer URL as plaintext.",
     );
   }
+  if (!emailManager) {
+    register(
+      "attachments",
+      `Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox. Discard it when you no longer need it, because a run has limited room.${
+        gateway.attachmentExportEnabled
+          ? " After download, export returns a rescanned PNG, JPEG, or CSV for grants the operator allows."
+          : ""
+      }`,
+    );
+  }
   register(
-    "attachments",
-    `Quarantine and scan an attachment, then inspect eligible text only inside the networkless read-only sandbox. Discard it when you no longer need it, because a run has limited room.${
-      gateway.attachmentExportEnabled
-        ? " After download, export returns a rescanned PNG, JPEG, or CSV for grants the operator allows."
-        : ""
-    }`,
+    "send",
+    emailManager
+      ? "Create or update drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it."
+      : "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it.",
   );
-  register("send", "Create drafts, send new messages, and reply with circuit-breaker protection. An uncertain outcome means the message may have been sent: do not send it again without checking. Each recipient entry must be exactly one address, and a reply must name its recipient in `to`: read the message for its sender and any warning about it.");
 }
 
 export class GatewayMcpHandler {

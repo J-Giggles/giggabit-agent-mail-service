@@ -38,6 +38,7 @@ export class IdentityUnixServer {
   readonly #mode: number;
   readonly #socketPath: string;
   #server: Server | undefined;
+  #bound = false;
 
   constructor(options: IdentityUnixServerOptions) {
     if (!isAbsolute(options.socketPath)) throw new Error("identity socket path must be absolute");
@@ -55,21 +56,27 @@ export class IdentityUnixServer {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    this.#server = createServer((request, response) => void this.#route(request, response));
+    const server = createServer((request, response) => void this.#route(request, response));
     await new Promise<void>((resolve, reject) => {
-      this.#server?.once("error", reject);
-      this.#server?.listen(this.#socketPath, resolve);
+      server.once("error", reject);
+      server.listen(this.#socketPath, resolve);
     });
+    this.#server = server;
+    this.#bound = true;
     await chmod(this.#socketPath, this.#mode);
   }
 
   async stop(): Promise<void> {
     const server = this.#server;
+    const bound = this.#bound;
     this.#server = undefined;
+    this.#bound = false;
     if (server) {
       await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     }
-    await rm(this.#socketPath, { force: true });
+    if (bound) {
+      await rm(this.#socketPath, { force: true });
+    }
   }
 
   async #route(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -79,9 +86,15 @@ export class IdentityUnixServer {
         return;
       }
       const body = await readBody(request);
+      const headers: Record<string, string> = {
+        "content-type": request.headers["content-type"] ?? "application/octet-stream",
+      };
+      if (typeof request.headers.authorization === "string") {
+        headers.authorization = request.headers.authorization;
+      }
       const registration = new Request("http://localhost/identity", {
         method: "POST",
-        headers: { "content-type": request.headers["content-type"] ?? "application/octet-stream" },
+        headers,
         body: new Uint8Array(body),
       });
       await writeResponse(await this.#handler.handle(registration), response);

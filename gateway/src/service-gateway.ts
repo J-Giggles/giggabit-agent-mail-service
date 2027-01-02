@@ -12,6 +12,7 @@ export interface ServiceGatewayAudit {
 
 export interface CreateServiceGatewayOptions {
   providers: MailboxProvider[];
+  connectedProviders?: MailboxProvider[];
   audit: ServiceGatewayAudit;
   circuitBreaker: MailCircuitBreaker;
   quarantine: AttachmentQuarantine;
@@ -22,14 +23,18 @@ export interface CreateServiceGatewayOptions {
 
 /** Wires the service's gateway with its scanner and operator policies in one testable place. */
 export function createServiceGateway(options: CreateServiceGatewayOptions): HostMailGateway {
+  const { attachmentExportPolicy, emailManagerPolicy, magicLinkPolicy } = options.operatorConfig;
   return new HostMailGateway({
     providers: options.providers,
+    ...(options.connectedProviders ? { connectedProviders: options.connectedProviders } : {}),
     audit: (event) => options.audit.record(event),
     auditAll: (events) => options.audit.recordAll(events),
     circuitBreaker: options.circuitBreaker,
     quarantine: options.quarantine,
     attachmentInspector: options.attachmentInspector,
     exportScanner: options.scanner,
-    ...options.operatorConfig,
+    ...(attachmentExportPolicy ? { attachmentExportPolicy } : {}),
+    ...(emailManagerPolicy ? { emailManagerPolicy } : {}),
+    ...(magicLinkPolicy ? { magicLinkPolicy } : {}),
   });
 }
