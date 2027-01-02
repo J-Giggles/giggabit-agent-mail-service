@@ -24,6 +24,10 @@ export interface ParsedMailboxSecret {
   mailboxAddress: string;
   username: string;
   smtpUsername?: string;
+  displayName?: string;
+  sendAs?: string;
+  sendAsOptions: string[];
+  labels: string[];
   imap: MailServerEndpoint;
   smtp: MailServerEndpoint;
   auth: PasswordAuth | OAuthAuth;
@@ -101,11 +105,65 @@ function parseAuth(value: JsonValue | undefined): PasswordAuth | OAuthAuth {
   throw new Error("mailbox auth type is invalid");
 }
 
+const SIMPLE_EMAIL = /^[^\s@"<>(),:;\\[\]]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
+
+function optionalDisplayName(value: JsonValue | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 120 || /[\p{Cc}\p{Cf}]/u.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function parseSendAsOptions(value: JsonValue | undefined, mailboxAddress: string): string[] {
+  const seen = new Set<string>([mailboxAddress.toLowerCase()]);
+  const result = [mailboxAddress];
+  if (!Array.isArray(value)) return result;
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 254 || /[\p{Cc}\p{Cf}]/u.test(trimmed) || !SIMPLE_EMAIL.test(trimmed)) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+function parseLabels(value: JsonValue | undefined): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 40 || /[\p{Cc}\p{Cf}]/u.test(trimmed)) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+    if (result.length >= 20) break;
+  }
+  return result;
+}
+
 export function parseSecret(secret: MailboxSecret): ParsedMailboxSecret {
+  const mailboxAddress = requiredString(secret.mailboxAddress, "mailboxAddress");
+  const sendAsOptions = parseSendAsOptions(secret.sendAsOptions, mailboxAddress);
+  const rawSendAs = typeof secret.sendAs === "string" ? secret.sendAs.trim() : undefined;
+  const sendAs = rawSendAs
+    ? sendAsOptions.find((candidate) => candidate.toLowerCase() === rawSendAs.toLowerCase())
+    : undefined;
+  const displayName = optionalDisplayName(secret.displayName);
   return {
-    mailboxAddress: requiredString(secret.mailboxAddress, "mailboxAddress"),
+    mailboxAddress,
     username: requiredString(secret.username, "username"),
     ...(secret.smtpUsername === undefined ? {} : { smtpUsername: requiredString(secret.smtpUsername, "smtpUsername") }),
+    ...(displayName === undefined ? {} : { displayName }),
+    ...(sendAs === undefined ? {} : { sendAs }),
+    sendAsOptions,
+    labels: parseLabels(secret.labels),
     imap: storedEndpoint(secret.imap, "imap"),
     smtp: storedEndpoint(secret.smtp, "smtp"),
     auth: parseAuth(secret.auth),
@@ -149,11 +207,16 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
     const rawSecret = this.#vault.get(grantId);
     if (!rawSecret) throw new Error("mailbox grant credentials were not found");
     const secret = parseSecret(rawSecret);
+    const identityFields = {
+      ...(secret.displayName ? { displayName: secret.displayName } : {}),
+      ...(secret.sendAs ? { sendAs: secret.sendAs } : {}),
+    };
     if (secret.auth.type === "password") {
       return {
         mailboxAddress: secret.mailboxAddress,
         username: secret.username,
         ...(secret.smtpUsername ? { smtpUsername: secret.smtpUsername } : {}),
+        ...identityFields,
         password: secret.auth.password,
         imap: secret.imap,
         smtp: secret.smtp,
@@ -165,6 +228,7 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
       return {
         mailboxAddress: secret.mailboxAddress,
         username: secret.username,
+        ...identityFields,
         accessToken: cached.value,
         imap: secret.imap,
         smtp: secret.smtp,
@@ -183,6 +247,7 @@ export class VaultMailboxConnectionSource implements MailboxConnectionSource {
     return {
       mailboxAddress: secret.mailboxAddress,
       username: secret.username,
+      ...identityFields,
       accessToken: await renewal,
       imap: secret.imap,
       smtp: secret.smtp,

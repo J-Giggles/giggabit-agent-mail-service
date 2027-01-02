@@ -48,7 +48,16 @@ attachments are untrusted.
   grants. The gateway checks, scans, audits, and returns one in-memory copy.
 - Sends and replies require idempotency keys and enforce recipient, rate, loop,
   bounce, and automatic-response controls.
-- Deletion moves mail to provider trash; permanent deletion is unsupported.
+- Deletion moves mail to provider trash for general agents; single-message
+  permanent deletion (`messages.delete_permanent`, requiring explicit `folder`
+  and `message_ref` with `UIDVALIDITY` verification and never blanket purge) is
+  restricted strictly to an operator-enabled, separately verified Email Manager
+  principal holding the `messages:delete_permanent` scope.
+- Owner account administration (including live Google/Microsoft OAuth via
+  operator-owned `oauth-providers.json`, own-domain IMAP/SMTP entry, and
+  `/#launchpad` static assets) stays on the tailnet-only HTTPS operator origin
+  so passwords and tokens never leave the gateway or cross origins; removing an
+  account revokes local agent and Email Manager access immediately.
 - Logs and audit records exclude message content and credential material.
 - Operator policy files (`operator.json` and `attachment-export.json`) and their
   parent directory must be owned by root, must not be symlinks, and must be

@@ -182,3 +182,48 @@ export async function checkConnection(connection: MailboxConnection, options: Co
   }
   return "works";
 }
+
+/** Signs in to IMAP and opens INBOX read-only to confirm live inbox index availability. Reads no message bodies. */
+export async function syncInboxConnection(connection: MailboxConnection, options: ConnectionCheckOptions = {}): Promise<CheckReason> {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const totalMs = options.totalMs ?? 30_000;
+  const refused: CheckReason = connection.accessToken ? "consent_ended" : "signin_refused";
+  const client = new ImapFlow({
+    host: connection.imap.host,
+    port: connection.imap.port,
+    secure: connection.imap.secure,
+    ...(connection.imap.secure ? {} : { doSTARTTLS: !isLoopbackHost(connection.imap.host) }),
+    auth: connection.accessToken
+      ? { user: connection.username, accessToken: connection.accessToken }
+      : { user: connection.username, pass: connection.password ?? "" },
+    logger: false,
+    connectionTimeout: timeoutMs,
+    greetingTimeout: timeoutMs,
+    socketTimeout: timeoutMs,
+    ...(options.ca ? { tls: { ca: options.ca } } : {}),
+  });
+  client.on("error", () => undefined);
+  const sync = async () => {
+    await client.connect();
+    if (client.greeting === undefined) throw new CheckFailure("other");
+    const lock = await client.getMailboxLock("INBOX", { readOnly: true });
+    try {
+      if (
+        !client.mailbox ||
+        typeof client.mailbox.exists !== "number" ||
+        typeof client.mailbox.uidValidity !== "bigint"
+      ) {
+        throw new CheckFailure("other");
+      }
+    } finally {
+      lock.release();
+    }
+    await client.logout().catch(() => undefined);
+  };
+  try {
+    await within(totalMs, sync(), () => client.close());
+    return "works";
+  } catch (error) {
+    return reasonOf(error, refused);
+  }
+}

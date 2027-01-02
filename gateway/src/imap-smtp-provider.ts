@@ -4,9 +4,10 @@ import { z } from "zod";
 
 import { Limiter } from "./limiter.js";
 import { sharedMessageParser, UnreadableMessageError, type MessageParser } from "./message-parser.js";
-import { findFolder, FolderCreateRefusal, ReadableRefusal, SendOutcomeUnknownError } from "./provider.js";
+import { ALLOWED_MESSAGE_FLAGS, findFolder, FolderCreateRefusal, ReadableRefusal, SendOutcomeUnknownError } from "./provider.js";
 import { describeSender } from "./recipients.js";
 import type {
+  DeleteMailResult,
   DownloadAttachmentInput,
   DownloadAttachmentResult,
   DraftMailResult,
@@ -18,11 +19,16 @@ import type {
   MoveMailInput,
   MoveMailResult,
   ReadMailInput,
+  RenameFolderInput,
+  RenameFolderResult,
   ReplyMailInput,
   SearchMailInput,
   SendMailInput,
   SendMailResult,
   SkippedMessage,
+  UpdateDraftInput,
+  UpdateFlagsInput,
+  UpdateFlagsResult,
 } from "./provider.js";
 
 /** Above the largest message that common providers accept with 25 MiB of attachments. */
@@ -49,6 +55,8 @@ export interface MailboxConnection {
   username: string;
   /** Only where the server for sending wants another name than the one for reading. */
   smtpUsername?: string;
+  displayName?: string;
+  sendAs?: string;
   password?: string;
   accessToken?: string;
   imap: MailServerEndpoint;
@@ -243,10 +251,18 @@ async function sendOnce(
   }
 }
 
+function formatFrom(connection: MailboxConnection): string | { name: string; address: string } {
+  const address = connection.sendAs ?? connection.mailboxAddress;
+  if (/[\r\n\0]/.test(address) || (connection.displayName && /[\r\n\0]/.test(connection.displayName))) {
+    throw new ReadableRefusal("Configured sender header contains disallowed control characters.");
+  }
+  return connection.displayName ? { name: connection.displayName, address } : address;
+}
+
 async function composeRaw(connection: MailboxConnection, input: SendMailInput, headers: Record<string, string> = {}): Promise<Buffer> {
   const transport = createTransport({ streamTransport: true, buffer: true, newline: "unix" });
   const result = await transport.sendMail({
-    from: connection.mailboxAddress,
+    from: formatFrom(connection),
     to: input.to,
     cc: input.cc,
     bcc: input.bcc,
@@ -794,7 +810,7 @@ export class ImapSmtpProvider implements MailboxProvider {
     const transport = createSmtpTransport(connection);
     try {
       return await sendOnce(transport, {
-        from: connection.mailboxAddress,
+        from: formatFrom(connection),
         to: input.to,
         cc: input.cc,
         bcc: input.bcc,
@@ -812,7 +828,7 @@ export class ImapSmtpProvider implements MailboxProvider {
     try {
       const subject = /^re:/i.test(input.subject) ? input.subject : `Re: ${input.subject}`;
       return await sendOnce(transport, {
-        from: connection.mailboxAddress,
+        from: formatFrom(connection),
         to: input.to,
         cc: input.cc,
         bcc: input.bcc,
@@ -824,6 +840,74 @@ export class ImapSmtpProvider implements MailboxProvider {
     } finally {
       transport.close();
     }
+  }
+
+  validateFolderRename(fromFolder: string, toFolder: string): void {
+    if (!folderCreateProviders.has(this.grant.provider)) {
+      throw new ReadableRefusal("Renaming folders is not supported for mailboxes connected with a password.");
+    }
+    this.validateFolderCreate(fromFolder);
+    this.validateFolderCreate(toFolder);
+    if (asciiFold(fromFolder) === "inbox" || asciiFold(toFolder) === "inbox") {
+      throw new ReadableRefusal("System folders cannot be renamed.");
+    }
+  }
+
+  async renameFolder(input: RenameFolderInput): Promise<RenameFolderResult> {
+    this.validateFolderRename(input.fromFolder, input.toFolder);
+    if (input.fromFolder === input.toFolder) {
+      return { fromFolder: input.fromFolder, toFolder: input.toFolder };
+    }
+    return this.#withImap(async (client) => {
+      await folderCreateNamespace(client);
+      const folders = await listMailFolders(client, false);
+      const existing = folders.find((folder) => folder.path === input.fromFolder);
+      if (!existing) throw new ReadableRefusal("Folder was not found. Use the exact path from folders.list.");
+      if (existing.role) throw new ReadableRefusal("System folders cannot be renamed.");
+      const foldedFrom = asciiFold(input.fromFolder);
+      if (folders.some((folder) => folder.role && asciiFold(folder.path).startsWith(`${foldedFrom}/`))) {
+        throw new ReadableRefusal("Folders containing system folders cannot be renamed.");
+      }
+      if (folders.some((folder) => asciiFold(folder.path) === asciiFold(input.toFolder))) {
+        throw new ReadableRefusal("Destination folder already exists.");
+      }
+      await client.mailboxRename(input.fromFolder, input.toFolder);
+      return { fromFolder: input.fromFolder, toFolder: input.toFolder };
+    });
+  }
+
+  async updateFlags(input: UpdateFlagsInput): Promise<UpdateFlagsResult> {
+    for (const flag of [...input.addFlags, ...input.removeFlags]) {
+      if (!ALLOWED_MESSAGE_FLAGS.has(flag)) {
+        throw new ReadableRefusal("Only \\Seen, \\Flagged, and \\Answered flags may be edited.");
+      }
+    }
+    const reference = parseMessageReference(input.messageRef, input.folder);
+    return this.#withImap(async (client) => {
+      const lock = await client.getMailboxLock(input.folder);
+      try {
+        assertUidValidity(client, reference);
+        const existing = await client.fetchOne(reference.uid, { uid: true }, { uid: true });
+        if (!existing) {
+          assertConnected(client);
+          throw new ReadableRefusal("message was not found. It may have been moved or deleted. Search again.");
+        }
+        if (input.addFlags.length > 0) {
+          await client.messageFlagsAdd(reference.uid, [...input.addFlags], { uid: true });
+        }
+        if (input.removeFlags.length > 0) {
+          await client.messageFlagsRemove(reference.uid, [...input.removeFlags], { uid: true });
+        }
+        return {
+          folder: input.folder,
+          messageRef: input.messageRef,
+          addFlags: [...input.addFlags],
+          removeFlags: [...input.removeFlags],
+        };
+      } finally {
+        lock.release();
+      }
+    });
   }
 
   async createDraft(input: SendMailInput): Promise<DraftMailResult> {
@@ -840,6 +924,64 @@ export class ImapSmtpProvider implements MailboxProvider {
             ? messageReference(folder, result.uidValidity, result.uid)
             : encodeReference(MESSAGE_REF_PREFIX, { version: 1, folder, uidValidity: "unknown", uid: 1 }),
       };
+    });
+  }
+
+  async updateDraft(input: UpdateDraftInput): Promise<DraftMailResult> {
+    const connection = await this.#connections.getConnection(this.grant.grantId);
+    const raw = await composeRaw(connection, input);
+    return this.#withImap(async (client) => {
+      const draftsFolder = await this.#findOperationFolder(client, "drafts", "Drafts");
+      if (input.folder !== draftsFolder) {
+        throw new ReadableRefusal("Only messages in the Drafts folder can be updated as drafts.");
+      }
+      const reference = parseMessageReference(input.messageRef, draftsFolder);
+      const lock = await client.getMailboxLock(draftsFolder);
+      try {
+        assertUidValidity(client, reference);
+        const existing = await client.fetchOne(reference.uid, { uid: true, flags: true }, { uid: true });
+        if (!existing) {
+          assertConnected(client);
+          throw new ReadableRefusal("draft was not found. Search Drafts again.");
+        }
+        if (!existing.flags?.has("\\Draft")) {
+          throw new ReadableRefusal("Only draft messages can be updated.");
+        }
+        // Append the replacement before deleting the previous UID so a server failure never loses the draft.
+        const appended = await client.append(draftsFolder, raw, ["\\Draft", "\\Seen"], new Date());
+        if (!appended) throw new Error("updated draft could not be stored");
+        const deleted = await client.messageDelete(reference.uid, { uid: true });
+        if (!deleted) throw new Error("previous draft could not be deleted");
+        return {
+          folder: draftsFolder,
+          draftRef:
+            appended.uid && appended.uidValidity
+              ? messageReference(draftsFolder, appended.uidValidity, appended.uid)
+              : encodeReference(MESSAGE_REF_PREFIX, { version: 1, folder: draftsFolder, uidValidity: "unknown", uid: 1 }),
+        };
+      } finally {
+        lock.release();
+      }
+    });
+  }
+
+  async permanentDelete(input: ReadMailInput): Promise<DeleteMailResult> {
+    const reference = parseMessageReference(input.messageRef, input.folder);
+    return this.#withImap(async (client) => {
+      const lock = await client.getMailboxLock(input.folder);
+      try {
+        assertUidValidity(client, reference);
+        const existing = await client.fetchOne(reference.uid, { uid: true }, { uid: true });
+        if (!existing) {
+          assertConnected(client);
+          throw new ReadableRefusal("message was not found. It may have been moved or deleted. Search again.");
+        }
+        const deleted = await client.messageDelete(reference.uid, { uid: true });
+        if (!deleted) throw new Error("message could not be permanently deleted");
+        return { folder: input.folder, messageRef: input.messageRef, deleted: true };
+      } finally {
+        lock.release();
+      }
     });
   }
 

@@ -79,9 +79,15 @@ export class IdentityUnixServer {
         return;
       }
       const body = await readBody(request);
+      const headers: Record<string, string> = {
+        "content-type": request.headers["content-type"] ?? "application/octet-stream",
+      };
+      if (typeof request.headers.authorization === "string") {
+        headers.authorization = request.headers.authorization;
+      }
       const registration = new Request("http://localhost/identity", {
         method: "POST",
-        headers: { "content-type": request.headers["content-type"] ?? "application/octet-stream" },
+        headers,
         body: new Uint8Array(body),
       });
       await writeResponse(await this.#handler.handle(registration), response);

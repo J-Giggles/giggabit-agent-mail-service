@@ -266,6 +266,68 @@ folder itself, so a missing copy there does not prove that nothing was sent.
 The audit log records a refused send, for example `send.new.refused.rate_limited`,
 `send.new.refused.frozen`, or `send.reply.refused.already_replied`.
 
+## Launchpad Mail owner interface and Email Manager bot
+
+### Owner HTTPS origin (`/#launchpad`)
+
+The operator HTTPS server on port `45874` serves pinned static `/launchpad-mail.js`
+and `/launchpad-mail.css` assets on the same Tailnet-only origin. Navigating to
+`https://<tailnet-host>:45874/#launchpad` mounts the interface after normal owner
+sign-in and keeps password entry, OAuth callbacks (`/oauth/google/callback`), and
+`guardedActions` passkey confirmations inside `/page.js`.
+
+Supported owner API actions (`POST /api/do/<action>`):
+
+- `accounts/list`, `accounts/test`, `accounts/test-all`, `accounts/sync`
+- `accounts/update` (`account`, `revision`, `label`, `display_name`, `send_as`, `labels`)
+- `accounts/remove` (`account`, `revision`) — immediately revokes local access for
+  both general agents and Email Manager and persists a `pending_revocations` reminder
+  when provider-side revocation is manual or could not complete
+- `accounts/dismiss-pending` (`id`)
+- `accounts/add`, `accounts/agents`, `reconnect/password`
+- `oauth/google/start`, `oauth/google/status`, `oauth/microsoft/start`, `oauth/microsoft/poll`
+
+Live OAuth requires operator-owned client registrations in a separate root-owned
+`oauth-providers.json` file (mode `0640`, never world-readable, never bundled) in
+the operator configuration directory:
+
+```json
+{
+  "google": { "client_id": "<operator-google-client-id>", "client_secret": "<operator-google-client-secret>" },
+  "microsoft": { "client_id": "<operator-microsoft-client-id>", "tenant": "common" }
+}
+```
+
+### Separately verified Email Manager enrollment and actions
+
+Email Manager access is disabled by default. To enable it, an operator must:
+
+1. Place a root-owned `email-manager.json` file (mode `0640`) in the operator
+   configuration directory:
+   ```json
+   { "enabled": true, "principal_id": "email-manager" }
+   ```
+2. Provision a dedicated enrollment socket path (`--email-manager-socket`, created
+   with mode `0600`, never inheriting generic `--enrollment-by-directory`) and
+   root-owned secret file (`--email-manager-enrollment-secret-file`, mode `0640`,
+   never world-readable, at least 32 characters). Startup fails closed if
+   `email-manager.json` enables Email Manager without both flags, or if either
+   flag is passed while Email Manager is disabled. Generic `identity.sock`
+   rejects elevated roles or scopes, so a self-declared run ID, name, shared
+   user, or shared node cannot obtain Email Manager access.
+
+When enrolled and authorized, Email Manager has scoped, metadata-only audited
+access across all connected accounts (with existing outbound send limits,
+idempotency keys, and circuit breakers still enforced). `magic_link` and
+`attachments` remain outside the Email Manager scope:
+
+- `accounts`: `list` (connected `grant_id`s and safe routing metadata only)
+- `folders`: `list`, `create`, `update` (rename ordinary folders; system roles refused)
+- `messages`: `search`, `read`, `update` (`add_flags`/`remove_flags` restricted to
+  `\Seen`, `\Flagged`, `\Answered`), `move`, `trash`, `delete_permanent` (single
+  exact `folder` + `message_ref` only; no blanket purge)
+- `send`: `draft`, `update_draft` (in Drafts only; append-before-delete), `new`, `reply`
+
 ## Retention
 
 Audit and encrypted provider state remain local until the operator removes

@@ -15,14 +15,14 @@ import { ClamAvScanner } from "./clamav-scanner.js";
 import { readSystemdCredential } from "./credential-file.js";
 import { GatewayHttpServer } from "./http-server.js";
 import { AgentIdentityAuthority } from "./identity.js";
-import { AgentIdentityRegistrationHandler } from "./identity-registration.js";
+import { AgentIdentityRegistrationHandler, EmailManagerIdentityRegistrationHandler } from "./identity-registration.js";
 import { IdentityUnixServer } from "./identity-unix-server.js";
 import { ImapSmtpProvider } from "./imap-smtp-provider.js";
 import { GatewayMcpHandler } from "./mcp-handler.js";
 import { VaultMailboxConnectionSource } from "./oauth-connection-source.js";
 import { readOutboundLimits } from "./outbound-limits.js";
 import { pageFiles } from "./operator-cli.js";
-import { countUnknownExportGrants, readOperatorConfig } from "./operator-config.js";
+import { countUnknownExportGrants, readOperatorConfig, readTrustedSecretFile } from "./operator-config.js";
 import { OperatorDesk, OperatorPageServer, OperatorSocketServer } from "./operator-server.js";
 import { AttachmentQuarantine } from "./quarantine.js";
 import { AgentRunEndHandler } from "./run-end-handler.js";
@@ -65,22 +65,35 @@ async function main(): Promise<void> {
   await quarantine.cleanupExpired();
 
   const connections = new VaultMailboxConnectionSource({ vault, other: closedVault });
+  const closedConnections = new VaultMailboxConnectionSource({ vault: closedVault, other: vault });
   const operatorConfig = await readOperatorConfig(commandOption(process.argv, "--operator-config"));
-  const providerOf = (grant: MailboxGrantSummary) => {
-    const outboundLimits = readOutboundLimits(vault, grant.grantId);
+  const providerOf = (grant: MailboxGrantSummary, sourceVault: CredentialVault = vault, sourceConnections: VaultMailboxConnectionSource = connections) => {
+    const outboundLimits = readOutboundLimits(sourceVault, grant.grantId);
     return new ImapSmtpProvider({
-        grant: {
-          grantId: grant.grantId,
-          label: grant.label,
-          provider: grant.provider,
-          ...(outboundLimits ? { outboundLimits } : {}),
-        },
-        connections,
-      });
+      grant: {
+        grantId: grant.grantId,
+        label: grant.label,
+        provider: grant.provider,
+        ...(outboundLimits ? { outboundLimits } : {}),
+      },
+      connections: sourceConnections,
+    });
   };
-  const providers = vault.list().map(providerOf);
+  const findConnectedProvider = (grantId: string) => {
+    const openGrant = vault.list().find((item) => item.grantId === grantId);
+    if (openGrant) return providerOf(openGrant, vault, connections);
+    const closedGrant = closedVault.list().find((item) => item.grantId === grantId);
+    if (closedGrant) return providerOf(closedGrant, closedVault, closedConnections);
+    return undefined;
+  };
+  const providers = vault.list().map((grant) => providerOf(grant, vault, connections));
+  const connectedProviders = [
+    ...providers,
+    ...closedVault.list().map((grant) => providerOf(grant, closedVault, closedConnections)),
+  ];
   const gateway = createServiceGateway({
     providers,
+    connectedProviders,
     audit,
     circuitBreaker,
     quarantine,
@@ -101,6 +114,40 @@ async function main(): Promise<void> {
     protectedByDirectory: process.argv.includes("--enrollment-by-directory"),
   });
   await identityServer.start();
+  let emailManagerIdentityServer: IdentityUnixServer | undefined;
+  const emailManagerSocket = commandOption(process.argv, "--email-manager-socket");
+  const emailManagerSecretFile = commandOption(process.argv, "--email-manager-enrollment-secret-file");
+  const emailManagerEnabled = Boolean(operatorConfig.emailManagerPolicy?.enabled);
+  if (emailManagerEnabled && (!emailManagerSocket || !emailManagerSecretFile)) {
+    await identityServer.stop();
+    throw new Error("email-manager.json enables Email Manager, which requires both --email-manager-socket and --email-manager-enrollment-secret-file");
+  }
+  if (!emailManagerEnabled && (emailManagerSocket || emailManagerSecretFile)) {
+    await identityServer.stop();
+    throw new Error("--email-manager-socket and --email-manager-enrollment-secret-file require email-manager.json with enabled: true");
+  }
+  if (emailManagerEnabled && operatorConfig.emailManagerPolicy && emailManagerSocket && emailManagerSecretFile) {
+    let enrollmentSecret: string;
+    try {
+      enrollmentSecret = await readTrustedSecretFile(emailManagerSecretFile, { minLength: 32 });
+    } catch (error) {
+      await identityServer.stop();
+      throw error;
+    }
+    emailManagerIdentityServer = new IdentityUnixServer({
+      socketPath: emailManagerSocket,
+      handler: new EmailManagerIdentityRegistrationHandler({
+        authority,
+        nodeIdentity: tailnet,
+        policy: operatorConfig.emailManagerPolicy,
+        enrollmentSecret,
+        audit: (event) => audit.record(event),
+      }),
+      // Never inherit generic --enrollment-by-directory (0o666); keep the Email Manager socket isolated at 0o600.
+      protectedByDirectory: false,
+    });
+    await emailManagerIdentityServer.start();
+  }
   const server = new GatewayHttpServer({
     host,
     port,
@@ -110,6 +157,7 @@ async function main(): Promise<void> {
   try {
     await server.start();
   } catch (error) {
+    await emailManagerIdentityServer?.stop();
     await identityServer.stop();
     throw error;
   }
@@ -123,14 +171,40 @@ async function main(): Promise<void> {
     const store = openAccountStore(join(stateDirectory, "accounts.sqlite"));
     const manager = new AccountManager({
       vault, connections, store,
-      closed: { vault: closedVault, connections: new VaultMailboxConnectionSource({ vault: closedVault, other: vault }) },
+      closed: { vault: closedVault, connections: closedConnections },
+      emailManagerEnabled: Boolean(operatorConfig.emailManagerPolicy?.enabled),
+      ...(operatorConfig.oauthProviders ? { oauthProviders: operatorConfig.oauthProviders } : {}),
       audit: (event) => audit.record(event),
       onAgents: (grantId, allowed) => {
         const grant = allowed ? vault.list().find((item) => item.grantId === grantId) : undefined;
-        if (grant) gateway.open(providerOf(grant));
+        if (grant) gateway.open(providerOf(grant, vault, connections));
         else gateway.close(grantId);
       },
+      onConnected: (grantId) => {
+        const provider = findConnectedProvider(grantId);
+        if (provider) gateway.connect(provider);
+      },
+      onAccountChanged: (grantId) => {
+        const provider = findConnectedProvider(grantId);
+        if (provider) gateway.connect(provider);
+      },
+      onRemove: (grantId) => {
+        gateway.disconnect(grantId);
+      },
     });
+    gateway.setConnectedAccountsSource(() =>
+      manager.list().accounts.map((account) => ({
+        grant_id: account.id,
+        label: account.label,
+        address: account.address,
+        provider: account.provider,
+        display_name: account.display_name,
+        send_as: account.send_as,
+        labels: account.labels,
+        state: account.state,
+        last_sync_at: account.last_sync_at,
+      })),
+    );
     const desk = new OperatorDesk();
     const socket = new OperatorSocketServer({ manager, desk, socketPath: join(runtimeDirectory, "operator.sock"), audit: (event) => audit.record(event) });
     await socket.start();
@@ -177,6 +251,7 @@ async function main(): Promise<void> {
   clearInterval(cleanupTimer);
   await operator?.stop();
   await server.stop();
+  await emailManagerIdentityServer?.stop();
   await identityServer.stop();
   circuitStore.close();
   audit.close();

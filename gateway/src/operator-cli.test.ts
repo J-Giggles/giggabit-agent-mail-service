@@ -10,7 +10,9 @@ import type { PageSettings } from "./operator-access.js";
 import { addAccount, addDevice, describeAccounts, pageFiles, reconnect, removeDevice, socketCall } from "./operator-cli.js";
 
 const account: AccountView = {
-  id: "main", label: "Main \u001b[2J", address: "owner@example.com", provider: "password", state: "needs_you", reason: "signin_refused", text: "The password is no longer accepted.", tested_at: "2026-01-02T03:04:05.000Z", agents: true, username: "owner",
+  id: "main", label: "Main \u001b[2J", address: "owner@example.com", provider: "password", state: "needs_you", reason: "signin_refused", text: "The password is no longer accepted.",
+  tested_at: "2026-01-02T03:04:05.000Z", last_sync_at: null, display_name: "", send_as: "owner@example.com", send_as_options: ["owner@example.com"], labels: [], revision: "rev-main-1",
+  agents: true, email_manager: false, username: "owner",
   servers: { imap: { host: "mail.example.com", port: 993, implicit_tls: true }, smtp: { host: "mail.example.com", port: 587, implicit_tls: false } },
 };
 

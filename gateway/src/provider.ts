@@ -158,18 +158,62 @@ export interface DownloadAttachmentResult {
   content: Buffer;
 }
 
+export type AllowedMessageFlag = "\\Seen" | "\\Flagged" | "\\Answered";
+export const ALLOWED_MESSAGE_FLAGS: ReadonlySet<string> = new Set<AllowedMessageFlag>(["\\Seen", "\\Flagged", "\\Answered"]);
+
+export interface UpdateFlagsInput {
+  folder: string;
+  messageRef: string;
+  addFlags: AllowedMessageFlag[];
+  removeFlags: AllowedMessageFlag[];
+}
+
+export interface UpdateFlagsResult {
+  folder: string;
+  messageRef: string;
+  addFlags: AllowedMessageFlag[];
+  removeFlags: AllowedMessageFlag[];
+}
+
+export interface UpdateDraftInput extends SendMailInput {
+  folder: string;
+  messageRef: string;
+}
+
+export interface RenameFolderInput {
+  fromFolder: string;
+  toFolder: string;
+}
+
+export interface RenameFolderResult {
+  fromFolder: string;
+  toFolder: string;
+}
+
+export interface DeleteMailResult {
+  folder: string;
+  messageRef: string;
+  deleted: true;
+}
+
 export interface MailboxProvider {
   grant: MailboxGrantDescriptor;
   listFolders(options?: { selectableOnly?: boolean }): Promise<MailFolder[]>;
   /** Validates the folder path and provider support before consuming a rate-limit slot. */
   validateFolderCreate?(folder: string): void;
+  /** Validates folder rename arguments and provider support before consuming a rate-limit slot. */
+  validateFolderRename?(fromFolder: string, toFolder: string): void;
   ensureFolder?(folder: string): Promise<string>;
+  renameFolder?(input: RenameFolderInput): Promise<RenameFolderResult>;
   search(input: SearchMailInput): Promise<Array<MailMessageSummary | SkippedMessage>>;
   read(input: ReadMailInput): Promise<MailMessageDetail>;
+  updateFlags?(input: UpdateFlagsInput): Promise<UpdateFlagsResult>;
   send?(input: SendMailInput): Promise<SendMailResult>;
   reply?(input: ReplyMailInput): Promise<SendMailResult>;
   createDraft?(input: SendMailInput): Promise<DraftMailResult>;
+  updateDraft?(input: UpdateDraftInput): Promise<DraftMailResult>;
   move?(input: MoveMailInput): Promise<MoveMailResult>;
   trash?(input: ReadMailInput): Promise<MoveMailResult>;
+  permanentDelete?(input: ReadMailInput): Promise<DeleteMailResult>;
   downloadAttachment?(input: DownloadAttachmentInput): Promise<DownloadAttachmentResult>;
 }
