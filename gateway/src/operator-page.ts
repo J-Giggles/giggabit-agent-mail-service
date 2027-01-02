@@ -181,7 +181,7 @@ async function usePasskey(request) {
       allowCredentials: request.passkeys.map((id) => ({ type: "public-key", id: toBytes(id) })),
     } });
   } catch {
-    throw new Problem("The passkey was not used. Try again.");
+    throw new Problem("The passkey was not used. Try again.", "cancelled");
   }
   const { authenticatorData, clientDataJSON, signature } = credential.response;
   return { id: toText(credential.rawId), challenge: request.challenge, client_data: toText(clientDataJSON), authenticator_data: toText(authenticatorData), signature: toText(signature) };
@@ -296,7 +296,20 @@ function draw(data) {
     el("div", { className: "top" },
       el("div", {}, el("h1", { textContent: "Mail accounts" }), el("p", { className: "quiet", textContent: data.accounts.length ? summary : "" })),
       el("div", { className: "row" }, el("button", { type: "button", textContent: "Add an account", on: addDialog }), data.accounts.length ? all : null,
-        el("button", { type: "button", textContent: "Sign out", on: async () => { await api("sign-out").catch(() => {}); pageToken = ""; welcome(); } }))),
+        el("button", { type: "button", textContent: "Sign out", on: async () => {
+          try {
+            await api("sign-out");
+          } catch (err) {
+            pageToken = "";
+            if (!err || err.problem !== "unauthorized") {
+              show(el("section", { className: "card" }, el("h1", { textContent: "Sign-out could not be confirmed" }),
+                el("p", { className: "problem", role: "alert", textContent: "Close this tab and check your session." })));
+            }
+            return;
+          }
+          pageToken = "";
+          await welcome();
+        } }))),
     problem,
     ...data.notices.map((text) => el("p", { className: "notice", textContent: text })),
     data.accounts.length
@@ -316,7 +329,7 @@ function row(account) {
       el("p", { className: "state " + account.state, textContent: states[account.state] }), el("p", { textContent: account.text }),
       el("p", { className: "when", textContent: when(account.tested_at) }),
       el("p", { className: "when" }, (account.email_manager ? "Email Manager may use it. " : "") + (account.agents ? "General agents may use this account. " : "General agents may not use this account. "),
-        el("button", { type: "button", className: "plain small", textContent: account.agents ? "Don't let agents use it" : "Let agents use it", "aria-label": (account.agents ? "Don't let agents use " : "Let agents use ") + account.label, on: () => agentsDialog(account) })), problem),
+        el("button", { type: "button", className: "plain small", textContent: account.agents ? "Don't let general agents use it" : "Let general agents use it", "aria-label": (account.agents ? "Don't let general agents use " : "Let general agents use ") + account.label, on: () => agentsDialog(account) })), problem),
     el("div", { className: "row" }, test, reconnect));
 }
 
@@ -400,18 +413,18 @@ function passwordDialog(account, chosen) {
 function agentsDialog(account) {
   const allow = !account.agents;
   const problem = el("p", { className: "problem", role: "alert" });
-  const button = el("button", { type: "button", className: "main", textContent: allow ? "Let all agents use it" : "Don't let agents use it", on: () => run(button, problem, "Waiting for your passkey…", async () => {
+  const button = el("button", { type: "button", className: "main", textContent: allow ? "Let general agents use it" : "Don't let general agents use it", on: () => run(button, problem, "Waiting for your passkey…", async () => {
     const data = await confirmed("accounts/agents", { account: account.id, allowed: allow });
     closeDialog();
     draw(data);
-    say(allow ? "Agents may use " + account.label + " now." : "No agent may use " + account.label + " any more.");
+    say(allow ? "General agents may use " + account.label + " now." : "General agents may no longer use " + account.label + ". Disconnect the account to end Email Manager access.");
   }) });
-  openDialog(allow ? "Let agents use " + account.label + "?" : "Don't let agents use " + account.label + " any more?",
+  openDialog(allow ? "Let general agents use " + account.label + "?" : "Don't let general agents use " + account.label + " any more?",
     el("p", { className: "address", textContent: account.address }),
     el("p", { textContent: allow
-      ? "Every agent that is allowed to use this mail service can then read, send, move and delete mail in this account. It is all agents or none."
-      : "The account stays connected, and you can still test it here. Work of agents in this account fails from now on." }),
-    allow ? el("p", { className: "hint", textContent: "Agents name this account " + account.id + "." }) : null,
+      ? "Every general agent that is allowed to use this mail service can then read, send, move and trash mail in this account. It is all general agents or none. Email Manager keeps its separate access."
+      : "The account stays connected, and you can still test it here. Work of general agents in this account fails from now on. Email Manager keeps access while this account stays connected; disconnect the account to end Email Manager access." }),
+    allow ? el("p", { className: "hint", textContent: "General agents name this account " + account.id + "." }) : null,
     problem, el("div", { className: "row" }, button, cancel({ autofocus: true })));
 }
 const presets = {

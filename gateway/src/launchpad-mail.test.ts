@@ -901,8 +901,8 @@ describe("Separately verified Email Manager enrollment and scoped CRUD gateway",
     expect(oauthCallbackHtml).toContain("/oauth-callback.js");
     expect(() => new Script(launchpadMailScript)).not.toThrow();
     expect(launchpadMailScript).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|localStorage|sessionStorage|console\./);
-    expect(launchpadMailScriptSha256).toBe("3854437370c7fdccd9f49ecf80e2a298dd94ed02456e4ef0169ccf34d6f5b85f");
-    expect(launchpadMailStyleSha256).toBe("48eaf83d8fb90434209a8d182ef4f5d505f6480ea483ece44c66b56f54632dba");
+    expect(launchpadMailScriptSha256).toBe("37e804e736eb22d24bdbcc7347a637df2aa305563dd7ff7174bc8b317ff9a168");
+    expect(launchpadMailStyleSha256).toBe("d0fc694c074ff645cd3cf159722afb2598bb4073a238bb4116593fc57404fe67");
     expect(createHash("sha256").update(launchpadMailScript).digest("hex")).toBe(launchpadMailScriptSha256);
     expect(createHash("sha256").update(launchpadMailStyle).digest("hex")).toBe(launchpadMailStyleSha256);
   });
@@ -1020,12 +1020,12 @@ describe("OperatorPageServer Launchpad assets and OAuth callback over HTTPS", ()
       expect(jsResp.status).toBe(200);
       expect(jsResp.headers["x-frame-options"]).toBe("DENY");
       expect(createHash("sha256").update(jsResp.text).digest("hex"))
-        .toBe("3854437370c7fdccd9f49ecf80e2a298dd94ed02456e4ef0169ccf34d6f5b85f");
+        .toBe("37e804e736eb22d24bdbcc7347a637df2aa305563dd7ff7174bc8b317ff9a168");
 
       const cssResp = await send("GET", "/launchpad-mail.css");
       expect(cssResp.status).toBe(200);
       expect(createHash("sha256").update(cssResp.text).digest("hex"))
-        .toBe("48eaf83d8fb90434209a8d182ef4f5d505f6480ea483ece44c66b56f54632dba");
+        .toBe("d0fc694c074ff645cd3cf159722afb2598bb4073a238bb4116593fc57404fe67");
 
       const cbJsResp = await send("GET", "/oauth-callback.js");
       expect(cbJsResp.status).toBe(200);
@@ -1318,5 +1318,67 @@ describe("ImapSmtpProvider Email Manager CRUD operations", () => {
     expect(cleanupCalled).toBe(1);
     // Must not overwrite the Launchpad sign-out warning with welcome() on unconfirmed sign-out.
     expect(welcomeCalls).toBe(1);
+  });
+
+  it("returns typed cancelled error when a passkey prompt is dismissed and keeps classic bookmark copy accurate", async () => {
+    let mountedCall: ((action: string, input: Record<string, unknown>) => Promise<unknown>) | undefined;
+    const makeEl = (tag: string) => ({
+      tag,
+      children: [] as unknown[],
+      append(...nodes: unknown[]) { this.children.push(...nodes); },
+      replaceChildren(...nodes: unknown[]) { this.children = [...nodes]; },
+      addEventListener() {},
+      setAttribute() {},
+      remove() {},
+    });
+    const main = makeEl("main");
+    const status = makeEl("div");
+    const sandbox = {
+      document: {
+        getElementById: (id: string) => (id === "main" ? main : status),
+        createElement: makeEl,
+        querySelector: () => null,
+        head: makeEl("head"),
+        body: makeEl("body"),
+      },
+      window: {
+        addEventListener() {},
+        removeEventListener() {},
+        LaunchpadMail: {
+          mount: (opts: { call: (action: string, input: Record<string, unknown>) => Promise<unknown> }) => {
+            mountedCall = opts.call;
+            return () => undefined;
+          },
+        },
+      },
+      navigator: {
+        credentials: {
+          get: async () => { throw new Error("NotAllowedError"); },
+        },
+      },
+      location: { hash: "#launchpad", origin: "https://mail.tailnet.invalid:45874", reload() {} },
+      fetch: async (url: string) => {
+        if (url === "/api/welcome") return { ok: true, status: 200, json: async () => ({ signed_in: true, passkeys: true, word: "blue heron" }) };
+        if (url === "/api/confirm/request") return { ok: true, status: 200, json: async () => ({ challenge: "YWJj", rp_id: "mail.tailnet.invalid", passkeys: ["YWJj"] }) };
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+      atob,
+      btoa,
+      Uint8Array,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      Intl,
+    };
+    runInNewContext(pageScript, sandbox);
+    for (let i = 0; i < 10 && !mountedCall; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(mountedCall).toBeTypeOf("function");
+    await expect(mountedCall!("accounts/remove", { account: "studio", revision: "rev-1" }))
+      .rejects.toMatchObject({ problem: "cancelled" });
+    expect(pageScript).toContain("Disconnect the account to end Email Manager access.");
+    expect(pageScript).toContain("Sign-out could not be confirmed");
   });
 });
