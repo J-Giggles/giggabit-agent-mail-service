@@ -1303,6 +1303,49 @@ describe("ImapSmtpProvider Email Manager CRUD operations", () => {
     });
     expect(rename).toHaveBeenCalledWith("Projects", "Projects/2027");
 
+    // RFC 6154 LIST RETURN (SPECIAL-USE) blocks renaming a system folder even when plain LIST omits specialUse.
+    vi.restoreAllMocks();
+    vi.spyOn(ImapFlow.prototype, "connect").mockImplementation(async function (this: ImapFlow) {
+      this.capabilities.set("IMAP4rev1", true);
+      this.capabilities.set("NAMESPACE", true);
+      this.capabilities.set("SPECIAL-USE", true);
+      Object.assign(this, {
+        namespace: { prefix: "", delimiter: "/" },
+        async exec(command: string, attributes: unknown, options: { untagged: Record<string, (reply: unknown) => Promise<void>> }) {
+          if (command === "NAMESPACE") {
+            await options.untagged.NAMESPACE?.({
+              attributes: [[[{ type: "STRING", value: "" }, { type: "STRING", value: "/" }]], null, null],
+            });
+          } else if (command === "LIST" && Array.isArray(attributes)) {
+            await options.untagged.LIST?.({
+              attributes: [[{ value: "\\Sent" }], { value: "/" }, { value: "Sent Items" }],
+            });
+          }
+          return { next: () => undefined };
+        },
+      });
+    });
+    vi.spyOn(ImapFlow.prototype, "logout").mockResolvedValue(undefined);
+    vi.spyOn(ImapFlow.prototype, "close").mockImplementation(() => undefined);
+    vi.spyOn(ImapFlow.prototype, "list").mockResolvedValue([
+      { path: "Sent Items", pathAsListed: "Sent Items", name: "Sent Items", delimiter: "/", parent: [], parentPath: "", flags: new Set(), listed: true, subscribed: true },
+    ]);
+    const rfcRename = vi.spyOn(ImapFlow.prototype, "mailboxRename");
+    const rfcProvider = new ImapSmtpProvider({
+      grant: { grantId: "em-rfc6154", label: "RFC6154", provider: "google-oauth" },
+      connections: {
+        getConnection: async () => ({
+          mailboxAddress: "hello@studio.invalid",
+          username: "hello@studio.invalid",
+          accessToken: "synthetic-token",
+          imap: { host: "localhost", port: 143, secure: false },
+          smtp: { host: "localhost", port: 25, secure: false },
+        }),
+      },
+    });
+    await expect(rfcProvider.renameFolder({ fromFolder: "Sent Items", toFolder: "Old Sent" })).rejects.toThrow("System folders cannot be renamed");
+    expect(rfcRename).not.toHaveBeenCalled();
+
     const pwProvider = new ImapSmtpProvider({
       grant: { grantId: "pw", label: "PW", provider: "imap-smtp" },
       connections: { getConnection: async () => { throw new Error("should not connect"); } },
@@ -1556,6 +1599,34 @@ describe("ImapSmtpProvider Email Manager CRUD operations", () => {
       secretOwnerUid: uid,
     })).rejects.toThrow();
     expect(existsSync(identitySock)).toBe(false);
+
+    // Pre-existing regular file at emailManagerSocketPath is refused AND preserved untouched on cleanup.
+    const existingFile = join(emDir, "do-not-delete.txt");
+    writeFileSync(existingFile, "keep-me", { mode: 0o600 });
+    await expect(startIdentityServers({
+      authority,
+      nodeIdentity,
+      identitySocketPath: identitySock,
+      enrollmentByDirectory: false,
+      emailManagerPolicy: { enabled: true, principalId: "email-manager" },
+      emailManagerSocketPath: existingFile,
+      emailManagerSecretFile: secretFile,
+      secretOwnerUid: uid,
+    })).rejects.toThrow("non-socket file");
+    expect(existsSync(existingFile)).toBe(true);
+    expect(existsSync(identitySock)).toBe(false);
+
+    // Rejects --email-manager-socket colliding with identity.sock.
+    await expect(startIdentityServers({
+      authority,
+      nodeIdentity,
+      identitySocketPath: identitySock,
+      enrollmentByDirectory: false,
+      emailManagerPolicy: { enabled: true, principalId: "email-manager" },
+      emailManagerSocketPath: identitySock,
+      emailManagerSecretFile: secretFile,
+      secretOwnerUid: uid,
+    })).rejects.toThrow("separate from identity.sock");
 
     // Default Email Manager socket stays 0600 even when generic enrollmentByDirectory is true.
     const emSock = join(emDir, "email-manager.sock");

@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+
 import type { EmailManagerPolicy, GatewayAuditEvent } from "./gateway.js";
 import type { AgentIdentityAuthority } from "./identity.js";
 import {
@@ -46,6 +48,9 @@ export async function startIdentityServers(options: StartIdentityServersOptions)
   if (!emailManagerEnabled && (hasEmSocket || hasEmSecret || hasEmByDir)) {
     throw new Error("--email-manager-socket, --email-manager-enrollment-secret-file, and --email-manager-enrollment-by-directory require email-manager.json with enabled: true");
   }
+  if (emailManagerEnabled && options.emailManagerSocketPath && resolve(options.emailManagerSocketPath) === resolve(options.identitySocketPath)) {
+    throw new Error("--email-manager-socket must be separate from identity.sock");
+  }
 
   const identityServer = new IdentityUnixServer({
     socketPath: options.identitySocketPath,
@@ -85,8 +90,11 @@ export async function startIdentityServers(options: StartIdentityServersOptions)
     identityServer,
     emailManagerIdentityServer,
     async stop() {
-      await emailManagerIdentityServer?.stop();
-      await identityServer.stop();
+      try {
+        await emailManagerIdentityServer?.stop();
+      } finally {
+        await identityServer.stop();
+      }
     },
   };
 }

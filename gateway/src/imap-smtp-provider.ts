@@ -860,10 +860,8 @@ export class ImapSmtpProvider implements MailboxProvider {
     }
     return this.#withImap(async (client) => {
       await folderCreateNamespace(client);
-      const [listedFolders, specialUseFolders] = await Promise.all([
-        listMailFolders(client, false),
-        listSelectableRoles(client),
-      ]);
+      const listedFolders = await listMailFolders(client, false);
+      const specialUseFolders = await listSelectableRoles(client);
       const roleByPath = new Map<string, MailFolder["role"]>();
       for (const folder of [...listedFolders, ...specialUseFolders]) {
         if (folder.role) roleByPath.set(asciiFold(folder.path), folder.role);

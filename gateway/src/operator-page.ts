@@ -521,7 +521,7 @@ async function runGoogleOAuthFlow(input) {
   }
   return new Promise((resolve, reject) => {
     let done = false;
-    let closedChecks = 0;
+    let checking = false;
     const stop = (fn, value) => {
       if (done) return;
       done = true;
@@ -537,19 +537,17 @@ async function runGoogleOAuthFlow(input) {
       el("p", { textContent: "Complete Google sign-in in the other window. This page will update automatically once Google finishes." }),
       el("div", { className: "row" }, el("button", { type: "button", textContent: "Cancel", on: cancelFlow })));
     if (dialog) dialog.addEventListener("close", cancelFlow, { once: true });
+    // Under COOP: same-origin, cross-origin popups report popup.closed === true while still open, so never auto-cancel on popup.closed.
     const check = async () => {
+      if (done || checking) return;
+      checking = true;
       try {
         const res = await api("do/oauth/google/status", { input: { state: started.state } });
-        if (res.status !== "pending") {
-          stop(resolve, res);
-          return;
-        }
-        if (popup.closed) {
-          closedChecks += 1;
-          if (closedChecks >= 2) cancelFlow();
-        }
+        if (res.status !== "pending") stop(resolve, res);
       } catch (err) {
         stop(reject, { problem: err.problem || "oauth_expired", text: err.text || err.message || "Google sign-in failed." });
+      } finally {
+        checking = false;
       }
     };
     const onMessage = (event) => {
